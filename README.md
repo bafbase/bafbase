@@ -1,6 +1,6 @@
 # bafbase
 
-A single-binary, pure-Baf Backend-as-a-Service built on [`emsql`](https://github.com/twharmon/emsql) and the Baf `0.0.24+` standard library.
+A single-binary, pure-Baf Backend-as-a-Service built on [`emsql`](https://github.com/twharmon/emsql) and the Baf `0.0.25+` standard library.
 
 - **Single binary + embedded SQL (`emsql`)**: Zero external daemons, zero C dependencies. Separate `data.emsql` and `logs.emsql` databases.
 - **Bundled VanillaJS Admin UI (`/_/`)**: Embedded directly into the binary via `embed.dir("ui")` — log in, create collections, define access rules, browse/edit records, upload files, stream live WebSocket events, inspect logs, manage API keys/webhooks, and download online backups.

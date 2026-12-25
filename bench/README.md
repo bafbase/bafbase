@@ -1,30 +1,30 @@
-# bafbase vs PocketBase Benchmarks
+# bafbase vs PocketBase vs TrailBase Benchmarks
 
-[compare.py](compare.py) runs **bafbase** and **PocketBase** side by side with identical collections (`authors` auth collection + `posts` base collection with indexes and row-level access rules), identical seed data, and persistent HTTP/1.1 keep-alive workloads.
+[compare.py](compare.py) runs **bafbase**, **PocketBase**, and **TrailBase** side by side with identical schemas (`authors` auth users + `posts` with indexes, foreign-key cascade, and row-level read rules), identical seed data, and persistent HTTP/1.1 keep-alive workloads.
 
 ## Workloads
 
 1. **Point read by ID** (`8` concurrent workers)
-2. **Filtered + sorted list** (`published = true && views >= 5000`, `sort = -views`, `per_page = 30`)
-3. **List + relation expand** (`expand = author`, `per_page = 30`)
+2. **Filtered + sorted list** (`published = true && views >= 5000`, `sort = -views`, `limit = 30`)
+3. **List + relation expand** (`expand = author`, `limit = 30`)
 4. **Authenticated rule-evaluated list** (`published = true || author = @auth.id`)
 5. **Single record create** (durable `emsql` / SQLite WAL commit)
 6. **Single record update** (durable commit)
-7. **Transactional batch create** (20 rows in one atomic `/batch` request)
-8. **Seed time** & **process RSS (MB)**
+7. **Transactional batch create** (20 rows in one atomic batch/bulk request)
+8. **Seed time**, **process RSS (MB)**, & **binary size (MB)**
 
 ## Running
 
-Build an optimized `bafbase` binary first:
+Build an optimized stripped `bafbase` binary first:
 
 ```sh
-baf build ./cmd/bafbase -O -o bafbase
+baf build ./cmd/bafbase --optimized --strip -o bafbase
 ```
 
-Run against PocketBase (if `pocketbase` is in `PATH` or passed via `--pocketbase`):
+Run all detected targets (`pocketbase` and `trail` are auto-detected from `PATH`, or pass `--pocketbase` / `--trailbase`):
 
 ```sh
-python3 bench/compare.py --pocketbase /path/to/pocketbase
+python3 bench/compare.py
 ```
 
 Run `bafbase` alone:

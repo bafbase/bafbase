@@ -1,28 +1,30 @@
 #!/usr/bin/env python3
 """
-Head-to-head benchmark comparing bafbase vs PocketBase on identical schemas,
-seed data, row-level access rules, and HTTP workloads.
+Head-to-head benchmark comparing bafbase vs PocketBase vs TrailBase on identical
+schemas, seed data, row-level access rules, and HTTP workloads.
 
 Uses only Python 3 standard library (persistent HTTP/1.1 keep-alive connections).
 
 Examples:
   python3 bench/compare.py
-  python3 bench/compare.py --pocketbase /path/to/pocketbase
+  python3 bench/compare.py --pocketbase /path/to/pocketbase --trailbase /path/to/trail
   python3 bench/compare.py --bafbase-only --duration 3
 """
 
 import argparse
+import base64
 import http.client
 import json
 import os
+import re
 import shutil
-import statistics
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 
 
 def read_rss_mb(pid: int) -> float:
@@ -35,6 +37,13 @@ def read_rss_mb(pid: int) -> float:
     except OSError:
         pass
     return 0.0
+
+
+def file_size_mb(path: str) -> float:
+    try:
+        return os.path.getsize(path) / (1024.0 * 1024.0)
+    except OSError:
+        return 0.0
 
 
 def wait_ready(host: str, port: int, path: str, timeout: float = 15.0):
@@ -54,12 +63,14 @@ def wait_ready(host: str, port: int, path: str, timeout: float = 15.0):
     raise RuntimeError(f"Server on {host}:{port}{path} did not become ready")
 
 
-def json_req(host: str, port: int, method: str, path: str, body=None, token: str = ""):
+def json_req(host: str, port: int, method: str, path: str, body=None, token: str = "", extra_headers=None):
     conn = http.client.HTTPConnection(host, port, timeout=30.0)
     headers = {}
     raw = None
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if extra_headers:
+        headers.update(extra_headers)
     if body is not None:
         raw = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -74,6 +85,7 @@ def json_req(host: str, port: int, method: str, path: str, body=None, token: str
 
 class Target:
     name: str
+    binary: str
     host: str = "127.0.0.1"
     port: int
     proc: subprocess.Popen
@@ -116,6 +128,15 @@ class Target:
 
     def endpoint_update(self, rec_id: str) -> str:
         raise NotImplementedError
+
+    def create_body(self, title: str, body: str, views: int, published: bool, author_id: str) -> dict:
+        return {
+            "title": title,
+            "body": body,
+            "views": views,
+            "published": published,
+            "author": author_id,
+        }
 
     def batch_payload(self, author_id: str, count: int) -> tuple:
         raise NotImplementedError
@@ -216,7 +237,6 @@ class BafBaseTarget(Target):
             token=self.admin_token,
         )
 
-        # Create authors
         for i in range(num_authors):
             rec = json_req(
                 self.host,
@@ -233,7 +253,6 @@ class BafBaseTarget(Target):
             )
             self.author_ids.append(rec["id"])
 
-        # Login as author 0 for rule-evaluated auth benchmark
         login = json_req(
             self.host,
             self.port,
@@ -243,7 +262,6 @@ class BafBaseTarget(Target):
         )
         self.user_token = login["access_token"]
 
-        # Seed posts in batches of 100
         batch = []
         for i in range(num_posts):
             batch.append(
@@ -254,7 +272,7 @@ class BafBaseTarget(Target):
                         "title": f"Benchmark Post #{i}",
                         "body": f"Sample content payload for benchmark post number {i}.",
                         "views": (i * 37) % 10000,
-                        "published": (i % 5) != 0,  # 80% published, 20% drafts
+                        "published": (i % 5) != 0,
                         "author": self.author_ids[i % len(self.author_ids)],
                     },
                 }
@@ -321,7 +339,6 @@ class PocketBaseTarget(Target):
         self.post_ids = []
 
     def start(self):
-        # Create superuser up front (PocketBase v0.23+)
         subprocess.run(
             [
                 self.binary,
@@ -342,6 +359,9 @@ class PocketBaseTarget(Target):
                 "serve",
                 "--dir",
                 self.tmpdir,
+                "--migrationsDir",
+                os.path.join(self.tmpdir, "migrations"),
+                "--automigrate=false",
                 "--http",
                 f"{self.host}:{self.port}",
             ],
@@ -360,7 +380,6 @@ class PocketBaseTarget(Target):
         )
         self.admin_token = auth["token"]
 
-        # Enable PocketBase Batch API
         json_req(
             self.host,
             self.port,
@@ -519,6 +538,226 @@ class PocketBaseTarget(Target):
         return "/api/batch", {"requests": reqs}
 
 
+class TrailBaseTarget(Target):
+    def __init__(self, binary: str, port: int):
+        self.name = "trailbase"
+        self.binary = binary
+        self.port = port
+        self.tmpdir = tempfile.mkdtemp(prefix="bench_trailbase_")
+        self.author_ids = []
+        self.post_ids = []
+        self._log_path = os.path.join(self.tmpdir, "trail.log")
+        self._log_fp = None
+        self.admin_password = ""
+        self.admin_csrf = ""
+
+    def start(self):
+        mig_dir = os.path.join(self.tmpdir, "migrations", "main")
+        os.makedirs(mig_dir, exist_ok=True)
+        with open(os.path.join(mig_dir, "U1800000000__bench.sql"), "w") as f:
+            f.write(
+                """CREATE TABLE authors (
+    id    BLOB PRIMARY KEY NOT NULL REFERENCES _user(id) ON DELETE CASCADE,
+    email TEXT NOT NULL UNIQUE,
+    name  TEXT NOT NULL,
+    role  TEXT NOT NULL DEFAULT 'writer'
+) STRICT;
+
+CREATE TABLE posts (
+    id        BLOB PRIMARY KEY NOT NULL CHECK(is_uuid(id)) DEFAULT (uuid_v7()),
+    title     TEXT NOT NULL,
+    body      TEXT NOT NULL DEFAULT '',
+    views     INTEGER NOT NULL DEFAULT 0,
+    published INTEGER NOT NULL DEFAULT 0,
+    author    BLOB NOT NULL REFERENCES authors(id) ON DELETE CASCADE
+) STRICT;
+
+CREATE INDEX idx_posts_pub_views ON posts (published, views);
+CREATE INDEX idx_posts_author ON posts (author);
+"""
+            )
+
+        with open(os.path.join(self.tmpdir, "config.textproto"), "w") as f:
+            f.write(
+                """email {}
+server {
+  application_name: "TrailBase"
+  logs_retention_sec: 604800
+}
+auth {
+  auth_token_ttl_sec: 3600
+  refresh_token_ttl_sec: 2592000
+}
+jobs {}
+record_apis: [
+  {
+    name: "authors"
+    table_name: "authors"
+    acl_world: [CREATE, READ]
+    acl_authenticated: [CREATE, READ, UPDATE]
+  },
+  {
+    name: "posts"
+    table_name: "posts"
+    acl_world: [CREATE, READ, UPDATE, DELETE]
+    acl_authenticated: [CREATE, READ, UPDATE, DELETE]
+    read_access_rule: "_ROW_.published = 1 OR _ROW_.author = _USER_.id"
+    expand: ["author"]
+  }
+]
+"""
+            )
+
+        self._log_fp = open(self._log_path, "wb")
+        self.proc = subprocess.Popen(
+            [
+                self.binary,
+                "--depot",
+                self.tmpdir,
+                "run",
+                "--address",
+                f"{self.host}:{self.port}",
+            ],
+            stdout=self._log_fp,
+            stderr=subprocess.STDOUT,
+        )
+        wait_ready(self.host, self.port, "/api/healthcheck")
+
+        # Extract generated default admin password from startup log
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with open(self._log_path, "r", errors="replace") as f:
+                m = re.search(r"password:\s*'([^']+)'", f.read())
+                if m:
+                    self.admin_password = m.group(1)
+                    break
+            time.sleep(0.05)
+        if not self.admin_password:
+            raise RuntimeError("Could not extract TrailBase initial admin password from log")
+
+    def stop(self):
+        try:
+            if self._log_fp:
+                self._log_fp.close()
+        except Exception:
+            pass
+        super().stop()
+
+    def seed(self, num_authors: int, num_posts: int):
+        adm = json_req(
+            self.host,
+            self.port,
+            "POST",
+            "/api/auth/v1/login",
+            {"email": "admin@localhost", "password": self.admin_password},
+        )
+        self.admin_token = adm["auth_token"]
+        self.admin_csrf = adm["csrf_token"]
+
+        for i in range(num_authors):
+            u = json_req(
+                self.host,
+                self.port,
+                "POST",
+                "/api/_admin/user",
+                {
+                    "email": f"author{i}@bench.dev",
+                    "password": "benchpassword123",
+                    "verified": True,
+                    "admin": False,
+                },
+                token=self.admin_token,
+                extra_headers={"CSRF-Token": self.admin_csrf},
+            )
+            uid_b64 = base64.urlsafe_b64encode(uuid.UUID(u["id"]).bytes).decode("ascii")
+            json_req(
+                self.host,
+                self.port,
+                "POST",
+                "/api/records/v1/authors",
+                {
+                    "id": uid_b64,
+                    "email": f"author{i}@bench.dev",
+                    "name": f"Author {i}",
+                    "role": "admin" if i == 0 else "writer",
+                },
+                token=self.admin_token,
+            )
+            self.author_ids.append(uid_b64)
+
+        login = json_req(
+            self.host,
+            self.port,
+            "POST",
+            "/api/auth/v1/login",
+            {"email": "author0@bench.dev", "password": "benchpassword123"},
+        )
+        self.user_token = login["auth_token"]
+
+        batch = []
+        for i in range(num_posts):
+            batch.append(
+                {
+                    "title": f"Benchmark Post #{i}",
+                    "body": f"Sample content payload for benchmark post number {i}.",
+                    "views": (i * 37) % 10000,
+                    "published": 1 if (i % 5) != 0 else 0,
+                    "author": self.author_ids[i % len(self.author_ids)],
+                }
+            )
+            if len(batch) == 100 or i == num_posts - 1:
+                res = json_req(
+                    self.host,
+                    self.port,
+                    "POST",
+                    "/api/records/v1/posts",
+                    batch,
+                    token=self.admin_token,
+                )
+                self.post_ids.extend(res["ids"])
+                batch = []
+
+    def endpoint_point_read(self, rec_id: str) -> str:
+        return f"/api/records/v1/posts/{urllib.parse.quote(rec_id, safe='')}"
+
+    def endpoint_list_filtered(self) -> str:
+        return "/api/records/v1/posts?limit=30&filter[published][$eq]=1&filter[views][$gte]=5000&order=-views"
+
+    def endpoint_list_expand(self) -> str:
+        return "/api/records/v1/posts?limit=30&filter[published][$eq]=1&order=-views&expand=author"
+
+    def endpoint_list_auth_rule(self) -> str:
+        return "/api/records/v1/posts?limit=30&order=-views"
+
+    def endpoint_create(self) -> str:
+        return "/api/records/v1/posts"
+
+    def endpoint_update(self, rec_id: str) -> str:
+        return f"/api/records/v1/posts/{urllib.parse.quote(rec_id, safe='')}"
+
+    def create_body(self, title: str, body: str, views: int, published: bool, author_id: str) -> dict:
+        return {
+            "title": title,
+            "body": body,
+            "views": views,
+            "published": 1 if published else 0,
+            "author": author_id,
+        }
+
+    def batch_payload(self, author_id: str, count: int) -> tuple:
+        rows = [
+            {
+                "title": f"Batch item {i}",
+                "body": "Batch write benchmark payload",
+                "views": i,
+                "published": 1,
+                "author": author_id,
+            }
+            for i in range(count)
+        ]
+        return "/api/records/v1/posts", rows
+
+
 def run_http_bench(host: str, port: int, workers: int, duration: float, req_factory):
     stop_at = time.monotonic() + duration
     latencies = [[] for _ in range(workers)]
@@ -581,7 +820,6 @@ def benchmark_target(target: Target, num_authors: int, num_posts: int, duration:
         target.seed(num_authors, num_posts)
         seed_sec = time.perf_counter() - t_seed
 
-        # Pick only published post IDs for guest point-read
         pub_ids = [target.post_ids[i] for i in range(len(target.post_ids)) if (i % 5) != 0]
         upd_ids = pub_ids[:200]
         author0 = target.author_ids[0]
@@ -617,13 +855,7 @@ def benchmark_target(target: Target, num_authors: int, num_posts: int, duration:
                     "POST",
                     target.endpoint_create(),
                     json.dumps(
-                        {
-                            "title": f"Bench create {seq}",
-                            "body": "Bench write payload",
-                            "views": seq,
-                            "published": True,
-                            "author": author0,
-                        }
+                        target.create_body(f"Bench create {seq}", "Bench write payload", seq, True, author0)
                     ).encode("utf-8"),
                     json_hdr,
                 ),
@@ -658,53 +890,93 @@ def benchmark_target(target: Target, num_authors: int, num_posts: int, duration:
             results[label] = run_http_bench(target.host, target.port, w_cnt, duration, fn)
 
         rss_mb = read_rss_mb(target.proc.pid)
-        return {"seed_sec": seed_sec, "rss_mb": rss_mb, "workloads": results}
+        return {
+            "name": target.name,
+            "binary_mb": file_size_mb(target.binary),
+            "seed_sec": seed_sec,
+            "rss_mb": rss_mb,
+            "workloads": results,
+        }
     finally:
         target.stop()
 
 
+def print_results(all_results: list, num_posts: int):
+    print()
+    if len(all_results) == 1:
+        r = all_results[0]
+        print(f"{'Workload':<32} | {r['name'] + ' req/s':>14} {'p50 ms':>8} {'p99 ms':>8} {'errs':>6}")
+        print("-" * 78)
+        for wl, b in r["workloads"].items():
+            print(f"{wl:<32} | {b['rps']:>14.1f} {b['p50']:>8.2f} {b['p99']:>8.2f} {b['errors']:>6}")
+        print("-" * 78)
+        print(f"Seed {num_posts} posts:  {r['seed_sec']:.2f}s  |  RSS: {r['rss_mb']:.1f} MB  |  Binary: {r['binary_mb']:.1f} MB")
+        return
+
+    header = f"{'Workload':<30}"
+    for r in all_results:
+        header += f" | {r['name'] + ' req/s':>15} {'p99 ms':>7}"
+    sep = "-" * len(header)
+    print(header)
+    print(sep)
+    wl_names = list(all_results[0]["workloads"].keys())
+    for wl in wl_names:
+        row = f"{wl:<30}"
+        for r in all_results:
+            m = r["workloads"][wl]
+            err_mark = "*" if m["errors"] > 0 else ""
+            row += f" | {m['rps']:>14.1f}{err_mark:<1} {m['p99']:>7.2f}"
+        print(row)
+    print(sep)
+
+    def summary_row(label: str, fmt_fn):
+        parts = [f"{r['name']} {fmt_fn(r)}" for r in all_results]
+        print(f"{label:<18} " + "  |  ".join(parts))
+
+    summary_row(f"Seed {num_posts} posts:", lambda r: f"{r['seed_sec']:.2f}s")
+    summary_row("RSS at end:", lambda r: f"{r['rss_mb']:.1f} MB")
+    summary_row("Binary size:", lambda r: f"{r['binary_mb']:.1f} MB")
+    any_errs = any(m["errors"] > 0 for r in all_results for m in r["workloads"].values())
+    if any_errs:
+        print("\n(* indicates HTTP errors occurred during that workload)")
+        for r in all_results:
+            for wl, m in r["workloads"].items():
+                if m["errors"] > 0:
+                    print(f"  {r['name']} / {wl}: {m['errors']} errors")
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Head-to-head benchmark: bafbase vs PocketBase")
+    parser = argparse.ArgumentParser(description="Head-to-head benchmark: bafbase vs PocketBase vs TrailBase")
     parser.add_argument("--bafbase", default="./bafbase", help="Path to bafbase binary (default: ./bafbase)")
     parser.add_argument("--pocketbase", default=shutil.which("pocketbase") or "", help="Path to pocketbase binary")
+    parser.add_argument("--trailbase", default=shutil.which("trail") or "", help="Path to trail (TrailBase) binary")
     parser.add_argument("--bafbase-only", action="store_true", help="Run only bafbase")
     parser.add_argument("--authors", type=int, default=20, help="Number of seeded auth authors")
     parser.add_argument("--posts", type=int, default=2000, help="Number of seeded posts")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent reader threads")
-    parser.add_argument("--duration", type=float, default=2.5, help="Seconds per workload")
+    parser.add_argument("--duration", type=float, default=3.0, help="Seconds per workload")
     args = parser.parse_args()
 
     if not os.path.exists(args.bafbase):
         print(f"bafbase binary not found at {args.bafbase}; build it with: baf build ./cmd/bafbase -O -o bafbase", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Benchmarking with {args.authors} authors, {args.posts} posts, {args.workers} reader threads, {args.duration}s/workload...")
+    targets = [BafBaseTarget(args.bafbase, 18090)]
+    if not args.bafbase_only:
+        if args.pocketbase and os.path.exists(args.pocketbase):
+            targets.append(PocketBaseTarget(args.pocketbase, 18091))
+        if args.trailbase and os.path.exists(args.trailbase):
+            targets.append(TrailBaseTarget(args.trailbase, 18092))
 
-    bb_res = benchmark_target(BafBaseTarget(args.bafbase, 18090), args.authors, args.posts, args.duration, args.workers)
-    pb_res = None
-    if not args.bafbase_only and args.pocketbase and os.path.exists(args.pocketbase):
-        pb_res = benchmark_target(PocketBaseTarget(args.pocketbase, 18091), args.authors, args.posts, args.duration, args.workers)
-    elif not args.bafbase_only:
-        print("(pocketbase binary not found — running bafbase only; pass --pocketbase /path/to/pocketbase for side-by-side comparison)")
+    names = ", ".join(t.name for t in targets)
+    print(f"Benchmarking [{names}] with {args.authors} authors, {args.posts} posts, {args.workers} reader threads, {args.duration}s/workload...")
 
-    print()
-    if pb_res:
-        print(f"{'Workload':<32} | {'bafbase req/s':>14} {'p99 ms':>8} | {'pocketbase req/s':>16} {'p99 ms':>8} | {'speedup':>8}")
-        print("-" * 100)
-        for name, b in bb_res["workloads"].items():
-            p = pb_res["workloads"][name]
-            ratio = (b["rps"] / p["rps"]) if p["rps"] > 0 else 0.0
-            print(f"{name:<32} | {b['rps']:>14.1f} {b['p99']:>8.2f} | {p['rps']:>16.1f} {p['p99']:>8.2f} | {ratio:>7.2f}x")
-        print("-" * 100)
-        print(f"Seed {args.posts} posts:  bafbase {bb_res['seed_sec']:.2f}s  |  pocketbase {pb_res['seed_sec']:.2f}s")
-        print(f"RSS at end:       bafbase {bb_res['rss_mb']:.1f} MB |  pocketbase {pb_res['rss_mb']:.1f} MB")
-    else:
-        print(f"{'Workload':<32} | {'bafbase req/s':>14} {'p50 ms':>8} {'p99 ms':>8} {'errs':>6}")
-        print("-" * 78)
-        for name, b in bb_res["workloads"].items():
-            print(f"{name:<32} | {b['rps']:>14.1f} {b['p50']:>8.2f} {b['p99']:>8.2f} {b['errors']:>6}")
-        print("-" * 78)
-        print(f"Seed {args.posts} posts:  {bb_res['seed_sec']:.2f}s  |  RSS: {bb_res['rss_mb']:.1f} MB")
+    all_results = []
+    for t in targets:
+        print(f"  Running {t.name}...", flush=True)
+        all_results.append(benchmark_target(t, args.authors, args.posts, args.duration, args.workers))
+
+    print_results(all_results, args.posts)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
+	"task"
 	"time"
 	"uuid"
 )
@@ -39,31 +41,125 @@ fn bootstrap_logs_db(db *emsql.DB) error {
 	return err
 }
 
-pub fn (a *App) record_log(method str, path str, status i64, duration_ms i64, ip str, ua str) void {
-	if a.logs_db == nil {
+type LogEntry struct {
+	method      str
+	path        str
+	status      i64
+	duration_ms i64
+	ip          str
+	ua          str
+	created_at  time.Time
+}
+
+const log_buf_init_cap i64 = 256
+const log_buf_max_len i64 = 2048
+const log_flush_chunk i64 = 256
+
+pub type LogWriter struct {
+	mu       sync.Mutex
+	flush_mu sync.Mutex
+	buf      []LogEntry
+	db       *emsql.DB
+}
+
+fn new_log_writer(db *emsql.DB) *LogWriter {
+	return &LogWriter{
+		buf: make([]LogEntry, 0, log_buf_init_cap),
+		db: db,
+	}
+}
+
+fn (lw *LogWriter) enqueue(e LogEntry) void {
+	if lw == nil || lw.db == nil {
 		return
 	}
-	id := uuid.new_v7().string()
-	now := time.now()
-	_ = a.logs_db.write(tx => {
-		_ = try tx.exec(
-			"INSERT INTO _request_logs (id, method, path, status, duration_ms, ip, user_agent, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-			id,
-			method,
-			path,
-			status,
-			duration_ms,
-			ip,
-			ua,
-			now,
-		)
+	lw.mu.lock()
+	if len(lw.buf) < log_buf_max_len {
+		lw.buf = append(lw.buf, e)
+	}
+	lw.mu.unlock()
+}
+
+pub fn (lw *LogWriter) flush() void {
+	if lw == nil || lw.db == nil {
+		return
+	}
+	lw.flush_mu.lock()
+	defer lw.flush_mu.unlock()
+
+	lw.mu.lock()
+	if len(lw.buf) == 0 {
+		lw.mu.unlock()
+		return
+	}
+	batch := lw.buf
+	lw.buf = make([]LogEntry, 0, log_buf_init_cap)
+	lw.mu.unlock()
+
+	for start := i64(0); start < len(batch); start += log_flush_chunk {
+		end := start + log_flush_chunk
+		if end > len(batch) {
+			end = len(batch)
+		}
+		chunk := batch[start:end]
+		_ = lw.db.write(tx => {
+			for _, e := range chunk {
+				id := uuid.new_v7().string()
+				_ = try tx.exec(
+					"INSERT INTO _request_logs (id, method, path, status, duration_ms, ip, user_agent, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+					id,
+					e.method,
+					e.path,
+					e.status,
+					e.duration_ms,
+					e.ip,
+					e.ua,
+					e.created_at,
+				)
+			}
+			return nil
+		})
+	}
+}
+
+fn (lw *LogWriter) start(s task.Scope) void {
+	if lw == nil || lw.db == nil {
+		return
+	}
+	s.spawn(() error => {
+		for !task.canceled() {
+			task.sleep(time.milliseconds(50)) catch {
+				lw.flush()
+				return nil
+			}
+			lw.flush()
+		}
+		lw.flush()
 		return nil
+	})
+}
+
+pub fn (a *App) record_log(method str, path str, status i64, duration_ms i64, ip str, ua str) void {
+	if a.log_writer == nil {
+		return
+	}
+	a.log_writer.enqueue(LogEntry{
+		method: method,
+		path: path,
+		status: status,
+		duration_ms: duration_ms,
+		ip: ip,
+		ua: ua,
+		created_at: time.now(),
 	})
 }
 
 pub fn (a *App) list_logs(limit i64, status_min i64, method str) ([]RequestLog, error) {
 	if a.logs_db == nil {
 		return []RequestLog{}, nil
+	}
+	if a.log_writer != nil {
+		a.log_writer.flush()
 	}
 	if limit <= 0 {
 		limit = 50

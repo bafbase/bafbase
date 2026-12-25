@@ -49,6 +49,7 @@ pub type App struct {
 	pub storage         Storage
 	pub mailer          Mailer
 	pub settings        *SettingsStore
+	pub log_writer      *LogWriter
 	pub setup_token     str
 }
 
@@ -93,7 +94,10 @@ pub fn open_with(opts Options) (*App, error) {
 		_ = db.close()
 		return nil, err
 	}
-	logs_db := emsql.open(logs_path) catch err {
+	logs_db := emsql.open_with(logs_path, emsql.Options{
+		cache_bytes: 4 << 20,
+		sync: .normal,
+	}) catch err {
 		_ = db.close()
 		return nil, err
 	}
@@ -177,6 +181,7 @@ pub fn open_with(opts Options) (*App, error) {
 		realtime: new_realtime_hub(),
 		storage: store_backend,
 		settings: sstore,
+		log_writer: new_log_writer(logs_db),
 	}
 	app.apply_mailer_settings(sstore.get().mailer)
 	if has_adm, herr := app.has_admin(); herr == nil && !has_adm {
@@ -200,14 +205,18 @@ pub fn open_with(opts Options) (*App, error) {
 	return app, nil
 }
 
-// Starts background workers (cron scheduler & async webhook dispatcher) tied to scope.
+// Starts background workers (cron scheduler, async webhook dispatcher, batched log flusher) tied to scope.
 pub fn (a *App) start_background(s task.Scope) void {
 	a.scheduler.start(s, time.seconds(1))
 	a.webhooks.start(s)
+	a.log_writer.start(s)
 }
 
 pub fn (a *App) close() error {
 	var first_err error
+	if a.log_writer != nil {
+		a.log_writer.flush()
+	}
 	if a.logs_db != nil {
 		if err := a.logs_db.close(); err != nil && first_err == nil {
 			first_err = err
@@ -270,6 +279,9 @@ pub fn (a *App) serve_graceful(addr str) error {
 		return nil
 	})
 
+	if a.log_writer != nil {
+		a.log_writer.flush()
+	}
 	if a.db != nil {
 		_, _ = a.db.checkpoint()
 	}

@@ -624,9 +624,19 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	}
 
 	sel_cols := select_columns_for_collection(col)
-	sel_exprs := make([]str, 0, len(sel_cols))
+	sel_exprs := make([]str, 0, len(sel_cols) + 8)
 	for _, c := range sel_cols {
 		sel_exprs = append(sel_exprs, "t0." + c)
+	}
+
+	exp_plan := try plan_inline_expands(a.schemas, col, opts.expand, auth, len(sel_cols), args)
+	args = exp_plan.args
+	for _, ex := range exp_plan.sel_exprs {
+		sel_exprs = append(sel_exprs, ex)
+	}
+	data_join_sql := join_sql
+	if len(exp_plan.extra_joins) > 0 {
+		data_join_sql += " " + strings.join(exp_plan.extra_joins, " ")
 	}
 
 	limit := per_page
@@ -637,7 +647,7 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	}
 
 	data_sql := "SELECT " + strings.join(sel_exprs, ", ") +
-		" FROM " + col.name + " t0" + join_sql + where_sql +
+		" FROM " + col.name + " t0" + data_join_sql + where_sql +
 		" ORDER BY " + order_by +
 		" LIMIT " + strconv.itoa(limit) +
 		" OFFSET " + strconv.itoa(offset)
@@ -646,17 +656,26 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 
 	items := make([]Record, 0)
 	var total i64 = 0
+	need_multi := has_multi_fields(col)
 
 	err := a.db.read(tx => {
 		try for row := range tx.query(count_sql, ...count_args) {
 			total = try row.get<i64>("cnt")
 		}
-		try for row := range tx.query(data_sql, ...args) {
-			items = append(items, row_to_record(col, row, auth))
+		if len(exp_plan.joined) > 0 {
+			try for row := range tx.query(data_sql, ...args) {
+				items = append(items, row_to_record_with_expands(col, sel_cols, row, exp_plan.joined, auth))
+			}
+		} else {
+			try for row := range tx.query(data_sql, ...args) {
+				items = append(items, row_to_record(col, row, auth))
+			}
 		}
-		try hydrate_multi_fields(tx, col, items, auth)
+		if need_multi {
+			try hydrate_multi_fields(tx, col, items, auth)
+		}
 		if len(opts.expand) > 0 {
-			try expand_records_depth(tx, a.schemas, col, items, opts.expand, auth, 1)
+			try finish_inline_expands(tx, a.schemas, col, items, exp_plan, auth)
 		}
 		return nil
 	})
@@ -710,13 +729,21 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 	}
 
 	sel_cols := select_columns_for_collection(col)
-	sel_exprs := make([]str, 0, len(sel_cols))
+	sel_exprs := make([]str, 0, len(sel_cols) + 8)
 	for _, c := range sel_cols {
 		sel_exprs = append(sel_exprs, "t0." + c)
+	}
+	exp_plan := try plan_inline_expands(a.schemas, col, expand, auth, len(sel_cols), args)
+	args = exp_plan.args
+	for _, ex := range exp_plan.sel_exprs {
+		sel_exprs = append(sel_exprs, ex)
 	}
 	join_sql := ""
 	if len(joins) > 0 {
 		join_sql = " " + strings.join(joins, " ")
+	}
+	if len(exp_plan.extra_joins) > 0 {
+		join_sql += " " + strings.join(exp_plan.extra_joins, " ")
 	}
 	q := "SELECT " + strings.join(sel_exprs, ", ") +
 		" FROM " + col.name + " t0" + join_sql +
@@ -724,17 +751,27 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 
 	var found Record
 	has_row := false
+	need_multi := has_multi_fields(col)
 
 	err := a.db.read(tx => {
-		try for row := range tx.query(q, ...args) {
-			found = row_to_record(col, row, auth)
-			has_row = true
+		if len(exp_plan.joined) > 0 {
+			try for row := range tx.query(q, ...args) {
+				found = row_to_record_with_expands(col, sel_cols, row, exp_plan.joined, auth)
+				has_row = true
+			}
+		} else {
+			try for row := range tx.query(q, ...args) {
+				found = row_to_record(col, row, auth)
+				has_row = true
+			}
 		}
 		if has_row {
 			batch := []Record{found}
-			try hydrate_multi_fields(tx, col, batch, auth)
+			if need_multi {
+				try hydrate_multi_fields(tx, col, batch, auth)
+			}
 			if len(expand) > 0 {
-				try expand_records_depth(tx, a.schemas, col, batch, expand, auth, 1)
+				try finish_inline_expands(tx, a.schemas, col, batch, exp_plan, auth)
 			}
 		}
 		return nil

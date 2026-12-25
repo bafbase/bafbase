@@ -457,3 +457,130 @@ fn test_http_crud_and_pagination(t *testing.T) void {
 		t.error("expected 404 after DELETE")
 	}
 }
+
+fn test_inline_left_join_expand(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "orgs",
+		fields: []Field{
+			{name: "name", kind: .text, required: true},
+		},
+		rules: Rules{list: rule(""), view: rule("")},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	_, err = app.create_collection(Collection{
+		name: "profiles",
+		fields: []Field{
+			{name: "name", kind: .text, required: true},
+			{name: "public", kind: .bool},
+			{name: "secret", kind: .text, hidden: true},
+			{name: "org", kind: .relation, target: "orgs"},
+		},
+		rules: Rules{
+			list: rule("public = true"),
+			view: rule("public = true"),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	_, err = app.create_collection(Collection{
+		name: "articles",
+		fields: []Field{
+			{name: "title", kind: .text, required: true},
+			{name: "author", kind: .relation, target: "profiles"},
+		},
+		rules: Rules{list: rule(""), view: rule("")},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	org, oerr := app.create_record("orgs", map[str]json.Value{"name": json.string_val("Acme")}, admin_auth())
+	if oerr != nil {
+		fail_now(t, oerr.error())
+	}
+	pub_prof, perr := app.create_record("profiles", map[str]json.Value{
+		"name": json.string_val("Public Chef"),
+		"public": json.bool_val(true),
+		"secret": json.string_val("top-secret"),
+		"org": org["id"],
+	}, admin_auth())
+	if perr != nil {
+		fail_now(t, perr.error())
+	}
+	priv_prof, prerr := app.create_record("profiles", map[str]json.Value{
+		"name": json.string_val("Hidden Chef"),
+		"public": json.bool_val(false),
+		"secret": json.string_val("private-secret"),
+	}, admin_auth())
+	if prerr != nil {
+		fail_now(t, prerr.error())
+	}
+
+	a1, _ := app.create_record("articles", map[str]json.Value{
+		"title": json.string_val("A1 Public Author"),
+		"author": pub_prof["id"],
+	}, admin_auth())
+	_, _ = app.create_record("articles", map[str]json.Value{
+		"title": json.string_val("A2 Private Author"),
+		"author": priv_prof["id"],
+	}, admin_auth())
+	_, _ = app.create_record("articles", map[str]json.Value{
+		"title": json.string_val("A3 Null Author"),
+	}, admin_auth())
+
+	// Guest list with nested expand=author.org:
+	// - All 3 articles must be returned (LEFT JOIN ON rule must NOT filter out A2 or A3)
+	// - A1 has expand.author (without hidden "secret") + expand.author.expand.org.name == "Acme"
+	// - A2 has NO expand.author because profiles.rules.view ("public = true") blocked it
+	// - A3 has NO expand.author because author is NULL
+	res, lerr := app.list_records("articles", guest_auth(), ListOptions{
+		sort: "title",
+		expand: []str{"author.org"},
+	})
+	if lerr != nil {
+		fail_now(t, lerr.error())
+	}
+	if len(res.items) != 3 || res.total_items != 3 {
+		fail_now(t, "expected all 3 articles in LEFT JOIN list")
+	}
+
+	exp1, has_exp1 := res.items[0]["expand"]
+	if !has_exp1 || exp1.kind != .object {
+		fail_now(t, "expected expand on A1")
+	}
+	auth1, ok1 := exp1.obj["author"]
+	if !ok1 || auth1.obj["name"].s != "Public Chef" {
+		fail_now(t, "expected Public Chef expanded on A1")
+	}
+	if _, leaked := auth1.obj["secret"]; leaked {
+		t.error("hidden field 'secret' leaked on inline LEFT JOIN expand")
+	}
+	org1 := auth1.obj["expand"].obj["org"]
+	if org1.obj["name"].s != "Acme" {
+		t.error("expected nested expand author.org.name == Acme")
+	}
+
+	if _, has_exp2 := res.items[1]["expand"]; has_exp2 {
+		t.error("expected private author to be omitted from expand on A2 for guest")
+	}
+	if _, has_exp3 := res.items[2]["expand"]; has_exp3 {
+		t.error("expected null author to be omitted from expand on A3")
+	}
+
+	// Admin get_record sees hidden field on expanded target
+	got, gerr := app.get_record("articles", a1["id"].s, admin_auth(), []str{"author"}, nil)
+	if gerr != nil {
+		fail_now(t, gerr.error())
+	}
+	if got["expand"].obj["author"].obj["secret"].s != "top-secret" {
+		t.error("expected admin to see hidden field on expanded author")
+	}
+}

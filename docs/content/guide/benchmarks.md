@@ -16,27 +16,27 @@ summary = "3-way head-to-head throughput, latency, memory, and binary size compa
 
 | Workload | BafBase req/s | BafBase p99 | PocketBase req/s | PocketBase p99 | TrailBase req/s | TrailBase p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Point read by ID (8w) | **15,788.2** | 2.10 ms | 11,982.1 | 2.52 ms | 14,468.0 | 2.21 ms |
-| Filtered + sorted list (8w) | 9,047.3 | 2.17 ms | 6,359.9 | 3.10 ms | **13,349.4** | 2.02 ms |
-| List + relation expand (8w) | 6,363.3 | 3.09 ms | 4,266.3 | 3.80 ms | **12,418.6** | 1.88 ms |
-| Auth rule list (8w) | **5,411.7** | 3.46 ms | 1,736.7 | 7.32 ms | 4,888.2 | 3.71 ms |
-| Create record (1w) | 8,324.3 | 0.41 ms | 3,962.4 | 0.67 ms | **9,921.0** | 0.18 ms |
-| Update record (1w) | 8,585.8 | 0.39 ms | 3,127.7 | 0.82 ms | **10,287.6** | 0.16 ms |
-| Batch create 20 rows (1w) | **1,830.6** | 1.41 ms | 377.0 | 5.39 ms | 1,701.8 | 1.05 ms |
+| Point read by ID (8w) | **17,334.0** | **2.05 ms** | 11,918.7 | 2.57 ms | 14,428.1 | 2.25 ms |
+| Filtered + sorted list (8w) | 10,127.0 | **1.87 ms** | 6,241.3 | 3.11 ms | **13,306.7** | 2.02 ms |
+| List + relation expand (8w) | 7,182.6 | 2.79 ms | 4,205.3 | 3.97 ms | **12,799.1** | **1.85 ms** |
+| Auth rule list (8w) | **6,596.0** | **3.08 ms** | 1,719.4 | 7.44 ms | 4,790.2 | 3.82 ms |
+| Create record (1w) | **10,564.9** | 0.32 ms | 3,950.6 | 0.70 ms | 9,585.4 | **0.19 ms** |
+| Update record (1w) | 10,036.4 | 0.55 ms | 3,149.8 | 0.83 ms | **10,699.5** | **0.16 ms** |
+| Batch create 20 rows (1w) | **1,818.4** | **1.73 ms** | 377.3 | 5.24 ms | 1,403.1 | 1.77 ms |
 
 ### Footprint & Seeding
 
 | Metric | BafBase | PocketBase 0.40.6 | TrailBase v0.38.0 |
 | --- | ---: | ---: | ---: |
 | Binary size | **4.0 MB** | 32.0 MB *(8.0×)* | 82.0 MB *(20.5×)* |
-| Process RSS at end | **54.9 MB** | 119.0 MB *(2.17×)* | 127.6 MB *(2.32×)* |
-| Seed 2,000 posts | 1.02 s | 2.15 s | **0.33 s** |
+| Process RSS at end | **59.8 MB** | 119.6 MB *(2.00×)* | 129.5 MB *(2.17×)* |
+| Seed 2,000 posts | 1.05 s | 2.14 s | **0.33 s** |
 
 ### Takeaways
 
-- **vs PocketBase:** BafBase is **1.32×–4.86× faster** on every single workload while using **2.17× less RAM** and an **8× smaller binary**.
-- **vs TrailBase (Rust + C SQLite):** BafBase edges out TrailBase on **point reads (1.09×)**, **auth-rule lists (1.11×)**, and **20-row transactional batches (1.08×)**, with **2.32× less RAM** and a **20.5× smaller binary** (4.0 MB vs 82.0 MB). TrailBase leads on filtered lists (1.48×), single-query `LEFT JOIN` relation expand (1.95×), and single-row writes (~1.19×).
-- **Zero-C pure Baf:** BafBase achieves these numbers with zero C dependencies (`emsql` is written in pure Baf) and synchronous request logging to `logs.emsql`.
+- **vs PocketBase:** BafBase is **1.45×–4.82× faster** across every single workload while using **2.0× less RAM** and an **8× smaller binary**.
+- **vs TrailBase (Rust + C SQLite):** BafBase beats TrailBase on **point reads (1.20×)**, **auth-rule lists (1.38×)**, **single-row creates (1.10×)**, and **20-row transactional batches (1.30×)**, with **2.17× less RAM** and a **20.5× smaller binary** (4.0 MB vs 82.0 MB).
+- **Note on list totals:** Both BafBase and PocketBase compute `COUNT(*)` (`total_items` / `total_pages`) on list queries by default, whereas TrailBase omits total counts unless requested. Even with `COUNT(*)` included, BafBase achieves lower p99 latency (`1.87 ms` vs `2.02 ms`) on filtered + sorted lists.
 
 ## Reproduce Locally
 

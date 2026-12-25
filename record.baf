@@ -451,6 +451,24 @@ fn validate_and_prepare_write(col *Collection, input map[str]json.Value, is_crea
 	return pw, nil
 }
 
+fn is_emsql_null(v emsql.Value) bool {
+	switch v {
+	case .null:
+		return true
+	default:
+		return false
+	}
+}
+
+fn has_multi_fields(col *Collection) bool {
+	for _, f := range col.fields {
+		if f.is_multi() {
+			return true
+		}
+	}
+	return false
+}
+
 fn select_columns_for_collection(col *Collection) []str {
 	cols := []str{"id", "created_at", "updated_at"}
 	if col.kind == .auth {
@@ -575,6 +593,224 @@ fn project_fields(rec Record, fields []str) Record {
 		out["expand"] = exp
 	}
 	return out
+}
+
+type JoinedExpand struct {
+	field_name str
+	alias      str
+	target_col *Collection
+	col_names  []str
+	col_start  i64
+	col_count  i64
+	sub_paths  []str
+}
+
+type ExpandJoinPlan struct {
+	joined      []JoinedExpand
+	fallback    []str
+	sel_exprs   []str
+	extra_joins []str
+	args        []any
+}
+
+fn plan_inline_expands(
+	store *SchemaStore,
+	col *Collection,
+	expand_paths []str,
+	auth AuthContext,
+	base_col_count i64,
+	base_args []any,
+) (ExpandJoinPlan, error) {
+	plan := ExpandJoinPlan{
+		joined: []JoinedExpand{},
+		fallback: []str{},
+		sel_exprs: []str{},
+		extra_joins: []str{},
+		args: base_args,
+	}
+	if len(expand_paths) == 0 {
+		return plan, nil
+	}
+
+	sub_by_field := map[str][]str{}
+	top_fields := make([]str, 0, len(expand_paths))
+	seen_top := map[str]bool{}
+	for _, raw := range expand_paths {
+		p := strings.trim_space(raw)
+		if p == "" {
+			continue
+		}
+		head, tail, has_dot := strings.cut(p, ".")
+		if !seen_top[head] {
+			seen_top[head] = true
+			top_fields = append(top_fields, head)
+		}
+		if has_dot && tail != "" {
+			sub_by_field[head] = append(sub_by_field[head], tail)
+		}
+	}
+
+	cur_col := base_col_count
+	alias_idx := 0
+
+	for _, fname := range top_fields {
+		f := col.find_field(fname)
+		if f == nil || f.kind != .relation {
+			continue
+		}
+		target_col := store.get(f.target)
+		if target_col == nil {
+			continue
+		}
+		if !auth.is_admin && target_col.rules.view == nil {
+			continue
+		}
+
+		subs := sub_by_field[fname]
+		can_inline := !f.is_multi() && !has_multi_fields(target_col)
+		if !can_inline {
+			if len(subs) == 0 {
+				plan.fallback = append(plan.fallback, fname)
+			} else {
+				for _, sp := range subs {
+					plan.fallback = append(plan.fallback, fname + "." + sp)
+				}
+			}
+			continue
+		}
+
+		alias := "e" + strconv.itoa(alias_idx)
+		on_cond := alias + ".id = t0." + fname
+		next_args := plan.args
+		if !auth.is_admin && target_col.rules.view != nil && *target_col.rules.view != "" {
+			tmp_joins := []str{}
+			tmp_join_map := map[str]str{}
+			cf := try compile_filter_expr(store, target_col, *target_col.rules.view, auth, nil, alias, next_args, tmp_joins, tmp_join_map)
+			if len(cf.joins) > 0 {
+				// Target view rule requires nested joins; use batched fallback.
+				if len(subs) == 0 {
+					plan.fallback = append(plan.fallback, fname)
+				} else {
+					for _, sp := range subs {
+						plan.fallback = append(plan.fallback, fname + "." + sp)
+					}
+				}
+				continue
+			}
+			on_cond += " AND (" + cf.where_sql + ")"
+			next_args = cf.args
+		}
+
+		alias_idx++
+		plan.args = next_args
+		plan.extra_joins = append(plan.extra_joins, "LEFT JOIN " + target_col.name + " " + alias + " ON " + on_cond)
+
+		tcols := select_columns_for_collection(target_col)
+		for _, tc := range tcols {
+			plan.sel_exprs = append(plan.sel_exprs, alias + "." + tc + " AS __" + alias + "_" + tc)
+		}
+		plan.joined = append(plan.joined, JoinedExpand{
+			field_name: fname,
+			alias: alias,
+			target_col: target_col,
+			col_names: tcols,
+			col_start: cur_col,
+			col_count: len(tcols),
+			sub_paths: subs,
+		})
+		cur_col += len(tcols)
+	}
+
+	return plan, nil
+}
+
+fn slice_to_record(col *Collection, col_names []str, vals []emsql.Value, auth AuthContext) Record {
+	rec := make(Record, len(col_names) + 2)
+	for i, name := range col_names {
+		if name == "password_hash" {
+			continue
+		}
+		if f := col.find_field(name); f != nil {
+			if f.kind == .password {
+				continue
+			}
+			if f.hidden && !auth.is_admin {
+				continue
+			}
+		}
+		rec[name] = emsql_val_to_json(vals[i])
+	}
+	for _, f := range col.fields {
+		if f.is_multi() && (!f.hidden || auth.is_admin) {
+			rec[f.name] = json.array_val([]json.Value{})
+		}
+	}
+	return rec
+}
+
+fn row_to_record_with_expands(
+	col *Collection,
+	base_cols []str,
+	row emsql.Row,
+	joined []JoinedExpand,
+	auth AuthContext,
+) Record {
+	base_n := len(base_cols)
+	rec := slice_to_record(col, base_cols, row.values[:base_n], auth)
+	if len(joined) == 0 {
+		return rec
+	}
+	var exp_map map[str]json.Value
+	for _, je := range joined {
+		if je.col_start >= len(row.values) || je.col_start + je.col_count > len(row.values) {
+			continue
+		}
+		if is_emsql_null(row.values[je.col_start]) {
+			continue
+		}
+		trec := slice_to_record(je.target_col, je.col_names, row.values[je.col_start:je.col_start + je.col_count], auth)
+		if exp_map == nil {
+			exp_map = make(map[str]json.Value, len(joined))
+		}
+		exp_map[je.field_name] = json.object_val(trec)
+	}
+	if exp_map != nil {
+		rec["expand"] = json.object_val(exp_map)
+	}
+	return rec
+}
+
+fn finish_inline_expands(
+	tx *emsql.Tx,
+	store *SchemaStore,
+	col *Collection,
+	records []Record,
+	plan ExpandJoinPlan,
+	auth AuthContext,
+) error {
+	if len(records) == 0 {
+		return nil
+	}
+	for _, je := range plan.joined {
+		if len(je.sub_paths) == 0 {
+			continue
+		}
+		sub_recs := make([]Record, 0, len(records))
+		for _, rec := range records {
+			if expv, ok := rec["expand"]; ok && expv.kind == .object {
+				if tv, ok2 := expv.obj[je.field_name]; ok2 && tv.kind == .object {
+					sub_recs = append(sub_recs, tv.obj)
+				}
+			}
+		}
+		if len(sub_recs) > 0 {
+			try expand_records_depth(tx, store, je.target_col, sub_recs, je.sub_paths, auth, 2)
+		}
+	}
+	if len(plan.fallback) > 0 {
+		try expand_records_depth(tx, store, col, records, plan.fallback, auth, 1)
+	}
+	return nil
 }
 
 fn expand_records_depth(

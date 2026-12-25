@@ -40,10 +40,40 @@ fn run_admin_cmd(args []str) error {
 	return nil
 }
 
+fn print_usage() void {
+	fmt.print(`bafbase — single-binary Backend-as-a-Service written in Baf
+
+Usage:
+  bafbase serve [flags]
+  bafbase admin upsert <email> <password> [--dir <dir>]
+  bafbase version
+
+Serve flags:
+  --addr <host:port>      HTTP listen address (default: 127.0.0.1:8090)
+  --dir <path>            Data directory (default: ./bb_data)
+  --schema <path>         Schema JSON file (default: ./schema.json if present)
+  --public <dir>          Static frontend directory (default: ./public if present)
+  --dev-ui <dir>          Serve Admin UI from disk instead of embedded assets
+  --tls-hosts <h1,h2>     Enable automatic Let's Encrypt TLS on :80/:443
+  --tls-email <email>     Contact email for Let's Encrypt ACME
+  --no-ratelimit          Disable built-in rate limiting
+`)
+}
+
 fn main() error {
 	args := os.args()
-	if len(args) > 1 && args[1] == "admin" {
-		return run_admin_cmd(args[1:])
+	if len(args) > 1 {
+		switch args[1] {
+		case "version", "--version", "-v":
+			fmt.printf("bafbase %s\n", bafbase_version)
+			return nil
+		case "help", "--help", "-h":
+			print_usage()
+			return nil
+		case "admin":
+			return run_admin_cmd(args[1:])
+		default:
+		}
 	}
 
 	addr := "127.0.0.1:8090"

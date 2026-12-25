@@ -1,0 +1,58 @@
+{% extends "base.html" %}
+{% block title %}{{ .site.title }} — Single-Binary Backend-as-a-Service in Baf{% endblock %}
+{% block main %}
+<section class="hero">
+  <div>
+    <h1>Your entire backend in one 6 MB native binary.</h1>
+    <p class="lead">
+      BafBase is a pure-Baf Backend-as-a-Service with embedded SQL (<code>emsql</code>),
+      WebSocket realtime, Argon2id + Ed25519 auth, file storage with thumbnails, Auto-TLS,
+      and a bundled Admin UI — zero daemons, zero C dependencies.
+    </p>
+    <div class="actions">
+      <a class="btn btn-primary" href="{{ "/guide/getting-started/" | abs_url }}">Get Started</a>
+      <a class="btn" href="{{ "/guide/api-reference/" | abs_url }}">API Reference</a>
+      <a class="btn" href="{{ "/guide/benchmarks/" | abs_url }}">Benchmarks</a>
+      <a class="btn" href="https://github.com/bafbase/bafbase">Source</a>
+    </div>
+  </div>
+  <div>
+    <pre><code>curl -fsSL https://bafbase.github.io/bafbase/install.sh | sh
+cd my-app   # with schema.json &amp; public/
+bafbase serve</code></pre>
+  </div>
+</section>
+
+<section class="grid">
+  <div class="card">
+    <h3>1.3&times;&ndash;4.8&times; Faster Than PocketBase</h3>
+    <p>Up to 15,900 req/s on reads and 4.8&times; faster transactional batch writes in 55.9 MB RAM — less than half PocketBase's footprint.</p>
+  </div>
+  <div class="card">
+    <h3>Embedded SQL &amp; Strict Types</h3>
+    <p>Powered by <code>emsql</code> with transactional DDL, native <code>JSON</code>/<code>TIMESTAMP</code>/<code>BOOLEAN</code> columns, enforced foreign keys, and row-level rules.</p>
+  </div>
+  <div class="card">
+    <h3>Realtime WebSockets</h3>
+    <p>Single bidirectional <code>/api/v1/ws</code> connection with live auth, rule-filtered record subscriptions, heartbeats, and slow-consumer protection.</p>
+  </div>
+  <div class="card">
+    <h3>Standalone or Baf Library</h3>
+    <p>Drop a <code>schema.json</code> and <code>public/</code> folder to run zero-code, or import <code>github.com/bafbase/bafbase</code> for custom hooks, routes, and cron jobs.</p>
+  </div>
+</section>
+
+<article>
+  {{ .content }}
+</article>
+
+<h2>Documentation</h2>
+<ul class="doc-list">
+{% for _, p in .pages %}
+  <li>
+    <a href="{{ p.url | abs_url }}"><strong>{{ p.title }}</strong></a>
+    {% if p.summary %}<p>{{ p.summary }}</p>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endblock %}

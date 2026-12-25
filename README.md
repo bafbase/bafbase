@@ -12,10 +12,21 @@ A single-binary, pure-Baf Backend-as-a-Service built on [`emsql`](https://github
 
 ## Quick Start (Standalone Binary)
 
+Install the latest prebuilt Linux binary (`x86_64` / `aarch64`):
+
 ```sh
-baf build ./cmd/bafbase -O -o bafbase
+curl -fsSL https://bafbase.github.io/bafbase/install.sh | sh
+bafbase serve
+```
+
+Or build from source with [Baf](https://baflang.dev):
+
+```sh
+baf build ./cmd/bafbase --optimized --strip -o bafbase
 ./bafbase serve
 ```
+
+Full documentation is available at **[bafbase.github.io/bafbase](https://bafbase.github.io/bafbase)**.
 
 On first launch (when no admin exists yet), `bafbase` prints a **one-time setup link** to stdout:
 

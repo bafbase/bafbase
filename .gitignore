@@ -3,3 +3,6 @@
 *.emsql
 *.emsql-wal
 .baf/
+dist/
+docs/public/
+docs/.baffin/

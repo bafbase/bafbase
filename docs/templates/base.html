@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="{{ .site.language }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{{ .title }} — {{ .site.title }}{% endblock %}</title>
+  <meta name="description" content="{{ .site.description }}">
+  <link rel="icon" type="image/svg+xml" href="{{ "logo.svg" | asset_url | abs_url }}">
+  <link rel="stylesheet" href="{{ "style.css" | asset_url | abs_url }}">
+</head>
+<body>
+  {% include "partials/nav.html" %}
+  <main class="container">{% block main %}{% endblock %}</main>
+  <footer class="site-footer">
+    Built with <a href="https://baffindev.github.io/baffin">Baffin</a> &middot; <a href="https://github.com/bafbase/bafbase">GitHub</a> &middot; <a href="https://baflang.dev">Baf</a>
+  </footer>
+  <script>
+    (function () {
+      var copyIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+      var checkIcon = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>';
+
+      function fallbackCopy(text) {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = false;
+        try { ok = document.execCommand("copy"); } catch (e) {}
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      document.querySelectorAll("pre").forEach(function (pre) {
+        if (!pre.parentNode) return;
+        var wrap = document.createElement("div");
+        wrap.className = "code-block";
+        pre.parentNode.insertBefore(wrap, pre);
+        wrap.appendChild(pre);
+
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "copy-btn";
+        btn.setAttribute("aria-label", "Copy code");
+        btn.title = "Copy code";
+        btn.innerHTML = copyIcon;
+
+        var timer;
+        function markCopied() {
+          btn.classList.add("copied");
+          btn.setAttribute("aria-label", "Copied");
+          btn.title = "Copied";
+          btn.innerHTML = checkIcon;
+          clearTimeout(timer);
+          timer = setTimeout(function () {
+            btn.classList.remove("copied");
+            btn.setAttribute("aria-label", "Copy code");
+            btn.title = "Copy code";
+            btn.innerHTML = copyIcon;
+          }, 1500);
+        }
+
+        btn.addEventListener("click", function () {
+          var code = pre.querySelector("code");
+          var text = (code ? code.textContent : pre.textContent).replace(/\n$/, "");
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(text).then(markCopied, function () {
+              if (fallbackCopy(text)) markCopied();
+            });
+          } else if (fallbackCopy(text)) {
+            markCopied();
+          }
+        });
+
+        wrap.appendChild(btn);
+      });
+    })();
+  </script>
+</body>
+</html>

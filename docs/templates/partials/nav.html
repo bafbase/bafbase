@@ -1,0 +1,15 @@
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="{{ "/" | abs_url }}">
+      <img src="{{ "logo.svg" | asset_url | abs_url }}" alt="BafBase logo">
+      <span>{{ .site.title }}</span>
+    </a>
+    <nav class="nav-links" aria-label="Primary">
+      <a href="{{ "/" | abs_url }}">Home</a>
+      <a href="{{ "/guide/" | abs_url }}">Guide</a>
+      <a href="{{ "/guide/api-reference/" | abs_url }}">API</a>
+      <a href="{{ "/guide/benchmarks/" | abs_url }}">Benchmarks</a>
+      <a href="https://github.com/bafbase/bafbase">GitHub</a>
+    </nav>
+  </div>
+</header>

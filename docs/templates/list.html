@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block main %}
+<article>
+  <h1>{{ .title }}</h1>
+  {{ .content }}
+</article>
+<ul class="doc-list">
+{% for _, p in .pages %}
+  <li>
+    <a href="{{ p.url | abs_url }}"><strong>{{ p.title }}</strong></a>
+    {% if p.summary %}<p>{{ p.summary }}</p>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endblock %}

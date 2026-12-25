@@ -1,0 +1,2 @@
+// Set from the GitHub release tag in .github/workflows/release.yml.
+const bafbase_version str = "dev"

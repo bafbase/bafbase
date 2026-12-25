@@ -1,0 +1,67 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: ["master", "main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check, Test & Smoke Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Baf
+        run: |
+          curl -fsSL https://baflang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Baffin
+        run: |
+          curl -fsSL https://baffindev.github.io/baffin/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          baf version
+          baf check .
+          baf check ./admin
+          baf check ./cmd/bafbase
+          baf test
+
+      - name: Build binary and smoke test
+        run: |
+          baf build ./cmd/bafbase --optimized --strip -o bafbase
+          ./bafbase version
+          smoke_dir="${{ runner.temp }}/bafbase-smoke"
+          rm -rf "$smoke_dir"
+          ./bafbase admin upsert ci@example.com supersecret123 --dir "$smoke_dir"
+          (cd example && ../bafbase serve --dir "$smoke_dir" --addr 127.0.0.1:18099 &)
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:18099/api/v1/health >/dev/null 2>&1; then break; fi
+            sleep 0.1
+          done
+          curl -sf http://127.0.0.1:18099/api/v1/health | grep -q '"status":"ok"'
+          curl -sf http://127.0.0.1:18099/ | grep -q '<title>BafRecipes'
+          kill "$server_pid" && wait "$server_pid" 2>/dev/null || true
+          rm -rf "$smoke_dir"
+
+      - name: Smoke test docs build
+        run: |
+          baffin build docs --clean --search-index --stats
+          test -f docs/public/index.html
+          test -f docs/public/guide/getting-started/index.html
+          test -f docs/public/guide/benchmarks/index.html
+          test -f docs/public/sitemap.xml
+          test -f docs/public/search.json

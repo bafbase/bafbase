@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block main %}
+<div class="doc-shell">
+  <aside class="toc" aria-label="On this page">
+    <div class="toc-title">On this page</div>
+    <ul>
+    {% for _, h in .headings %}
+      {% if h.level >= 2 and h.level <= 3 %}
+      <li class="{% if h.level == 3 %}h3{% endif %}"><a href="#{{ h.id }}">{{ h.text }}</a></li>
+      {% endif %}
+    {% endfor %}
+    </ul>
+  </aside>
+  <article>
+    <h1>{{ .title }}</h1>
+    <p class="meta">{{ .reading_time | reading_label }}</p>
+    {{ .content }}
+    <nav class="pager">
+      <span>{% if .next %}<a href="{{ .next.url | abs_url }}">&larr; {{ .next.title }}</a>{% endif %}</span>
+      <span>{% if .prev %}<a href="{{ .prev.url | abs_url }}">{{ .prev.title }} &rarr;</a>{% endif %}</span>
+    </nav>
+  </article>
+</div>
+{% endblock %}

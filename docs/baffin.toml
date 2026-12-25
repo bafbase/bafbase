@@ -1,0 +1,8 @@
+title = "BafBase"
+base_url = "https://bafbase.github.io/bafbase"
+description = "Single-binary, pure-Baf Backend-as-a-Service with embedded SQL, WebSockets, Auth, and Admin UI."
+language = "en"
+paginate = 50
+taxonomies = ["tags"]
+rss = true
+sitemap = true

@@ -1,0 +1,670 @@
+import (
+	"encoding/json"
+	"errors"
+	"github.com/twharmon/emsql"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+)
+
+pub type CollectionKind enum {
+	base
+	auth
+}
+
+pub fn (k *CollectionKind) marshal_json() ([]u8, error) {
+	return []u8("\"" + k.name() + "\""), nil
+}
+
+pub fn (k *CollectionKind) unmarshal_json(data []u8) error {
+	var s str
+	try json.unmarshal(data, &s)
+	switch s {
+	case "", "base":
+		*k = .base
+	case "auth":
+		*k = .auth
+	default:
+		return errors.new("invalid collection kind: " + s)
+	}
+	return nil
+}
+
+pub type FieldType enum {
+	text
+	email
+	url
+	int
+	float
+	bool
+	datetime
+	json
+	select
+	relation
+	file
+	password
+}
+
+pub fn (t *FieldType) marshal_json() ([]u8, error) {
+	return []u8("\"" + t.name() + "\""), nil
+}
+
+pub fn (t *FieldType) unmarshal_json(data []u8) error {
+	var s str
+	try json.unmarshal(data, &s)
+	switch s {
+	case "text":
+		*t = .text
+	case "email":
+		*t = .email
+	case "url":
+		*t = .url
+	case "int":
+		*t = .int
+	case "float":
+		*t = .float
+	case "bool":
+		*t = .bool
+	case "datetime":
+		*t = .datetime
+	case "json":
+		*t = .json
+	case "select":
+		*t = .select
+	case "relation":
+		*t = .relation
+	case "file":
+		*t = .file
+	case "password":
+		*t = .password
+	default:
+		return errors.new("invalid field type: " + s)
+	}
+	return nil
+}
+
+pub type OnDelete enum {
+	restrict
+	cascade
+	set_null
+}
+
+pub fn (d *OnDelete) marshal_json() ([]u8, error) {
+	return []u8("\"" + d.name() + "\""), nil
+}
+
+pub fn (d *OnDelete) unmarshal_json(data []u8) error {
+	var s str
+	try json.unmarshal(data, &s)
+	switch s {
+	case "", "restrict":
+		*d = .restrict
+	case "cascade":
+		*d = .cascade
+	case "set_null":
+		*d = .set_null
+	default:
+		return errors.new("invalid on_delete action: " + s)
+	}
+	return nil
+}
+
+pub type Field struct {
+	pub name str
+	@json.rename("type")
+	pub kind FieldType
+	@json.omit_empty()
+	pub required bool
+	@json.omit_empty()
+	pub unique bool
+	@json.omit_empty()
+	pub max_select i64
+	@json.omit_empty()
+	pub min *f64
+	@json.omit_empty()
+	pub max *f64
+	@json.omit_empty()
+	pub pattern str
+	@json.omit_empty()
+	pub values []str
+	@json.omit_empty()
+	pub target str
+	@json.omit_empty()
+	pub on_delete OnDelete
+	@json.omit_empty()
+	pub max_size i64
+	@json.omit_empty()
+	pub mime_types []str
+	@json.omit_empty()
+	pub hidden bool
+}
+
+pub fn (f Field) is_multi() bool {
+	return (f.kind == .select || f.kind == .relation || f.kind == .file) && f.max_select > 1
+}
+
+pub fn (f Field) is_hidden() bool {
+	return f.hidden || f.kind == .password
+}
+
+pub fn (f Field) sql_type() str {
+	switch f.kind {
+	case .text, .email, .url, .select, .relation, .file, .password:
+		return "TEXT"
+	case .int:
+		return "INTEGER"
+	case .float:
+		return "REAL"
+	case .bool:
+		return "BOOLEAN"
+	case .datetime:
+		return "TIMESTAMP"
+	case .json:
+		return "JSON"
+	}
+	return "TEXT"
+}
+
+pub type Rules struct {
+	pub list   *str
+	pub view   *str
+	pub create *str
+	pub update *str
+	pub delete *str
+}
+
+// Helper to create a pointer to a rule expression string.
+pub fn rule(expr str) *str {
+	s := expr
+	return &s
+}
+
+// Helper to create a pointer to an f64 bound (min/max).
+pub fn num_bound(v f64) *f64 {
+	n := v
+	return &n
+}
+
+pub type IndexDef struct {
+	pub name    str
+	pub columns []str
+	@json.omit_empty()
+	pub unique bool
+}
+
+pub type Collection struct {
+	pub id     str
+	pub name   str
+	pub kind   CollectionKind
+	pub fields []Field
+	@json.omit_empty()
+	pub indexes    []IndexDef
+	pub rules      Rules
+	pub revision   i64
+	pub created_at str
+	pub updated_at str
+}
+
+type StoredSchema struct {
+	pub fields  []Field
+	pub indexes []IndexDef
+	pub rules   Rules
+}
+
+pub fn (c *Collection) find_field(name str) *Field {
+	for i := 0; i < len(c.fields); i++ {
+		if c.fields[i].name == name {
+			return &c.fields[i]
+		}
+	}
+	return nil
+}
+
+pub fn (c *Collection) has_column(name str) bool {
+	if name == "id" || name == "created_at" || name == "updated_at" {
+		return true
+	}
+	if c.kind == .auth && (name == "email" || name == "verified") {
+		return true
+	}
+	f := c.find_field(name)
+	return f != nil && !f.is_multi()
+}
+
+pub fn junction_table_name(col_name str, field_name str) str {
+	return "_rel_" + col_name + "_" + field_name
+}
+
+// Validates a SQL-safe identifier: lowercase ASCII letter followed by [a-z0-9_], max 63 chars.
+pub fn is_valid_ident(name str) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	c0 := name[0]
+	if c0 < 'a' || c0 > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_reserved_field_name(name str, kind CollectionKind) bool {
+	if name == "id" || name == "created_at" || name == "updated_at" || name == "expand" {
+		return true
+	}
+	if kind == .auth && (name == "email" || name == "password" || name == "password_hash" || name == "verified") {
+		return true
+	}
+	return false
+}
+
+fn sql_quote_str(s str) str {
+	return "'" + strings.replace(s, "'", "''") + "'"
+}
+
+fn on_delete_sql(d OnDelete) str {
+	switch d {
+	case .cascade:
+		return "CASCADE"
+	case .set_null:
+		return "SET NULL"
+	default:
+		return "RESTRICT"
+	}
+}
+
+fn validate_collection_def(col *Collection, existing map[str]*Collection) error {
+	errs := map[str]str{}
+	if !is_valid_ident(col.name) {
+		errs["name"] = "must start with a lowercase letter and contain only a-z, 0-9, _"
+	}
+	if strings.has_prefix(col.name, "_") {
+		errs["name"] = "cannot start with an underscore"
+	}
+	seen := map[str]bool{}
+	for i, f := range col.fields {
+		prefix := "fields." + f.name
+		if f.name == "" {
+			prefix = "fields[" + strconv.itoa(i) + "]"
+		}
+		if !is_valid_ident(f.name) {
+			errs[prefix] = "invalid field name"
+			continue
+		}
+		if is_reserved_field_name(f.name, col.kind) {
+			errs[prefix] = "reserved field name"
+			continue
+		}
+		if seen[f.name] {
+			errs[prefix] = "duplicate field name"
+			continue
+		}
+		seen[f.name] = true
+
+		if f.kind == .select {
+			if len(f.values) == 0 {
+				errs[prefix] = "select field must define at least one allowed value"
+			}
+			val_seen := map[str]bool{}
+			for _, v := range f.values {
+				if v == "" {
+					errs[prefix] = "select values cannot be empty"
+				}
+				if val_seen[v] {
+					errs[prefix] = "duplicate select value: " + v
+				}
+				val_seen[v] = true
+			}
+		}
+		if f.kind == .relation {
+			if f.target == "" {
+				errs[prefix] = "relation field requires a target collection"
+			} else if f.target != col.name {
+				_, ok := existing[f.target]
+				if !ok {
+					errs[prefix] = "relation target collection not found: " + f.target
+				}
+			}
+			if f.on_delete == .set_null && f.required && !f.is_multi() {
+				errs[prefix] = "required single relation cannot use on_delete=set_null"
+			}
+		}
+		if f.pattern != "" {
+			_ = regexp.compile(f.pattern) catch {
+				errs[prefix] = "invalid regular expression pattern"
+				continue
+			}
+		}
+		if f.min != nil && f.max != nil && *f.min > *f.max {
+			errs[prefix] = "min cannot be greater than max"
+		}
+		if f.unique && f.is_multi() {
+			errs[prefix] = "multi-value fields cannot be unique"
+		}
+	}
+
+	idx_seen := map[str]bool{}
+	for i, idx := range col.indexes {
+		prefix := "indexes[" + strconv.itoa(i) + "]"
+		if !is_valid_ident(idx.name) {
+			errs[prefix] = "invalid index name"
+			continue
+		}
+		if idx_seen[idx.name] {
+			errs[prefix] = "duplicate index name"
+			continue
+		}
+		idx_seen[idx.name] = true
+		if len(idx.columns) == 0 {
+			errs[prefix] = "index must specify at least one column"
+			continue
+		}
+		for _, c := range idx.columns {
+			if !col.has_column(c) {
+				errs[prefix] = "unknown or multi-value column in index: " + c
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return validation_error("invalid collection schema", errs)
+	}
+	return nil
+}
+
+fn build_column_def(f Field) str {
+	var b strings.Builder
+	b.write_string(f.name)
+	b.write_string(" ")
+	b.write_string(f.sql_type())
+	if f.required {
+		b.write_string(" NOT NULL")
+	}
+	if f.unique {
+		b.write_string(" UNIQUE")
+	}
+	if f.kind == .select && len(f.values) > 0 {
+		b.write_string(" CHECK (")
+		b.write_string(f.name)
+		b.write_string(" IN (")
+		for i, v := range f.values {
+			if i > 0 {
+				b.write_string(", ")
+			}
+			b.write_string(sql_quote_str(v))
+		}
+		b.write_string("))")
+	}
+	if f.kind == .relation {
+		b.write_string(" REFERENCES ")
+		b.write_string(f.target)
+		b.write_string("(id) ON DELETE ")
+		b.write_string(on_delete_sql(f.on_delete))
+	}
+	return b.string()
+}
+
+fn create_junction_table(tx *emsql.Tx, col_name str, f Field) error {
+	jname := junction_table_name(col_name, f.name)
+	val_ref := ""
+	if f.kind == .relation {
+		del := "CASCADE"
+		if f.on_delete == .restrict {
+			del = "RESTRICT"
+		}
+		val_ref = " REFERENCES " + f.target + "(id) ON DELETE " + del
+	}
+	ddl := "CREATE TABLE " + jname + " (" +
+		"record_id TEXT NOT NULL REFERENCES " + col_name + "(id) ON DELETE CASCADE, " +
+		"value TEXT NOT NULL" + val_ref + ", " +
+		"ord INTEGER NOT NULL, " +
+		"PRIMARY KEY (record_id, value))"
+	_ = try tx.exec(ddl)
+	_ = try tx.exec("CREATE INDEX idx_" + jname + "_val ON " + jname + " (value, record_id)")
+	return nil
+}
+
+fn create_user_index(tx *emsql.Tx, col_name str, idx IndexDef) error {
+	uniq := ""
+	if idx.unique {
+		uniq = "UNIQUE "
+	}
+	sql_name := "idx_" + col_name + "_" + idx.name
+	ddl := "CREATE " + uniq + "INDEX " + sql_name + " ON " + col_name + " (" + strings.join(idx.columns, ", ") + ")"
+	_ = try tx.exec(ddl)
+	return nil
+}
+
+fn bootstrap_system_tables(db *emsql.DB) error {
+	steps := []emsql.Migration{
+		{
+			name: "001_system_tables",
+			sql: "CREATE TABLE _collections (" +
+			"id TEXT PRIMARY KEY, " +
+			"name TEXT NOT NULL UNIQUE, " +
+			"kind TEXT NOT NULL, " +
+			"schema_json TEXT NOT NULL, " +
+			"revision INTEGER NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"updated_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE TABLE _admins (" +
+			"id TEXT PRIMARY KEY, " +
+			"email TEXT NOT NULL UNIQUE, " +
+			"password_hash TEXT NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"updated_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE TABLE _sessions (" +
+			"id TEXT PRIMARY KEY, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"token_hash TEXT NOT NULL UNIQUE, " +
+			"user_agent TEXT NOT NULL DEFAULT '', " +
+			"ip TEXT NOT NULL DEFAULT '', " +
+			"expires_at TIMESTAMP NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE INDEX idx_sessions_owner ON _sessions (collection, record_id); " +
+			"CREATE TABLE _api_keys (" +
+			"id TEXT PRIMARY KEY, " +
+			"name TEXT NOT NULL, " +
+			"prefix TEXT NOT NULL, " +
+			"key_hash TEXT NOT NULL UNIQUE, " +
+			"scopes_json TEXT NOT NULL, " +
+			"expires_at TIMESTAMP, " +
+			"created_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE TABLE _settings (" +
+			"key TEXT PRIMARY KEY, " +
+			"value_json TEXT NOT NULL, " +
+			"updated_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE TABLE _webhooks (" +
+			"id TEXT PRIMARY KEY, " +
+			"name TEXT NOT NULL, " +
+			"collection TEXT NOT NULL, " +
+			"events_json TEXT NOT NULL, " +
+			"url TEXT NOT NULL, " +
+			"secret TEXT NOT NULL, " +
+			"enabled BOOLEAN NOT NULL DEFAULT TRUE, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"updated_at TIMESTAMP NOT NULL" +
+			");",
+		},
+		{
+			name: "002_auth_flows_and_oauth",
+			sql: "CREATE TABLE _action_tokens (" +
+			"id TEXT PRIMARY KEY, " +
+			"purpose TEXT NOT NULL, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"token_hash TEXT NOT NULL UNIQUE, " +
+			"expires_at TIMESTAMP NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE INDEX idx_action_tokens_owner ON _action_tokens (purpose, collection, record_id); " +
+			"CREATE TABLE _oauth_links (" +
+			"id TEXT PRIMARY KEY, " +
+			"provider TEXT NOT NULL, " +
+			"provider_user_id TEXT NOT NULL, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"UNIQUE (provider, provider_user_id)" +
+			"); " +
+			"CREATE INDEX idx_oauth_links_record ON _oauth_links (collection, record_id); " +
+			"CREATE TABLE _oauth_states (" +
+			"state TEXT PRIMARY KEY, " +
+			"collection TEXT NOT NULL, " +
+			"provider TEXT NOT NULL, " +
+			"code_verifier TEXT NOT NULL, " +
+			"redirect_url TEXT NOT NULL, " +
+			"expires_at TIMESTAMP NOT NULL" +
+			");",
+		},
+	}
+	_, err := db.migrate(steps)
+	return err
+}
+
+type SchemaStore struct {
+	mu          sync.Mutex
+	by_name     map[str]*Collection
+	by_id       map[str]*Collection
+	ast_cache   map[str]*ExprNode
+	filter_lock sync.Mutex
+}
+
+fn new_schema_store() *SchemaStore {
+	return &SchemaStore{
+		by_name: map[str]*Collection{},
+		by_id: map[str]*Collection{},
+		ast_cache: map[str]*ExprNode{},
+	}
+}
+
+fn (s *SchemaStore) load(db *emsql.DB) error {
+	loaded := map[str]*Collection{}
+	loaded_id := map[str]*Collection{}
+	try db.read(tx => {
+		try for row := range tx.query("SELECT id, name, kind, schema_json, revision, created_at, updated_at FROM _collections ORDER BY name") {
+			id := try row.get<str>("id")
+			name := try row.get<str>("name")
+			kind_s := try row.get<str>("kind")
+			schema_s := try row.get<str>("schema_json")
+			rev := try row.get<i64>("revision")
+			created_t := try row.get<time.Time>("created_at")
+			updated_t := try row.get<time.Time>("updated_at")
+
+			var stored StoredSchema
+			try json.unmarshal([]u8(schema_s), &stored)
+			kind := CollectionKind.base
+			if kind_s == "auth" {
+				kind = .auth
+			}
+			col := &Collection{
+				id: id,
+				name: name,
+				kind: kind,
+				fields: stored.fields,
+				indexes: stored.indexes,
+				rules: stored.rules,
+				revision: rev,
+				created_at: time.format_rfc3339(created_t),
+				updated_at: time.format_rfc3339(updated_t),
+			}
+			loaded[name] = col
+			loaded_id[id] = col
+		}
+		return nil
+	})
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.by_name = loaded
+	s.by_id = loaded_id
+	return nil
+}
+
+fn (s *SchemaStore) get(name str) *Collection {
+	s.mu.lock()
+	defer s.mu.unlock()
+	col, ok := s.by_name[name]
+	if !ok {
+		return nil
+	}
+	return col
+}
+
+fn (s *SchemaStore) snapshot() map[str]*Collection {
+	s.mu.lock()
+	defer s.mu.unlock()
+	out := make(map[str]*Collection, len(s.by_name))
+	for k, v := range s.by_name {
+		out[k] = v
+	}
+	return out
+}
+
+fn (s *SchemaStore) list() []*Collection {
+	s.mu.lock()
+	defer s.mu.unlock()
+	out := make([]*Collection, 0, len(s.by_name))
+	for _, v := range s.by_name {
+		out = append(out, v)
+	}
+	// Deterministic name ordering (insertion sort; collections count is small)
+	for i := 1; i < len(out); i++ {
+		cur := out[i]
+		j := i - 1
+		for j >= 0 && out[j].name > cur.name {
+			out[j + 1] = out[j]
+			j--
+		}
+		out[j + 1] = cur
+	}
+	return out
+}
+
+fn (s *SchemaStore) put(col *Collection) void {
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.by_name[col.name] = col
+	s.by_id[col.id] = col
+}
+
+fn (s *SchemaStore) remove(name str) void {
+	s.mu.lock()
+	defer s.mu.unlock()
+	if col, ok := s.by_name[name]; ok {
+		delete(s.by_name, name)
+		delete(s.by_id, col.id)
+	}
+}
+
+fn (s *SchemaStore) parse_expr_cached(expr str) (*ExprNode, error) {
+	s.filter_lock.lock()
+	if cached, ok := s.ast_cache[expr]; ok {
+		s.filter_lock.unlock()
+		return cached, nil
+	}
+	s.filter_lock.unlock()
+
+	parsed := try parse_filter(expr)
+
+	s.filter_lock.lock()
+	if len(s.ast_cache) > 2048 {
+		s.ast_cache = map[str]*ExprNode{}
+	}
+	s.ast_cache[expr] = parsed
+	s.filter_lock.unlock()
+	return parsed, nil
+}

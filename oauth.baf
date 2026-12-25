@@ -1,0 +1,408 @@
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+	"uuid"
+)
+
+pub type PublicOAuthProvider struct {
+	pub name         str
+	pub display_name str
+}
+
+pub type OAuthStartResult struct {
+	pub url   str
+	pub state str
+}
+
+pub type OAuthCompleteResult struct {
+	pub auth         AuthResult
+	pub redirect_url str
+	pub is_new_user  bool
+}
+
+fn resolve_oauth_preset(cfg OAuthProviderConfig) OAuthProviderConfig {
+	p := cfg
+	switch strings.to_lower(cfg.name) {
+	case "github":
+		if p.display_name == "" {
+			p.display_name = "GitHub"
+		}
+		if p.auth_url == "" {
+			p.auth_url = "https://github.com/login/oauth/authorize"
+		}
+		if p.token_url == "" {
+			p.token_url = "https://github.com/login/oauth/access_token"
+		}
+		if p.userinfo_url == "" {
+			p.userinfo_url = "https://api.github.com/user"
+		}
+		if len(p.scopes) == 0 {
+			p.scopes = []str{"read:user", "user:email"}
+		}
+	case "google":
+		if p.display_name == "" {
+			p.display_name = "Google"
+		}
+		if p.auth_url == "" {
+			p.auth_url = "https://accounts.google.com/o/oauth2/v2/auth"
+		}
+		if p.token_url == "" {
+			p.token_url = "https://oauth2.googleapis.com/token"
+		}
+		if p.userinfo_url == "" {
+			p.userinfo_url = "https://openidconnect.googleapis.com/v1/userinfo"
+		}
+		if len(p.scopes) == 0 {
+			p.scopes = []str{"openid", "email", "profile"}
+		}
+	case "discord":
+		if p.display_name == "" {
+			p.display_name = "Discord"
+		}
+		if p.auth_url == "" {
+			p.auth_url = "https://discord.com/api/oauth2/authorize"
+		}
+		if p.token_url == "" {
+			p.token_url = "https://discord.com/api/oauth2/token"
+		}
+		if p.userinfo_url == "" {
+			p.userinfo_url = "https://discord.com/api/users/@me"
+		}
+		if len(p.scopes) == 0 {
+			p.scopes = []str{"identify", "email"}
+		}
+	default:
+		if p.display_name == "" {
+			p.display_name = cfg.name
+		}
+		if len(p.scopes) == 0 {
+			p.scopes = []str{"openid", "email", "profile"}
+		}
+	}
+	return p
+}
+
+pub fn (a *App) list_enabled_oauth_providers() []PublicOAuthProvider {
+	s := a.get_settings()
+	out := make([]PublicOAuthProvider, 0)
+	for name, cfg := range s.oauth_providers {
+		if !cfg.enabled || cfg.client_id == "" {
+			continue
+		}
+		if cfg.name == "" {
+			cfg.name = name
+		}
+		p := resolve_oauth_preset(cfg)
+		out = append(out, PublicOAuthProvider{name: name, display_name: p.display_name})
+	}
+	return out
+}
+
+fn (a *App) get_enabled_oauth_provider(name str) (OAuthProviderConfig, error) {
+	s := a.get_settings()
+	cfg, ok := s.oauth_providers[name]
+	if !ok || !cfg.enabled {
+		return OAuthProviderConfig{}, not_found("oauth provider not enabled: " + name)
+	}
+	if cfg.name == "" {
+		cfg.name = name
+	}
+	p := resolve_oauth_preset(cfg)
+	if p.client_id == "" || p.auth_url == "" || p.token_url == "" || p.userinfo_url == "" {
+		return OAuthProviderConfig{}, bad_request("oauth_misconfigured", "oauth provider '" + name + "' is missing required settings")
+	}
+	return p, nil
+}
+
+fn pkce_challenge_s256(verifier str) str {
+	sum := sha256.sum256([]u8(verifier))
+	return base64.raw_url.encode_to_string(sum[:])
+}
+
+pub fn (a *App) start_oauth(col_name str, provider_name str, callback_url str, redirect_url str) (OAuthStartResult, error) {
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return OAuthStartResult{}, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	p := try a.get_enabled_oauth_provider(provider_name)
+
+	state := random_token(24)
+	verifier := random_token(32)
+	challenge := pkce_challenge_s256(verifier)
+	exp := time.now().add(time.minutes(10))
+
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _oauth_states (state, collection, provider, code_verifier, redirect_url, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
+			state,
+			col.name,
+			provider_name,
+			verifier,
+			redirect_url,
+			exp,
+		)
+		return nil
+	})
+	if err != nil {
+		return OAuthStartResult{}, translate_db_error(err)
+	}
+
+	var vals url.Values
+	vals.add("client_id", p.client_id)
+	vals.add("redirect_uri", callback_url)
+	vals.add("response_type", "code")
+	vals.add("scope", strings.join(p.scopes, " "))
+	vals.add("state", state)
+	vals.add("code_challenge", challenge)
+	vals.add("code_challenge_method", "S256")
+
+	sep := "?"
+	if strings.contains(p.auth_url, "?") {
+		sep = "&"
+	}
+	return OAuthStartResult{
+		url: p.auth_url + sep + vals.encode(),
+		state: state,
+	}, nil
+}
+
+type OAuthUserInfo struct {
+	provider_user_id str
+	email            str
+	name             str
+}
+
+fn exchange_oauth_token(client *http.Client, p OAuthProviderConfig, code str, verifier str, callback_url str) (str, error) {
+	var form url.Values
+	form.add("grant_type", "authorization_code")
+	form.add("client_id", p.client_id)
+	form.add("client_secret", p.client_secret)
+	form.add("code", code)
+	form.add("redirect_uri", callback_url)
+	form.add("code_verifier", verifier)
+
+	req := try http.new_request(http.method_post, p.token_url, bytes.new_buffer_string(form.encode()))
+	req.header.set("Content-Type", "application/x-www-form-urlencoded")
+	req.header.set("Accept", "application/json")
+	resp := try client.do(req)
+	body := try resp.read_all(256 * 1024)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return "", bad_request("oauth_token_exchange_failed", "provider token exchange returned HTTP " + http.status_text(resp.status_code))
+	}
+	v := json.parse(body) catch {
+		return "", bad_request("oauth_token_exchange_failed", "invalid JSON from provider token endpoint")
+	}
+	if v.kind != .object {
+		return "", bad_request("oauth_token_exchange_failed", "unexpected token response")
+	}
+	if at, ok := v.obj["access_token"]; ok && at.kind == .string && at.s != "" {
+		return at.s, nil
+	}
+	return "", bad_request("oauth_token_exchange_failed", "provider did not return access_token")
+}
+
+fn fetch_oauth_userinfo(client *http.Client, p OAuthProviderConfig, access_token str) (OAuthUserInfo, error) {
+	req := try http.new_request(http.method_get, p.userinfo_url, nil)
+	req.header.set("Authorization", "Bearer " + access_token)
+	req.header.set("Accept", "application/json")
+	req.header.set("User-Agent", "bafbase-oauth")
+	resp := try client.do(req)
+	body := try resp.read_all(256 * 1024)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return OAuthUserInfo{}, bad_request("oauth_userinfo_failed", "provider userinfo returned HTTP " + http.status_text(resp.status_code))
+	}
+	v := json.parse(body) catch {
+		return OAuthUserInfo{}, bad_request("oauth_userinfo_failed", "invalid JSON from userinfo endpoint")
+	}
+	if v.kind != .object {
+		return OAuthUserInfo{}, bad_request("oauth_userinfo_failed", "unexpected userinfo payload")
+	}
+
+	var pid str
+	if sub, ok := v.obj["sub"]; ok && sub.kind == .string {
+		pid = sub.s
+	} else if idv, ok := v.obj["id"]; ok {
+		if idv.kind == .string {
+			pid = idv.s
+		} else if idv.kind == .number {
+			pid = json_num_id(idv.num)
+		}
+	}
+	if pid == "" {
+		return OAuthUserInfo{}, bad_request("oauth_userinfo_failed", "provider userinfo missing sub/id")
+	}
+
+	email := ""
+	if em, ok := v.obj["email"]; ok && em.kind == .string {
+		email = strings.to_lower(strings.trim_space(em.s))
+	}
+	name := ""
+	if nm, ok := v.obj["name"]; ok && nm.kind == .string {
+		name = nm.s
+	} else if lg, ok := v.obj["login"]; ok && lg.kind == .string {
+		name = lg.s
+	}
+
+	return OAuthUserInfo{
+		provider_user_id: pid,
+		email: email,
+		name: name,
+	}, nil
+}
+
+fn json_num_id(n f64) str {
+	b, err := json.marshal(&n)
+	if err != nil {
+		return ""
+	}
+	return str(b)
+}
+
+pub fn (a *App) complete_oauth(
+	col_name str,
+	provider_name str,
+	state str,
+	code str,
+	callback_url str,
+	ua str,
+	ip str,
+) (OAuthCompleteResult, error) {
+	if state == "" || code == "" {
+		return OAuthCompleteResult{}, bad_request("invalid_oauth_callback", "missing state or code")
+	}
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return OAuthCompleteResult{}, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	p := try a.get_enabled_oauth_provider(provider_name)
+
+	// Consume state atomically
+	now := time.now()
+	var verifier str
+	var redirect_url str
+	state_ok := false
+	err := a.db.write(tx => {
+		var exp time.Time
+		try for row := range tx.query(
+			"SELECT code_verifier, redirect_url, expires_at FROM _oauth_states WHERE state = $1 AND collection = $2 AND provider = $3 LIMIT 1",
+			state,
+			col.name,
+			provider_name,
+		) {
+			verifier = try row.get<str>("code_verifier")
+			redirect_url = try row.get<str>("redirect_url")
+			exp = try row.get<time.Time>("expires_at")
+			state_ok = true
+		}
+		if !state_ok {
+			return bad_request("invalid_oauth_state", "unknown or expired oauth state")
+		}
+		_ = try tx.exec("DELETE FROM _oauth_states WHERE state = $1", state)
+		if !exp.after(now) {
+			return bad_request("expired_oauth_state", "oauth state expired")
+		}
+		return nil
+	})
+	if err != nil {
+		return OAuthCompleteResult{}, translate_db_error(err)
+	}
+
+	client := http.Client{timeout: time.seconds(15)}
+	provider_tok := try exchange_oauth_token(&client, p, code, verifier, callback_url)
+	uinfo := try fetch_oauth_userinfo(&client, p, provider_tok)
+
+	// 1. Check existing _oauth_links
+	var rec_id str
+	found := false
+	err = a.db.read(tx => {
+		try for row := range tx.query(
+			"SELECT record_id FROM _oauth_links WHERE provider = $1 AND provider_user_id = $2 AND collection = $3 LIMIT 1",
+			provider_name,
+			uinfo.provider_user_id,
+			col.name,
+		) {
+			rec_id = try row.get<str>("record_id")
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		return OAuthCompleteResult{}, translate_db_error(err)
+	}
+
+	is_new := false
+	if !found && uinfo.email != "" {
+		// 2. Link to existing record with same email if present
+		existing_id, has_email, ferr := a.find_auth_record_id_by_email(col.name, uinfo.email)
+		if ferr != nil {
+			return OAuthCompleteResult{}, ferr
+		}
+		if has_email {
+			rec_id = existing_id
+			found = true
+		}
+	}
+
+	if !found {
+		// 3. Create new verified auth user
+		email := uinfo.email
+		if email == "" {
+			email = uinfo.provider_user_id + "@" + provider_name + ".oauth.local"
+		}
+		input := map[str]json.Value{
+			"email": json.string_val(email),
+			"password": json.string_val(random_token(32)),
+			"verified": json.bool_val(true),
+		}
+		if uinfo.name != "" {
+			if col.find_field("name") != nil {
+				input["name"] = json.string_val(uinfo.name)
+			} else if col.find_field("display_name") != nil {
+				input["display_name"] = json.string_val(uinfo.name)
+			}
+		}
+		created := try a.create_record(col.name, input, admin_auth())
+		rec_id = created["id"].s
+		is_new = true
+	}
+
+	// Ensure _oauth_links row exists
+	link_id := uuid.new_v7().string()
+	err = a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _oauth_links (id, provider, provider_user_id, collection, record_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (provider, provider_user_id) DO NOTHING",
+			link_id,
+			provider_name,
+			uinfo.provider_user_id,
+			col.name,
+			rec_id,
+			time.now(),
+		)
+		return nil
+	})
+	if err != nil {
+		return OAuthCompleteResult{}, translate_db_error(err)
+	}
+
+	rec := try a.get_record(col.name, rec_id, admin_auth(), nil, nil)
+	access_tok, refresh_tok, exp, err := a.issue_session_tokens(col.name, rec_id, false, ua, ip)
+	if err != nil {
+		return OAuthCompleteResult{}, err
+	}
+	return OAuthCompleteResult{
+		auth: AuthResult{
+			access_token: access_tok,
+			refresh_token: refresh_tok,
+			expires_at: time.format_rfc3339(exp),
+			record: rec,
+		},
+		redirect_url: redirect_url,
+		is_new_user: is_new,
+	}, nil
+}

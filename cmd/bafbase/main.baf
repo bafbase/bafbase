@@ -1,0 +1,96 @@
+import (
+	"fmt"
+	"github.com/bafbase/bafbase"
+	"github.com/bafbase/bafbase/admin"
+	"io/fs"
+	"net/http"
+	"os"
+	"strings"
+	"task"
+)
+
+fn main() error {
+	addr := "127.0.0.1:8090"
+	dir := "./bb_data"
+	dev_ui := ""
+	public_dir := ""
+	tls_hosts := ""
+	tls_email := ""
+	no_ratelimit := false
+
+	args := os.args()
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "serve":
+			continue
+		case "--addr":
+			if i + 1 < len(args) {
+				i++
+				addr = args[i]
+			}
+		case "--dir":
+			if i + 1 < len(args) {
+				i++
+				dir = args[i]
+			}
+		case "--dev-ui":
+			if i + 1 < len(args) {
+				i++
+				dev_ui = args[i]
+			}
+		case "--public":
+			if i + 1 < len(args) {
+				i++
+				public_dir = args[i]
+			}
+		case "--tls-hosts":
+			if i + 1 < len(args) {
+				i++
+				tls_hosts = args[i]
+			}
+		case "--tls-email":
+			if i + 1 < len(args) {
+				i++
+				tls_email = args[i]
+			}
+		case "--no-ratelimit":
+			no_ratelimit = true
+		default:
+		}
+	}
+
+	app := try bafbase.open_with(bafbase.Options{
+		data_dir: dir,
+		disable_ratelimit: no_ratelimit,
+	})
+	defer app.close()
+
+	if dev_ui != "" {
+		try admin.mount_dir(app, "/_/", dev_ui)
+	} else {
+		try admin.mount(app, "/_/")
+	}
+
+	if public_dir != "" {
+		try app.router().handle("GET /", http.file_server(fs.dir_fs(public_dir)))
+	}
+
+	if tls_hosts != "" {
+		raw := strings.split(tls_hosts, ",")
+		hosts := make([]str, 0, len(raw))
+		for _, h := range raw {
+			if trimmed := strings.trim_space(h); trimmed != "" {
+				hosts = append(hosts, trimmed)
+			}
+		}
+		return task.scope(s => {
+			app.start_background(s)
+			fmt.printf("bafbase listening with Auto-TLS on :443 for %s (data: %s)\n", tls_hosts, dir)
+			fmt.printf("Admin UI: https://%s/_/\n", hosts[0])
+			return app.serve_auto_tls(hosts, tls_email, ":80", ":443")
+		})
+	}
+	fmt.printf("bafbase listening on http://%s (data: %s)\n", addr, dir)
+	fmt.printf("Admin UI: http://%s/_/\n", addr)
+	return app.serve_graceful(addr)
+}

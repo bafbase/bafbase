@@ -1,0 +1,267 @@
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"net/http"
+	"strings"
+	"sync"
+	"task"
+	"time"
+	"uuid"
+)
+
+pub type WebhookConfig struct {
+	pub id         str
+	pub name       str
+	pub collection str
+	pub events     []str
+	pub url        str
+	@json.omit_empty()
+	pub secret     str
+	pub enabled    bool
+	pub created_at str
+	pub updated_at str
+}
+
+type WebhookDelivery struct {
+	webhook WebhookConfig
+	payload []u8
+	event   str
+}
+
+type WebhookBody struct {
+	pub id         str
+	pub timestamp  str
+	pub collection str
+	pub action     str
+	pub record     Record
+}
+
+pub type WebhookDispatcher struct {
+	mu          sync.Mutex
+	hooks       []WebhookConfig
+	queue       *task.Channel<WebhookDelivery>
+	client      http.Client
+	async_on    bool
+	max_retries i64
+}
+
+fn new_webhook_dispatcher() *WebhookDispatcher {
+	return &WebhookDispatcher{
+		hooks: []WebhookConfig{},
+		queue: task.channel<WebhookDelivery>(256),
+		client: http.Client{timeout: time.seconds(10)},
+		max_retries: 3,
+	}
+}
+
+fn (d *WebhookDispatcher) load(db *emsql.DB) error {
+	loaded := make([]WebhookConfig, 0)
+	try db.read(tx => {
+		try for row := range tx.query("SELECT id, name, collection, events_json, url, secret, enabled, created_at, updated_at FROM _webhooks ORDER BY created_at DESC") {
+			events_s := try row.get<str>("events_json")
+			var events []str
+			try json.unmarshal([]u8(events_s), &events)
+			ct := try row.get<time.Time>("created_at")
+			ut := try row.get<time.Time>("updated_at")
+			loaded = append(loaded, WebhookConfig{
+				id: try row.get<str>("id"),
+				name: try row.get<str>("name"),
+				collection: try row.get<str>("collection"),
+				events: events,
+				url: try row.get<str>("url"),
+				secret: try row.get<str>("secret"),
+				enabled: try row.get<bool>("enabled"),
+				created_at: time.format_rfc3339(ct),
+				updated_at: time.format_rfc3339(ut),
+			})
+		}
+		return nil
+	})
+	d.mu.lock()
+	defer d.mu.unlock()
+	d.hooks = loaded
+	return nil
+}
+
+fn (d *WebhookDispatcher) start(s task.Scope) void {
+	d.mu.lock()
+	d.async_on = true
+	d.mu.unlock()
+
+	s.spawn(() error => {
+		for !task.canceled() {
+			deliv := d.queue.recv() catch {
+				return nil
+			}
+			d.deliver_with_retries(deliv)
+		}
+		return nil
+	})
+}
+
+fn webhook_matches(w WebhookConfig, ev *RecordEvent) bool {
+	if !w.enabled {
+		return false
+	}
+	if w.collection != "*" && w.collection != ev.collection {
+		return false
+	}
+	for _, e := range w.events {
+		if e == "*" || e == ev.action {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn sign_webhook_payload(secret str, payload []u8) str {
+	sig := hmac.sum(sha256.new, []u8(secret), payload)
+	return "sha256=" + hex.encode_to_string(sig)
+}
+
+fn (d *WebhookDispatcher) enqueue(ev *RecordEvent) void {
+	d.mu.lock()
+	matching := make([]WebhookConfig, 0)
+	for _, w := range d.hooks {
+		if webhook_matches(w, ev) {
+			matching = append(matching, w)
+		}
+	}
+	is_async := d.async_on
+	d.mu.unlock()
+
+	if len(matching) == 0 {
+		return
+	}
+
+	body := WebhookBody{
+		id: uuid.new_v7().string(),
+		timestamp: time.format_rfc3339(time.now()),
+		collection: ev.collection,
+		action: ev.action,
+		record: ev.record,
+	}
+	payload := json.marshal(&body) catch {
+		return
+	}
+	event_name := ev.collection + "." + ev.action
+
+	for _, w := range matching {
+		deliv := WebhookDelivery{webhook: w, payload: payload, event: event_name}
+		if is_async {
+			_, _ = d.queue.try_send(deliv)
+		} else {
+			d.deliver_with_retries(deliv)
+		}
+	}
+}
+
+fn (d *WebhookDispatcher) deliver_with_retries(deliv WebhookDelivery) void {
+	retries := d.max_retries
+	if retries < 1 {
+		retries = 1
+	}
+	for attempt := 0; attempt < retries; attempt++ {
+		if attempt > 0 {
+			backoff_ms := i64(250) << i64(attempt - 1)
+			_ = task.sleep(time.milliseconds(backoff_ms))
+		}
+		req := http.new_request(http.method_post, deliv.webhook.url, bytes.new_buffer(deliv.payload)) catch {
+			return
+		}
+		req.header.set("Content-Type", "application/json")
+		req.header.set("X-BafBase-Event", deliv.event)
+		if deliv.webhook.secret != "" {
+			req.header.set("X-BafBase-Signature", sign_webhook_payload(deliv.webhook.secret, deliv.payload))
+		}
+		resp, err := d.client.do(req)
+		if err != nil {
+			continue
+		}
+		_, _ = resp.read_all(4096)
+		if resp.status_code >= 200 && resp.status_code < 300 {
+			return
+		}
+	}
+}
+
+// --- App CRUD for Webhooks ---
+
+pub fn (a *App) list_webhooks() []WebhookConfig {
+	a.webhooks.mu.lock()
+	defer a.webhooks.mu.unlock()
+	out := make([]WebhookConfig, len(a.webhooks.hooks))
+	copy(out, a.webhooks.hooks)
+	return out
+}
+
+pub fn (a *App) create_webhook(cfg WebhookConfig) (WebhookConfig, error) {
+	errs := map[str]str{}
+	if strings.trim_space(cfg.name) == "" {
+		errs["name"] = "is required"
+	}
+	if cfg.collection == "" {
+		cfg.collection = "*"
+	}
+	if !is_valid_url(cfg.url) {
+		errs["url"] = "must be a valid http(s) URL"
+	}
+	if len(cfg.events) == 0 {
+		cfg.events = []str{"create", "update", "delete"}
+	}
+	if len(errs) > 0 {
+		return WebhookConfig{}, validation_error("invalid webhook", errs)
+	}
+
+	id := uuid.new_v7().string()
+	if cfg.secret == "" {
+		cfg.secret = "whsec_" + random_token(24)
+	}
+	events_bytes := try json.marshal(&cfg.events)
+	now := time.now()
+	now_s := time.format_rfc3339(now)
+	cfg.id = id
+	cfg.name = strings.trim_space(cfg.name)
+	cfg.created_at = now_s
+	cfg.updated_at = now_s
+
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _webhooks (id, name, collection, events_json, url, secret, enabled, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+			cfg.id,
+			cfg.name,
+			cfg.collection,
+			str(events_bytes),
+			cfg.url,
+			cfg.secret,
+			cfg.enabled,
+			now,
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return WebhookConfig{}, translate_db_error(err)
+	}
+	try a.webhooks.load(a.db)
+	return cfg, nil
+}
+
+pub fn (a *App) delete_webhook(id str) error {
+	err := a.db.write(tx => {
+		res := try tx.exec("DELETE FROM _webhooks WHERE id = $1", id)
+		if res.rows_affected == 0 {
+			return not_found("webhook not found")
+		}
+		return nil
+	})
+	if err != nil {
+		return translate_db_error(err)
+	}
+	try a.webhooks.load(a.db)
+	return nil
+}

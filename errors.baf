@@ -1,0 +1,82 @@
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+)
+
+// ApiError represents a structured HTTP/domain error returned by bafbase.
+pub type ApiError struct {
+	pub status  i64
+	pub code    str
+	pub message str
+	pub fields  map[str]str
+}
+
+pub fn (e *ApiError) error() str {
+	return e.code + ": " + e.message
+}
+
+type ErrorBody struct {
+	pub code    str
+	pub message str
+	@json.omit_empty()
+	pub fields map[str]str
+}
+
+type ErrorEnvelope struct {
+	@json.rename("error")
+	pub err ErrorBody
+}
+
+pub fn (e *ApiError) to_json() []u8 {
+	env := ErrorEnvelope{
+		err: ErrorBody{
+			code: e.code,
+			message: e.message,
+			fields: e.fields,
+		},
+	}
+	b := json.marshal(&env) catch {
+		return []u8("{\"error\":{\"code\":\"internal_error\",\"message\":\"failed to encode error\"}}")
+	}
+	return b
+}
+
+pub fn bad_request(code str, message str) *ApiError {
+	return &ApiError{status: http.status_bad_request, code: code, message: message}
+}
+
+pub fn unauthorized(message str) *ApiError {
+	return &ApiError{status: http.status_unauthorized, code: "unauthorized", message: message}
+}
+
+pub fn forbidden(message str) *ApiError {
+	return &ApiError{status: http.status_forbidden, code: "forbidden", message: message}
+}
+
+pub fn not_found(message str) *ApiError {
+	return &ApiError{status: http.status_not_found, code: "not_found", message: message}
+}
+
+pub fn conflict(code str, message str) *ApiError {
+	return &ApiError{status: 409, code: code, message: message}
+}
+
+pub fn validation_error(message str, fields map[str]str) *ApiError {
+	return &ApiError{status: 422, code: "validation_failed", message: message, fields: fields}
+}
+
+pub fn internal_error(message str) *ApiError {
+	return &ApiError{status: http.status_internal_server_error, code: "internal_error", message: message}
+}
+
+pub fn as_api_error(err error) *ApiError {
+	if err == nil {
+		return nil
+	}
+	api_err, ok := errors.as<*ApiError>(err)
+	if ok {
+		return api_err
+	}
+	return internal_error(err.error())
+}

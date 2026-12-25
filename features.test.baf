@@ -1,0 +1,392 @@
+import (
+	"bytes"
+	"crypto/argon2"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"task"
+	"testing"
+)
+
+fn extract_token_from_mail(text str) str {
+	_, tail, ok := strings.cut(text, "Token: ")
+	if !ok {
+		return ""
+	}
+	return strings.trim_space(tail)
+}
+
+fn test_settings_cors_verification_and_password_reset(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	mm := new_memory_mailer()
+	app.set_mailer(mm)
+	admin_tok := setup_test_admin_token(t, app)
+	admin_hdr := map[str]str{"Authorization": "Bearer " + admin_tok}
+
+	// Update settings with explicit CORS origin
+	upd := do_http_hdr(t, app, "PATCH", "/api/v1/admin/settings", `{
+		"app_name": "MyApp",
+		"app_url": "https://myapp.test",
+		"cors_origins": ["https://app.example.com"],
+		"log_retention_days": 14,
+		"mailer": {"mode": "none"},
+		"oauth_providers": {}
+	}`, admin_hdr)
+	if upd.status_code != 200 {
+		fail_now(t, "update settings failed: " + upd.body.string())
+	}
+
+	// CORS preflight allowed origin -> 204 with headers
+	pref := do_http_hdr(t, app, "OPTIONS", "/api/v1/health", "", map[str]str{"Origin": "https://app.example.com"})
+	if pref.status_code != 204 {
+		t.error("expected 204 on allowed CORS preflight")
+	}
+	if pref.header.get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.error("missing Access-Control-Allow-Origin header")
+	}
+	if pref.header.get("Access-Control-Allow-Credentials") != "true" {
+		t.error("expected Access-Control-Allow-Credentials=true for explicit origin")
+	}
+
+	// Disallowed origin does not receive ACAO header
+	bad_cors := do_http_hdr(t, app, "GET", "/api/v1/health", "", map[str]str{"Origin": "https://evil.example.com"})
+	if bad_cors.header.get("Access-Control-Allow-Origin") != "" {
+		t.error("disallowed origin should not receive ACAO header")
+	}
+
+	// Create users auth collection and register an unverified user
+	_, err := app.create_collection(Collection{
+		name: "users",
+		kind: .auth,
+		rules: Rules{
+			list: rule("id = @auth.id"),
+			view: rule("id = @auth.id"),
+			create: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	reg := do_http(t, app, "POST", "/api/v1/auth/users/register", `{"email":"ver@baf.dev","password":"oldpassword123"}`)
+	if reg.status_code != 201 {
+		fail_now(t, "register failed: " + reg.body.string())
+	}
+	reg_v := json.parse(reg.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	uid := reg_v.obj["id"].s
+	if reg_v.obj["verified"].b {
+		t.error("expected new user to start unverified")
+	}
+
+	// Request & confirm email verification
+	rv := do_http(t, app, "POST", "/api/v1/auth/users/request-verification", `{"email":"ver@baf.dev"}`)
+	if rv.status_code != 204 {
+		fail_now(t, "request-verification failed: " + rv.body.string())
+	}
+	msgs := mm.messages()
+	if len(msgs) != 1 {
+		fail_now(t, "expected 1 verification email")
+	}
+	vtok := extract_token_from_mail(msgs[0].text)
+	if vtok == "" {
+		fail_now(t, "missing token in verification email")
+	}
+	cv := do_http(t, app, "POST", "/api/v1/auth/users/confirm-verification", `{"token":"` + vtok + `"}`)
+	if cv.status_code != 204 {
+		fail_now(t, "confirm-verification failed: " + cv.body.string())
+	}
+	// Reusing token fails
+	cv2 := do_http(t, app, "POST", "/api/v1/auth/users/confirm-verification", `{"token":"` + vtok + `"}`)
+	if cv2.status_code != 400 {
+		t.error("expected 400 when reusing verification token")
+	}
+	rec, err := app.get_record("users", uid, admin_auth(), nil, nil)
+	if err != nil || !rec["verified"].b {
+		t.error("expected user verified=true after confirmation")
+	}
+
+	// Login to get a refresh session before password reset
+	login1 := do_http(t, app, "POST", "/api/v1/auth/users/login", `{"email":"ver@baf.dev","password":"oldpassword123"}`)
+	l1v := json.parse(login1.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	old_refresh := l1v.obj["refresh_token"].s
+
+	// Request & confirm password reset
+	rr := do_http(t, app, "POST", "/api/v1/auth/users/request-password-reset", `{"email":"ver@baf.dev"}`)
+	if rr.status_code != 204 {
+		fail_now(t, "request-password-reset failed")
+	}
+	msgs2 := mm.messages()
+	if len(msgs2) != 2 {
+		fail_now(t, "expected password reset email")
+	}
+	rtok := extract_token_from_mail(msgs2[1].text)
+	cr := do_http(t, app, "POST", "/api/v1/auth/users/confirm-password-reset", `{"token":"` + rtok + `","password":"newpassword999"}`)
+	if cr.status_code != 204 {
+		fail_now(t, "confirm-password-reset failed: " + cr.body.string())
+	}
+
+	// Old password fails, new password succeeds, and old refresh session was revoked
+	if do_http(t, app, "POST", "/api/v1/auth/users/login", `{"email":"ver@baf.dev","password":"oldpassword123"}`).status_code != 401 {
+		t.error("expected old password to fail after reset")
+	}
+	if do_http(t, app, "POST", "/api/v1/auth/users/login", `{"email":"ver@baf.dev","password":"newpassword999"}`).status_code != 200 {
+		t.error("expected new password to succeed after reset")
+	}
+	if do_http(t, app, "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + old_refresh + `"}`).status_code != 401 {
+		t.error("expected prior sessions to be revoked on password reset")
+	}
+}
+
+fn test_oauth2_pkce_flow(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "users",
+		kind: .auth,
+		fields: []Field{
+			{name: "name", kind: .text},
+		},
+		rules: Rules{view: rule("id = @auth.id")},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	err = task.scope(s => {
+		// Mock OIDC provider verifying PKCE verifier + serving userinfo
+		idp := try httptest.new_server(s, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			if r.url.path == "/token" {
+				body := read_body_limited(r.body, 65536) catch {
+					w.write_header(400)
+					return
+				}
+				vals := url.parse_query(str(body)) catch {
+					w.write_header(400)
+					return
+				}
+				if vals.get("code") != "mock_code_123" || vals.get("code_verifier") == "" {
+					w.write_header(400)
+					return
+				}
+				w.header().set("Content-Type", "application/json")
+				w.write_header(200)
+				_, _ = w.write([]u8(`{"access_token":"idp_tok_xyz","token_type":"Bearer"}`))
+				return
+			}
+			if r.url.path == "/userinfo" {
+				if r.header.get("Authorization") != "Bearer idp_tok_xyz" {
+					w.write_header(401)
+					return
+				}
+				w.header().set("Content-Type", "application/json")
+				w.write_header(200)
+				_, _ = w.write([]u8(`{"sub":"idp-user-42","email":"oauth@baf.dev","name":"OAuth Ada"}`))
+				return
+			}
+			w.write_header(404)
+		}))
+		defer idp.close()
+
+		st := app.get_settings()
+		st.oauth_providers["oidc"] = OAuthProviderConfig{
+			name: "oidc",
+			display_name: "Mock OIDC",
+			enabled: true,
+			client_id: "cid-1",
+			client_secret: "csec-1",
+			auth_url: idp.url + "/authorize",
+			token_url: idp.url + "/token",
+			userinfo_url: idp.url + "/userinfo",
+			scopes: []str{"openid", "email", "profile"},
+		}
+		_, err := app.update_settings(st)
+		if err != nil {
+			return err
+		}
+
+		// Public provider list exposes Mock OIDC without secrets
+		list_r := do_http(t, app, "GET", "/api/v1/auth/users/oauth", "")
+		if list_r.status_code != 200 || !strings.contains(list_r.body.string(), "Mock OIDC") {
+			t.error("expected Mock OIDC in public provider list")
+		}
+
+		// Start PKCE flow
+		start_r := do_http(t, app, "GET", "/api/v1/auth/users/oauth/oidc?mode=json", "")
+		if start_r.status_code != 200 {
+			t.error("oauth start failed: " + start_r.body.string())
+			return nil
+		}
+		sv := json.parse(start_r.body.bytes()) catch err {
+			return err
+		}
+		state_tok := sv.obj["state"].s
+		auth_url := sv.obj["url"].s
+		if !strings.contains(auth_url, "code_challenge_method=S256") {
+			t.error("expected PKCE S256 challenge in auth_url")
+		}
+
+		// Complete callback -> creates verified user & issues tokens
+		cb_r := do_http(t, app, "GET", "/api/v1/auth/users/oauth/oidc/callback?state=" + state_tok + "&code=mock_code_123", "")
+		if cb_r.status_code != 200 {
+			t.error("oauth callback failed: " + cb_r.body.string())
+			return nil
+		}
+		cv := json.parse(cb_r.body.bytes()) catch err {
+			return err
+		}
+		if cv.obj["access_token"].s == "" || cv.obj["record"].obj["email"].s != "oauth@baf.dev" || !cv.obj["record"].obj["verified"].b {
+			t.error("unexpected oauth callback response")
+		}
+		if cv.obj["record"].obj["name"].s != "OAuth Ada" {
+			t.error("expected OAuth name to populate user record")
+		}
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+}
+
+fn test_file_tokens_orphan_cleanup_sessions_and_restore(t *testing.T) void {
+	dir := t.temp_dir()
+	fast := argon2.Params{memory_kib: 1024, passes: 1, lanes: 1, salt_len: 16, hash_len: 32}
+	app, err := open_with(Options{
+		data_dir: dir,
+		argon2_params: &fast,
+		disable_ratelimit: true,
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	defer app.close()
+
+	admin_tok := setup_test_admin_token(t, app)
+	admin_hdr := map[str]str{"Authorization": "Bearer " + admin_tok}
+
+	// Admin sessions viewer lists at least the setup session
+	sess_r := do_http_hdr(t, app, "GET", "/api/v1/admin/sessions", "", admin_hdr)
+	if sess_r.status_code != 200 {
+		fail_now(t, "list sessions failed: " + sess_r.body.string())
+	}
+	sess_v := json.parse(sess_r.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if len(sess_v.arr) < 1 {
+		t.error("expected active admin session")
+	}
+
+	// Create private docs collection (view restricted to admin)
+	_, err = app.create_collection(Collection{
+		name: "docs",
+		fields: []Field{
+			{name: "title", kind: .text, required: true},
+			{name: "attachment", kind: .file},
+		},
+		rules: Rules{}, // admin-only
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	// Upload a file as admin via multipart
+	upload_doc := (method str, path str, title str, fname str, content str) httptest.Response => {
+		boundary := "docbound99"
+		var b bytes.Buffer
+		_, _ = b.write_string("--" + boundary + "\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n" + title + "\r\n")
+		_, _ = b.write_string("--" + boundary + "\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"" + fname + "\"\r\nContent-Type: text/plain\r\n\r\n" + content + "\r\n--" + boundary + "--\r\n")
+		req, _ := httptest.new_request(method, path, bytes.new_buffer(b.bytes()))
+		req.header.set("Authorization", "Bearer " + admin_tok)
+		req.header.set("Content-Type", "multipart/form-data; boundary=" + boundary)
+		rec := httptest.new_recorder()
+		app.handler().serve_http(rec, req)
+		return rec.result()
+	}
+
+	c_resp := upload_doc("POST", "/api/v1/c/docs", "Secret v1", "v1.txt", "hello v1")
+	if c_resp.status_code != 201 {
+		fail_now(t, "upload v1 failed: " + c_resp.body.string())
+	}
+	cv := json.parse(c_resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	doc_id := cv.obj["id"].s
+	file1 := cv.obj["attachment"].s
+	file1_url := "/api/v1/files/docs/" + doc_id + "/" + file1
+
+	// Guest is blocked from protected file
+	if do_http(t, app, "GET", file1_url, "").status_code != 403 {
+		t.error("expected 403 for guest accessing protected file")
+	}
+
+	// Request short-lived file token & fetch protected file via ?token=...
+	ft_resp := do_http_hdr(t, app, "POST", "/api/v1/files/token", "", admin_hdr)
+	if ft_resp.status_code != 200 {
+		fail_now(t, "create file token failed: " + ft_resp.body.string())
+	}
+	ftv := json.parse(ft_resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	ftok := ftv.obj["token"].s
+	got_file := do_http(t, app, "GET", file1_url + "?token=" + ftok, "")
+	if got_file.status_code != 200 || got_file.body.string() != "hello v1" {
+		t.error("expected 200 and file contents using ?token=")
+	}
+
+	// Create backup while v1 exists
+	bk := do_http_hdr(t, app, "POST", "/api/v1/admin/backups", `{"name":"snap1"}`, admin_hdr)
+	if bk.status_code != 201 {
+		fail_now(t, "backup failed: " + bk.body.string())
+	}
+
+	// Replace attachment with v2 -> old file1 MUST be cleaned up from storage
+	u_resp := upload_doc("PATCH", "/api/v1/c/docs/" + doc_id, "Secret v2", "v2.txt", "hello v2")
+	if u_resp.status_code != 200 {
+		fail_now(t, "upload v2 failed: " + u_resp.body.string())
+	}
+	uv := json.parse(u_resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	file2 := uv.obj["attachment"].s
+	if app.storage.exists("docs/" + doc_id + "/" + file1) {
+		t.error("expected replaced file1 to be cleaned up")
+	}
+	if !app.storage.exists("docs/" + doc_id + "/" + file2) {
+		t.error("expected new file2 to exist in storage")
+	}
+
+	// Delete record -> file2 MUST be cleaned up from storage
+	del_r := do_http_hdr(t, app, "DELETE", "/api/v1/c/docs/" + doc_id, "", admin_hdr)
+	if del_r.status_code != 204 {
+		fail_now(t, "delete doc failed")
+	}
+	if app.storage.exists("docs/" + doc_id + "/" + file2) {
+		t.error("expected file2 to be cleaned up on record delete")
+	}
+
+	// Restore snap1 backup -> doc & file1 MUST be back!
+	rest := do_http_hdr(t, app, "POST", "/api/v1/admin/backups/snap1.zip/restore", "", admin_hdr)
+	if rest.status_code != 200 {
+		fail_now(t, "restore backup failed: " + rest.body.string())
+	}
+	restored_rec, rerr := app.get_record("docs", doc_id, admin_auth(), nil, nil)
+	if rerr != nil || restored_rec["title"].s != "Secret v1" {
+		t.error("expected Secret v1 record to be restored from backup")
+	}
+	if !app.storage.exists("docs/" + doc_id + "/" + file1) {
+		t.error("expected file1 to be restored from backup")
+	}
+}

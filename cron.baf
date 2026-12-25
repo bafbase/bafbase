@@ -1,0 +1,262 @@
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+type CronField struct {
+	bits u64 // bitmask for values 0..59
+}
+
+fn (f CronField) matches(v i64) bool {
+	if v < 0 || v >= 64 {
+		return false
+	}
+	return (f.bits & (u64(1) << u64(v))) != 0
+}
+
+type CronSchedule struct {
+	is_interval bool
+	interval    time.Duration
+	minute      CronField
+	hour        CronField
+	dom         CronField
+	month       CronField
+	dow         CronField
+}
+
+fn parse_cron_field(spec str, min_v i64, max_v i64) (CronField, error) {
+	var bits u64 = 0
+	for _, part := range strings.split(spec, ",") {
+		p := strings.trim_space(part)
+		if p == "" {
+			return CronField{}, errors.new("empty cron field segment")
+		}
+		range_part, step_part, has_step := strings.cut(p, "/")
+		var step i64 = 1
+		if has_step {
+			s := strconv.atoi(step_part) catch {
+				return CronField{}, errors.new("invalid cron step: " + step_part)
+			}
+			if s <= 0 {
+				return CronField{}, errors.new("cron step must be > 0")
+			}
+			step = s
+		}
+		lo := min_v
+		hi := max_v
+		if range_part != "*" {
+			a_str, b_str, has_dash := strings.cut(range_part, "-")
+			a := strconv.atoi(a_str) catch {
+				return CronField{}, errors.new("invalid cron value: " + a_str)
+			}
+			lo = a
+			if has_dash {
+				b := strconv.atoi(b_str) catch {
+					return CronField{}, errors.new("invalid cron value: " + b_str)
+				}
+				hi = b
+			} else if !has_step {
+				hi = a
+			}
+		}
+		if lo < min_v || hi > max_v || lo > hi {
+			return CronField{}, errors.new("cron value out of range: " + p)
+		}
+		for v := lo; v <= hi; v += step {
+			bits |= u64(1) << u64(v)
+		}
+	}
+	return CronField{bits: bits}, nil
+}
+
+pub fn parse_cron_schedule(expr str) (CronSchedule, error) {
+	trimmed := strings.trim_space(expr)
+	if strings.has_prefix(trimmed, "@every ") {
+		dur_s := strings.trim_space(trimmed[7:])
+		d := time.parse_duration(dur_s) catch err {
+			return CronSchedule{}, errors.new("invalid @every duration: " + err.error())
+		}
+		if d.nanoseconds() <= 0 {
+			return CronSchedule{}, errors.new("@every duration must be positive")
+		}
+		return CronSchedule{is_interval: true, interval: d}, nil
+	}
+	if trimmed == "@hourly" {
+		trimmed = "0 * * * *"
+	} else if trimmed == "@daily" {
+		trimmed = "0 0 * * *"
+	} else if trimmed == "@weekly" {
+		trimmed = "0 0 * * 0"
+	}
+
+	raw_parts := strings.split(trimmed, " ")
+	fields := make([]str, 0, 5)
+	for _, p := range raw_parts {
+		if p != "" {
+			fields = append(fields, p)
+		}
+	}
+	if len(fields) != 5 {
+		return CronSchedule{}, errors.new("cron expression must have 5 fields or start with @every")
+	}
+	min_f := try parse_cron_field(fields[0], 0, 59)
+	hour_f := try parse_cron_field(fields[1], 0, 23)
+	dom_f := try parse_cron_field(fields[2], 1, 31)
+	mon_f := try parse_cron_field(fields[3], 1, 12)
+	dow_f := try parse_cron_field(fields[4], 0, 6)
+	return CronSchedule{
+		minute: min_f,
+		hour: hour_f,
+		dom: dom_f,
+		month: mon_f,
+		dow: dow_f,
+	}, nil
+}
+
+fn weekday_of(year i64, month i64, day i64) i64 {
+	// Sakamoto's algorithm: 0 = Sunday .. 6 = Saturday
+	t := [12]i64{0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4}
+	y := year
+	if month < 3 {
+		y--
+	}
+	return (y + y / 4 - y / 100 + y / 400 + t[month - 1] + day) % 7
+}
+
+fn (s CronSchedule) matches_time(t time.Time) bool {
+	if s.is_interval {
+		return false
+	}
+	y, m, d := t.utc_date()
+	h, min, _ := t.clock()
+	dow := weekday_of(y, m, d)
+	return s.minute.matches(min) && s.hour.matches(h) && s.dom.matches(d) && s.month.matches(m) && s.dow.matches(dow)
+}
+
+pub type CronJobInfo struct {
+	pub name     str
+	pub schedule str
+}
+
+type CronEntry struct {
+	name            str
+	expr            str
+	sched           CronSchedule
+	job             fn() error
+	last_minute_key i64
+	last_run_ns     i64
+}
+
+pub type CronScheduler struct {
+	mu      sync.Mutex
+	entries []*CronEntry
+}
+
+pub fn new_cron_scheduler() *CronScheduler {
+	return &CronScheduler{entries: []*CronEntry{}}
+}
+
+pub fn (c *CronScheduler) add(name str, expr str, job fn() error) error {
+	if name == "" || job == nil {
+		return errors.new("cron job requires name and callback")
+	}
+	sched := try parse_cron_schedule(expr)
+	c.mu.lock()
+	defer c.mu.unlock()
+	for i, e := range c.entries {
+		if e.name == name {
+			c.entries[i] = &CronEntry{name: name, expr: expr, sched: sched, job: job, last_run_ns: time.monotonic_now()}
+			return nil
+		}
+	}
+	c.entries = append(c.entries, &CronEntry{
+		name: name,
+		expr: expr,
+		sched: sched,
+		job: job,
+		last_run_ns: time.monotonic_now(),
+	})
+	return nil
+}
+
+pub fn (c *CronScheduler) remove(name str) void {
+	c.mu.lock()
+	defer c.mu.unlock()
+	out := make([]*CronEntry, 0, len(c.entries))
+	for _, e := range c.entries {
+		if e.name != name {
+			out = append(out, e)
+		}
+	}
+	c.entries = out
+}
+
+pub fn (c *CronScheduler) list() []CronJobInfo {
+	c.mu.lock()
+	defer c.mu.unlock()
+	out := make([]CronJobInfo, 0, len(c.entries))
+	for _, e := range c.entries {
+		out = append(out, CronJobInfo{name: e.name, schedule: e.expr})
+	}
+	return out
+}
+
+// Checks due jobs against now and runs them on scope (or synchronously if no scope).
+pub fn (c *CronScheduler) tick(s *task.Scope, now time.Time, mono_ns i64) void {
+	due := make([]fn() error, 0)
+	min_key := now.unix() / 60
+
+	c.mu.lock()
+	for _, e := range c.entries {
+		if e.sched.is_interval {
+			if mono_ns - e.last_run_ns >= e.sched.interval.nanoseconds() {
+				e.last_run_ns = mono_ns
+				due = append(due, e.job)
+			}
+		} else {
+			if e.last_minute_key != min_key && e.sched.matches_time(now) {
+				e.last_minute_key = min_key
+				due = append(due, e.job)
+			}
+		}
+	}
+	c.mu.unlock()
+
+	for _, fn_job := range due {
+		j := fn_job
+		if s != nil {
+			s.spawn(() error => {
+				_ = task.contain(j)
+				return nil
+			})
+		} else {
+			_ = task.contain(j)
+		}
+	}
+}
+
+// Starts the cron loop on the provided task.Scope (exits cleanly when scope is canceled).
+pub fn (c *CronScheduler) start(s task.Scope, interval time.Duration) void {
+	if interval.nanoseconds() <= 0 {
+		interval = time.seconds(1)
+	}
+	s.spawn(() error => {
+		for !task.canceled() {
+			task.sleep(interval) catch {
+				return nil
+			}
+			sc := s
+			c.tick(&sc, time.now(), time.monotonic_now())
+		}
+		return nil
+	})
+}
+
+// Convenience method on App to register a cron job.
+pub fn (a *App) cron(name str, schedule str, job fn() error) error {
+	return a.scheduler.add(name, schedule, job)
+}

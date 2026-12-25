@@ -1,0 +1,751 @@
+import (
+	"crypto/argon2"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"github.com/twharmon/emsql"
+	"net/http"
+	"strings"
+	"time"
+	"uuid"
+)
+
+const access_cookie_name str = "bb_access"
+const refresh_cookie_name str = "bb_refresh"
+const min_password_len i64 = 8
+const default_access_ttl_sec i64 = 15 * 60
+const default_refresh_ttl_sec i64 = 30 * 24 * 3600
+
+pub type ApiKeyScope struct {
+	pub collection str
+	pub actions    []str
+}
+
+pub type AdminUser struct {
+	pub id         str
+	pub email      str
+	pub created_at str
+	pub updated_at str
+}
+
+pub type AuthResult struct {
+	pub access_token  str
+	pub refresh_token str
+	pub expires_at    str
+	@json.omit_empty()
+	pub admin *AdminUser
+	@json.omit_empty()
+	pub record Record
+}
+
+pub type ApiKeyInfo struct {
+	pub id     str
+	pub name   str
+	pub prefix str
+	pub scopes []ApiKeyScope
+	@json.omit_empty()
+	pub expires_at str
+	pub created_at str
+}
+
+pub type CreatedApiKey struct {
+	pub key  str
+	pub info ApiKeyInfo
+}
+
+type JwtHeader struct {
+	pub alg str
+	pub typ str
+}
+
+type JwtClaims struct {
+	pub sub str
+	pub col str
+	pub adm bool
+	pub sid str
+	pub iat i64
+	pub exp i64
+}
+
+fn sha256_hex(s str) str {
+	sum := sha256.sum256([]u8(s))
+	return hex.encode_to_string(sum[:])
+}
+
+fn random_token(num_bytes i64) str {
+	buf := make([]u8, num_bytes)
+	rand.fill(buf)
+	return base64.raw_url.encode_to_string(buf)
+}
+
+fn random_hex(num_bytes i64) str {
+	buf := make([]u8, num_bytes)
+	rand.fill(buf)
+	return hex.encode_to_string(buf)
+}
+
+fn load_or_create_signing_key(db *emsql.DB) (*ed25519.PrivateKey, error) {
+	var seed_b64 str
+	found := false
+	try db.read(tx => {
+		try for row := range tx.query("SELECT value_json FROM _settings WHERE key = $1", "auth.signing_key") {
+			raw := try row.get<str>("value_json")
+			try json.unmarshal([]u8(raw), &seed_b64)
+			found = true
+		}
+		return nil
+	})
+	if found && seed_b64 != "" {
+		seed := try base64.raw_url.decode_string(seed_b64)
+		return ed25519.new_key_from_seed(seed)
+	}
+	priv := ed25519.generate_key()
+	encoded := base64.raw_url.encode_to_string(priv.seed())
+	val_json := try json.marshal(&encoded)
+	now := time.now()
+	try db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _settings (key, value_json, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO NOTHING",
+			"auth.signing_key",
+			str(val_json),
+			now,
+		)
+		return nil
+	})
+	return priv, nil
+}
+
+fn (a *App) hash_password(password str) (str, error) {
+	if len(password) < min_password_len {
+		return "", validation_error("invalid password", map[str]str{"password": "must be at least 8 characters"})
+	}
+	if len(password) > 1024 {
+		return "", validation_error("invalid password", map[str]str{"password": "must be at most 1024 characters"})
+	}
+	return argon2.hash_password(password, a.argon2_params), nil
+}
+
+fn verify_password_hash(encoded str, password str) bool {
+	if encoded == "" || password == "" {
+		return false
+	}
+	ok := argon2.verify_password(encoded, password) catch {
+		return false
+	}
+	return ok
+}
+
+fn (a *App) sign_access_token(claims JwtClaims) (str, error) {
+	hdr := JwtHeader{alg: "EdDSA", typ: "JWT"}
+	hdr_bytes := try json.marshal(&hdr)
+	pay_bytes := try json.marshal(&claims)
+	signing_input := base64.raw_url.encode_to_string(hdr_bytes) + "." + base64.raw_url.encode_to_string(pay_bytes)
+	sig := a.signing_key.sign([]u8(signing_input))
+	return signing_input + "." + base64.raw_url.encode_to_string(sig), nil
+}
+
+fn (a *App) verify_access_token(token str) (JwtClaims, error) {
+	parts := strings.split(token, ".")
+	if len(parts) != 3 {
+		return JwtClaims{}, unauthorized("malformed access token")
+	}
+	sig := base64.raw_url.decode_string(parts[2]) catch {
+		return JwtClaims{}, unauthorized("malformed access token signature")
+	}
+	signing_input := parts[0] + "." + parts[1]
+	if !ed25519.verify(a.signing_key.public_key(), []u8(signing_input), sig) {
+		return JwtClaims{}, unauthorized("invalid access token signature")
+	}
+	hdr_bytes := base64.raw_url.decode_string(parts[0]) catch {
+		return JwtClaims{}, unauthorized("malformed access token header")
+	}
+	var hdr JwtHeader
+	json.unmarshal(hdr_bytes, &hdr) catch {
+		return JwtClaims{}, unauthorized("malformed access token header")
+	}
+	if hdr.alg != "EdDSA" {
+		return JwtClaims{}, unauthorized("unsupported token algorithm")
+	}
+	pay_bytes := base64.raw_url.decode_string(parts[1]) catch {
+		return JwtClaims{}, unauthorized("malformed access token payload")
+	}
+	var claims JwtClaims
+	json.unmarshal(pay_bytes, &claims) catch {
+		return JwtClaims{}, unauthorized("malformed access token payload")
+	}
+	if claims.exp <= time.now().unix() {
+		return JwtClaims{}, unauthorized("access token expired")
+	}
+	return claims, nil
+}
+
+fn (a *App) issue_session_tokens(col str, record_id str, is_admin bool, ua str, ip str) (str, str, time.Time, error) {
+	now := time.now()
+	access_exp := now.add(time.seconds(a.access_ttl_sec))
+	refresh_exp := now.add(time.seconds(a.refresh_ttl_sec))
+	sid := uuid.new_v7().string()
+	refresh_tok := random_token(32)
+	refresh_hash := sha256_hex(refresh_tok)
+
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _sessions (id, collection, record_id, token_hash, user_agent, ip, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+			sid,
+			col,
+			record_id,
+			refresh_hash,
+			ua,
+			ip,
+			refresh_exp,
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return "", "", time.Time{}, translate_db_error(err)
+	}
+	access_tok := try a.sign_access_token(JwtClaims{
+		sub: record_id,
+		col: col,
+		adm: is_admin,
+		sid: sid,
+		iat: now.unix(),
+		exp: access_exp.unix(),
+	})
+	return access_tok, refresh_tok, access_exp, nil
+}
+
+// --- Admin Management ---
+
+pub fn (a *App) has_admin() (bool, error) {
+	var cnt i64 = 0
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT COUNT(*) AS cnt FROM _admins") {
+			cnt = try row.get<i64>("cnt")
+		}
+		return nil
+	})
+	if err != nil {
+		return false, translate_db_error(err)
+	}
+	return cnt > 0, nil
+}
+
+pub fn (a *App) create_admin(email str, password str) (*AdminUser, error) {
+	norm_email := strings.to_lower(strings.trim_space(email))
+	if !is_valid_email(norm_email) {
+		return nil, validation_error("invalid admin input", map[str]str{"email": "must be a valid email address"})
+	}
+	pw_hash := try a.hash_password(password)
+	now := time.now()
+	now_s := time.format_rfc3339(now)
+	id := uuid.new_v7().string()
+
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _admins (id, email, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+			id,
+			norm_email,
+			pw_hash,
+			now,
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return &AdminUser{
+		id: id,
+		email: norm_email,
+		created_at: now_s,
+		updated_at: now_s,
+	}, nil
+}
+
+pub fn (a *App) login_admin(email str, password str, ua str, ip str) (AuthResult, error) {
+	norm_email := strings.to_lower(strings.trim_space(email))
+	var adm *AdminUser
+	var pw_hash str
+
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id, email, password_hash, created_at, updated_at FROM _admins WHERE email = $1 LIMIT 1", norm_email) {
+			id := try row.get<str>("id")
+			em := try row.get<str>("email")
+			pw_hash = try row.get<str>("password_hash")
+			ct := try row.get<time.Time>("created_at")
+			ut := try row.get<time.Time>("updated_at")
+			adm = &AdminUser{
+				id: id,
+				email: em,
+				created_at: time.format_rfc3339(ct),
+				updated_at: time.format_rfc3339(ut),
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return AuthResult{}, translate_db_error(err)
+	}
+	if adm == nil || !verify_password_hash(pw_hash, password) {
+		return AuthResult{}, unauthorized("invalid email or password")
+	}
+	access_tok, refresh_tok, exp, err := a.issue_session_tokens("_admins", adm.id, true, ua, ip)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	return AuthResult{
+		access_token: access_tok,
+		refresh_token: refresh_tok,
+		expires_at: time.format_rfc3339(exp),
+		admin: adm,
+	}, nil
+}
+
+// --- Auth Collection Login / Register ---
+
+pub fn (a *App) login_auth_record(col_name str, email str, password str, ua str, ip str) (AuthResult, error) {
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return AuthResult{}, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	norm_email := strings.to_lower(strings.trim_space(email))
+	sel_cols := select_columns_for_collection(col)
+	sel_cols = append(sel_cols, "password_hash")
+
+	var found Record
+	var pw_hash str
+	has_row := false
+
+	err := a.db.read(tx => {
+		q := "SELECT " + strings.join(sel_cols, ", ") + " FROM " + col.name + " WHERE email = $1 LIMIT 1"
+		try for row := range tx.query(q, norm_email) {
+			pw_hash = try row.get<str>("password_hash")
+			found = row_to_record(col, row, AuthContext{collection: col.name})
+			has_row = true
+		}
+		if has_row {
+			try hydrate_multi_fields(tx, col, []Record{found}, AuthContext{collection: col.name})
+		}
+		return nil
+	})
+	if err != nil {
+		return AuthResult{}, translate_db_error(err)
+	}
+	if !has_row || !verify_password_hash(pw_hash, password) {
+		return AuthResult{}, unauthorized("invalid email or password")
+	}
+	rid := found["id"].s
+	access_tok, refresh_tok, exp, err := a.issue_session_tokens(col.name, rid, false, ua, ip)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	return AuthResult{
+		access_token: access_tok,
+		refresh_token: refresh_tok,
+		expires_at: time.format_rfc3339(exp),
+		record: found,
+	}, nil
+}
+
+// --- Session Refresh & Revocation ---
+
+pub fn (a *App) refresh_session(refresh_token str, ua str, ip str) (AuthResult, error) {
+	if refresh_token == "" {
+		return AuthResult{}, unauthorized("missing refresh token")
+	}
+	old_hash := sha256_hex(refresh_token)
+	now := time.now()
+	new_refresh := random_token(32)
+	new_hash := sha256_hex(new_refresh)
+	new_refresh_exp := now.add(time.seconds(a.refresh_ttl_sec))
+
+	var sid str
+	var col_name str
+	var record_id str
+	found := false
+
+	err := a.db.write(tx => {
+		var expires_at time.Time
+		try for row := range tx.query("SELECT id, collection, record_id, expires_at FROM _sessions WHERE token_hash = $1 LIMIT 1", old_hash) {
+			sid = try row.get<str>("id")
+			col_name = try row.get<str>("collection")
+			record_id = try row.get<str>("record_id")
+			expires_at = try row.get<time.Time>("expires_at")
+			found = true
+		}
+		if !found {
+			return unauthorized("invalid or revoked refresh token")
+		}
+		if !expires_at.after(now) {
+			_ = try tx.exec("DELETE FROM _sessions WHERE id = $1", sid)
+			return unauthorized("refresh token expired")
+		}
+		_ = try tx.exec(
+			"UPDATE _sessions SET token_hash = $1, expires_at = $2, user_agent = $3, ip = $4 WHERE id = $5",
+			new_hash,
+			new_refresh_exp,
+			ua,
+			ip,
+			sid,
+		)
+		return nil
+	})
+	if err != nil {
+		return AuthResult{}, translate_db_error(err)
+	}
+
+	is_admin := col_name == "_admins"
+	access_exp := now.add(time.seconds(a.access_ttl_sec))
+	access_tok := try a.sign_access_token(JwtClaims{
+		sub: record_id,
+		col: col_name,
+		adm: is_admin,
+		sid: sid,
+		iat: now.unix(),
+		exp: access_exp.unix(),
+	})
+
+	res := AuthResult{
+		access_token: access_tok,
+		refresh_token: new_refresh,
+		expires_at: time.format_rfc3339(access_exp),
+	}
+	if is_admin {
+		adm := try a.get_admin_by_id(record_id)
+		res.admin = adm
+	} else {
+		rec := try a.get_record(col_name, record_id, admin_auth(), nil, nil)
+		res.record = rec
+	}
+	return res, nil
+}
+
+pub fn (a *App) logout_session(refresh_token str) error {
+	if refresh_token == "" {
+		return nil
+	}
+	hash := sha256_hex(refresh_token)
+	err := a.db.write(tx => {
+		_ = try tx.exec("DELETE FROM _sessions WHERE token_hash = $1", hash)
+		return nil
+	})
+	return translate_db_error(err)
+}
+
+pub fn (a *App) logout_all_sessions(col_name str, record_id str) error {
+	err := a.db.write(tx => {
+		_ = try tx.exec("DELETE FROM _sessions WHERE collection = $1 AND record_id = $2", col_name, record_id)
+		return nil
+	})
+	return translate_db_error(err)
+}
+
+fn (a *App) get_admin_by_id(id str) (*AdminUser, error) {
+	var adm *AdminUser
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id, email, created_at, updated_at FROM _admins WHERE id = $1 LIMIT 1", id) {
+			ct := try row.get<time.Time>("created_at")
+			ut := try row.get<time.Time>("updated_at")
+			adm = &AdminUser{
+				id: try row.get<str>("id"),
+				email: try row.get<str>("email"),
+				created_at: time.format_rfc3339(ct),
+				updated_at: time.format_rfc3339(ut),
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	if adm == nil {
+		return nil, unauthorized("admin not found")
+	}
+	return adm, nil
+}
+
+// --- Scoped API Keys ---
+
+pub fn (a *App) create_api_key(name str, scopes []ApiKeyScope, expires_at *time.Time) (CreatedApiKey, error) {
+	if strings.trim_space(name) == "" {
+		return CreatedApiKey{}, validation_error("invalid api key", map[str]str{"name": "is required"})
+	}
+	if len(scopes) == 0 {
+		return CreatedApiKey{}, validation_error("invalid api key", map[str]str{"scopes": "at least one scope is required"})
+	}
+	id := uuid.new_v7().string()
+	prefix := "bb_" + random_hex(4)
+	secret := prefix + "_" + random_token(24)
+	key_hash := sha256_hex(secret)
+	scopes_bytes := try json.marshal(&scopes)
+	now := time.now()
+
+	var exp_arg any = nil
+	exp_str := ""
+	if expires_at != nil {
+		exp_arg = *expires_at
+		exp_str = time.format_rfc3339(*expires_at)
+	}
+
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _api_keys (id, name, prefix, key_hash, scopes_json, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+			id,
+			strings.trim_space(name),
+			prefix,
+			key_hash,
+			str(scopes_bytes),
+			exp_arg,
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return CreatedApiKey{}, translate_db_error(err)
+	}
+	return CreatedApiKey{
+		key: secret,
+		info: ApiKeyInfo{
+			id: id,
+			name: strings.trim_space(name),
+			prefix: prefix,
+			scopes: scopes,
+			expires_at: exp_str,
+			created_at: time.format_rfc3339(now),
+		},
+	}, nil
+}
+
+pub fn (a *App) list_api_keys() ([]ApiKeyInfo, error) {
+	out := make([]ApiKeyInfo, 0)
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id, name, prefix, scopes_json, expires_at, created_at FROM _api_keys ORDER BY created_at DESC") {
+			id := try row.get<str>("id")
+			name := try row.get<str>("name")
+			prefix := try row.get<str>("prefix")
+			scopes_s := try row.get<str>("scopes_json")
+			exp_ptr := try row.get<*time.Time>("expires_at")
+			ct := try row.get<time.Time>("created_at")
+
+			var scopes []ApiKeyScope
+			try json.unmarshal([]u8(scopes_s), &scopes)
+			exp_str := ""
+			if exp_ptr != nil {
+				exp_str = time.format_rfc3339(*exp_ptr)
+			}
+			out = append(out, ApiKeyInfo{
+				id: id,
+				name: name,
+				prefix: prefix,
+				scopes: scopes,
+				expires_at: exp_str,
+				created_at: time.format_rfc3339(ct),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return out, nil
+}
+
+pub fn (a *App) delete_api_key(id str) error {
+	err := a.db.write(tx => {
+		res := try tx.exec("DELETE FROM _api_keys WHERE id = $1", id)
+		if res.rows_affected == 0 {
+			return not_found("api key not found")
+		}
+		return nil
+	})
+	return translate_db_error(err)
+}
+
+fn (a *App) verify_api_key(raw_key str) (AuthContext, error) {
+	hash := sha256_hex(raw_key)
+	now := time.now()
+	var key_id str
+	var scopes []ApiKeyScope
+	found := false
+
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id, scopes_json, expires_at FROM _api_keys WHERE key_hash = $1 LIMIT 1", hash) {
+			key_id = try row.get<str>("id")
+			scopes_s := try row.get<str>("scopes_json")
+			exp_ptr := try row.get<*time.Time>("expires_at")
+			if exp_ptr != nil && !(*exp_ptr).after(now) {
+				return unauthorized("api key expired")
+			}
+			try json.unmarshal([]u8(scopes_s), &scopes)
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		return AuthContext{}, translate_db_error(err)
+	}
+	if !found {
+		return AuthContext{}, unauthorized("invalid api key")
+	}
+	return AuthContext{
+		api_key_id: key_id,
+		api_key_scopes: scopes,
+	}, nil
+}
+
+pub fn (ctx AuthContext) allows_scope(col_name str, action str) bool {
+	if ctx.is_admin {
+		return true
+	}
+	if ctx.api_key_id == "" {
+		return false
+	}
+	for _, sc := range ctx.api_key_scopes {
+		if sc.collection == "*" || sc.collection == col_name {
+			for _, act := range sc.actions {
+				if act == "*" || act == action {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// Resolves AuthContext from Bearer token, X-API-Key header, or HttpOnly cookie.
+fn (a *App) resolve_auth_from_request(r *http.ServerRequest) (AuthContext, error) {
+	// 1. Authorization: Bearer <token>
+	auth_hdr := strings.trim_space(r.header.get("Authorization"))
+	if len(auth_hdr) > 7 && strings.equal_fold(auth_hdr[:7], "Bearer ") {
+		tok := strings.trim_space(auth_hdr[7:])
+		if strings.has_prefix(tok, "bb_") {
+			return a.verify_api_key(tok)
+		}
+		return a.auth_context_from_jwt(tok)
+	}
+
+	// 2. X-API-Key header
+	if api_key := strings.trim_space(r.header.get("X-API-Key")); api_key != "" {
+		return a.verify_api_key(api_key)
+	}
+
+	// 3. HttpOnly cookie
+	if c := r.cookie(access_cookie_name); c != nil && c.value != "" {
+		// Basic CSRF check on state-changing requests authenticated via cookie
+		if is_mutating_method(r.method) {
+			try verify_cookie_csrf(r)
+		}
+		return a.auth_context_from_jwt(c.value)
+	}
+
+	return guest_auth(), nil
+}
+
+fn is_mutating_method(m str) bool {
+	return m == http.method_post || m == http.method_put || m == http.method_patch || m == http.method_delete
+}
+
+fn verify_cookie_csrf(r *http.ServerRequest) error {
+	sfs := strings.to_lower(strings.trim_space(r.header.get("Sec-Fetch-Site")))
+	if sfs == "cross-site" {
+		return forbidden("cross-site cookie request blocked")
+	}
+	origin := strings.trim_space(r.header.get("Origin"))
+	if origin != "" && r.host != "" {
+		expected_http := "http://" + r.host
+		expected_https := "https://" + r.host
+		if origin != expected_http && origin != expected_https {
+			return forbidden("origin mismatch on cookie-authenticated request")
+		}
+	}
+	return nil
+}
+
+fn (a *App) auth_context_from_jwt(tok str) (AuthContext, error) {
+	claims := try a.verify_access_token(tok)
+	if claims.adm {
+		return AuthContext{
+			is_admin: true,
+			collection: "_admins",
+			record_id: claims.sub,
+		}, nil
+	}
+	// Load user record so @auth.<field> works in access rules
+	rec := a.get_record(claims.col, claims.sub, admin_auth(), nil, nil) catch {
+		return AuthContext{}, unauthorized("authenticated user no longer exists")
+	}
+	return AuthContext{
+		is_admin: false,
+		collection: claims.col,
+		record_id: claims.sub,
+		record: rec,
+	}, nil
+}
+
+fn set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult, access_ttl i64, refresh_ttl i64) void {
+	secure := r.header.get("X-Forwarded-Proto") == "https"
+	_ = http.set_cookie(w, &http.Cookie{
+		name: access_cookie_name,
+		value: res.access_token,
+		path: "/",
+		max_age: access_ttl,
+		http_only: true,
+		secure: secure,
+		same_site: .lax,
+	})
+	_ = http.set_cookie(w, &http.Cookie{
+		name: refresh_cookie_name,
+		value: res.refresh_token,
+		path: "/api/v1/auth",
+		max_age: refresh_ttl,
+		http_only: true,
+		secure: secure,
+		same_site: .lax,
+	})
+}
+
+fn clear_auth_cookies(w http.ResponseWriter) void {
+	_ = http.set_cookie(w, &http.Cookie{
+		name: access_cookie_name,
+		value: "",
+		path: "/",
+		max_age: -1,
+		http_only: true,
+		same_site: .lax,
+	})
+	_ = http.set_cookie(w, &http.Cookie{
+		name: refresh_cookie_name,
+		value: "",
+		path: "/api/v1/auth",
+		max_age: -1,
+		http_only: true,
+		same_site: .lax,
+	})
+}
+
+fn client_ip_from_request(r *http.ServerRequest) str {
+	if xff := strings.trim_space(r.header.get("X-Forwarded-For")); xff != "" {
+		first, _, _ := strings.cut(xff, ",")
+		return strings.trim_space(first)
+	}
+	if r.remote_addr != "" {
+		host, _, has_colon := strings.cut(r.remote_addr, ":")
+		if has_colon && host != "" {
+			return host
+		}
+		return r.remote_addr
+	}
+	return "127.0.0.1"
+}
+
+fn err_is_unauthorized(err error) bool {
+	if api_err, ok := errors.as<*ApiError>(err); ok {
+		return api_err.status == http.status_unauthorized
+	}
+	return false
+}

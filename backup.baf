@@ -1,0 +1,256 @@
+import (
+	"archive/zip"
+	"errors"
+	"github.com/twharmon/emsql"
+	"io/fs"
+	"net/acme/autocert"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+pub type BackupInfo struct {
+	pub name       str
+	pub size       i64
+	pub created_at str
+}
+
+fn (a *App) backups_dir() str {
+	return filepath.join(a.options.data_dir, "backups")
+}
+
+fn sanitize_backup_name(name str) str {
+	var b strings.Builder
+	for i := 0; i < len(name) && b.len() < 80; i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			b.write_byte(c)
+		}
+	}
+	out := b.string()
+	if out == "" {
+		out = "backup_" + strings.replace(time.format_rfc3339(time.now()), ":", "-")
+	}
+	if !strings.has_suffix(out, ".zip") {
+		out += ".zip"
+	}
+	return out
+}
+
+// Creates an online consistent backup archive (.zip) containing data.emsql and uploaded storage files.
+pub fn (a *App) create_backup(name str) (BackupInfo, error) {
+	if a.options.in_memory {
+		return BackupInfo{}, bad_request("in_memory_backup", "backups require a persistent data_dir")
+	}
+	bdir := a.backups_dir()
+	try os.mkdir_all(bdir, 0x1ed)
+	zip_name := sanitize_backup_name(name)
+	if strings.contains(zip_name, "..") || strings.contains(zip_name, "/") {
+		return BackupInfo{}, bad_request("invalid_backup_name", "unsafe backup name")
+	}
+
+	tmp_db := filepath.join(bdir, ".snap_" + random_hex(6) + ".emsql")
+	defer os.remove(tmp_db)
+	try a.db.backup(tmp_db)
+	db_bytes := try os.read_file(tmp_db)
+
+	dest_path := filepath.join(bdir, zip_name)
+	tmp_zip := dest_path + ".tmp." + random_hex(4)
+	f := try os.create(tmp_zip)
+	zw := zip.new_writer(f)
+	now := time.now()
+
+	if err := zw.add_bytes(zip.Entry{name: "data.emsql", mod_time: now}, db_bytes); err != nil {
+		_ = zw.close()
+		_ = f.close()
+		_ = os.remove(tmp_zip)
+		return BackupInfo{}, internal_error(err.error())
+	}
+
+	// Include uploaded files under storage/ if present
+	storage_dir := filepath.join(a.options.data_dir, "storage")
+	if _, serr := os.stat(storage_dir); serr == nil {
+		_ = filepath.walk_dir(storage_dir, (at str, entry os.DirEntry, werr error) error => {
+			if werr != nil || entry.is_dir {
+				return nil
+			}
+			rel := strings.trim_prefix(at, storage_dir)
+			rel = strings.trim_prefix(rel, "/")
+			if rel == "" {
+				return nil
+			}
+			fbytes, rerr := os.read_file(at)
+			if rerr != nil {
+				return nil
+			}
+			_ = zw.add_bytes(zip.Entry{name: "storage/" + rel, mod_time: now}, fbytes)
+			return nil
+		})
+	}
+
+	if err := zw.close(); err != nil {
+		_ = f.close()
+		_ = os.remove(tmp_zip)
+		return BackupInfo{}, internal_error(err.error())
+	}
+	if err := f.close(); err != nil {
+		_ = os.remove(tmp_zip)
+		return BackupInfo{}, internal_error(err.error())
+	}
+	if err := os.rename(tmp_zip, dest_path); err != nil {
+		_ = os.remove(tmp_zip)
+		return BackupInfo{}, internal_error(err.error())
+	}
+
+	info := try os.stat(dest_path)
+	return BackupInfo{
+		name: zip_name,
+		size: info.size,
+		created_at: time.format_rfc3339(now),
+	}, nil
+}
+
+pub fn (a *App) list_backups() ([]BackupInfo, error) {
+	if a.options.in_memory {
+		return []BackupInfo{}, nil
+	}
+	bdir := a.backups_dir()
+	entries, err := os.read_dir(bdir)
+	if err != nil {
+		return []BackupInfo{}, nil
+	}
+	out := make([]BackupInfo, 0, len(entries))
+	for _, e := range entries {
+		if e.is_dir || !strings.has_suffix(e.name, ".zip") || strings.has_prefix(e.name, ".") {
+			continue
+		}
+		st, serr := os.stat(filepath.join(bdir, e.name))
+		if serr != nil {
+			continue
+		}
+		out = append(out, BackupInfo{
+			name: e.name,
+			size: st.size,
+			created_at: time.format_rfc3339(st.mod_time),
+		})
+	}
+	return out, nil
+}
+
+pub fn (a *App) read_backup(name str) ([]u8, error) {
+	if a.options.in_memory {
+		return nil, not_found("backups unavailable in memory mode")
+	}
+	if name == "" || strings.contains(name, "/") || strings.contains(name, "..") || !strings.has_suffix(name, ".zip") {
+		return nil, bad_request("invalid_backup_name", "invalid backup name")
+	}
+	data, err := os.read_file(filepath.join(a.backups_dir(), name))
+	if err != nil {
+		return nil, not_found("backup not found")
+	}
+	return data, nil
+}
+
+pub fn (a *App) delete_backup(name str) error {
+	if a.options.in_memory {
+		return not_found("backups unavailable in memory mode")
+	}
+	if name == "" || strings.contains(name, "/") || strings.contains(name, "..") || !strings.has_suffix(name, ".zip") {
+		return bad_request("invalid_backup_name", "invalid backup name")
+	}
+	if err := os.remove(filepath.join(a.backups_dir(), name)); err != nil {
+		return not_found("backup not found")
+	}
+	return nil
+}
+
+// Restores data.emsql and storage files from a named backup zip archive and reloads state.
+pub fn (a *App) restore_backup(name str) error {
+	if a.options.in_memory {
+		return bad_request("in_memory_backup", "restore requires a persistent data_dir")
+	}
+	raw := try a.read_backup(name)
+	zr := zip.new_reader_bytes(raw) catch err {
+		return bad_request("invalid_backup", "corrupt backup archive: " + err.error())
+	}
+	db_bytes := fs.read_file(zr, "data.emsql") catch {
+		return bad_request("invalid_backup", "backup archive missing data.emsql")
+	}
+
+	// Stage data.emsql safely before closing active DB
+	db_path := filepath.join(a.options.data_dir, "data.emsql")
+	tmp_db := db_path + ".restore." + random_hex(6)
+	try os.write_file(tmp_db, db_bytes, 0x1a4)
+
+	// Close current DB, swap file & remove stale WAL, reopen
+	_ = a.db.close()
+	_ = os.remove(db_path + "-wal")
+	if err := os.rename(tmp_db, db_path); err != nil {
+		_ = os.remove(tmp_db)
+		reopened, _ := emsql.open(db_path)
+		a.db = reopened
+		return internal_error("failed to replace data.emsql: " + err.error())
+	}
+
+	// Restore any storage/* entries from the archive
+	storage_root := filepath.join(a.options.data_dir, "storage")
+	_ = fs.walk_dir(zr, ".", (p str, d os.DirEntry, werr error) error => {
+		if werr != nil || d.is_dir || !strings.has_prefix(p, "storage/") {
+			return nil
+		}
+		rel := strings.trim_prefix(p, "storage/")
+		if rel == "" || strings.contains(rel, "..") {
+			return nil
+		}
+		fbytes, rerr := fs.read_file(zr, p)
+		if rerr != nil {
+			return nil
+		}
+		dest := filepath.join(storage_root, rel)
+		_ = os.mkdir_all(filepath.dir(dest), 0x1ed)
+		_ = os.write_file(dest, fbytes, 0x1a4)
+		return nil
+	})
+
+	new_db := try emsql.open(db_path)
+	a.db = new_db
+	try bootstrap_system_tables(new_db)
+	try a.schemas.load(new_db)
+	a.signing_key = try load_or_create_signing_key(new_db)
+	try a.settings.load(new_db)
+	a.apply_mailer_settings(a.settings.get().mailer)
+	try a.webhooks.load(new_db)
+	return nil
+}
+
+// Serves bafbase with automatic Let's Encrypt TLS certificates via std/net/acme/autocert.
+pub fn (a *App) serve_auto_tls(hosts []str, email str, http_addr str, https_addr str) error {
+	if len(hosts) == 0 {
+		return errors.new("serve_auto_tls requires at least one hostname")
+	}
+	cache_dir := filepath.join(a.options.data_dir, "certs")
+	cache := try autocert.new_dir_cache(cache_dir)
+	allowed := map[str]bool{}
+	for _, h := range hosts {
+		allowed[strings.to_lower(strings.trim_space(h))] = true
+	}
+	mgr := try autocert.new_manager(autocert.ManagerConfig{
+		accept_tos: true,
+		email: email,
+		cache: cache,
+		host_policy: (host str) error => {
+			if allowed[strings.to_lower(host)] {
+				return nil
+			}
+			return errors.new("host not allowed: " + host)
+		},
+	})
+	if http_addr == "" {
+		http_addr = ":80"
+	}
+	if https_addr == "" {
+		https_addr = ":443"
+	}
+	return autocert.serve_with_manager(mgr, a.handler(), http_addr, https_addr)
+}

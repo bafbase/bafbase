@@ -1,0 +1,60 @@
+import (
+	"embed"
+	"github.com/bafbase/bafbase"
+	"io/fs"
+	"net/http"
+	"strings"
+)
+
+const embedded_ui embed.FS = embed.dir("ui")
+
+// Mounts the bundled VanillaJS Admin UI onto app at prefix (default "/_/").
+pub fn mount(app *bafbase.App, prefix str) error {
+	return mount_fs(app, prefix, embedded_ui)
+}
+
+// Mounts the Admin UI from a directory on disk (useful during UI development with --dev-ui).
+pub fn mount_dir(app *bafbase.App, prefix str, dir str) error {
+	return mount_fs(app, prefix, fs.dir_fs(dir))
+}
+
+// Mounts the Admin UI from any fs.FS at prefix (e.g. "/_/").
+pub fn mount_fs(app *bafbase.App, prefix str, filesystem fs.FS) error {
+	clean := prefix
+	if clean == "" {
+		clean = "/_/"
+	}
+	if !strings.has_prefix(clean, "/") {
+		clean = "/" + clean
+	}
+	if !strings.has_suffix(clean, "/") {
+		clean = clean + "/"
+	}
+	bare := clean[:len(clean) - 1]
+	mux := app.router()
+
+	// Redirect /_ -> /_/
+	if bare != "" {
+		try mux.get(bare, (w http.ResponseWriter, r *http.ServerRequest) void => {
+			_ = r
+			w.header().set("Location", clean)
+			w.write_header(http.status_moved_permanently)
+		})
+	}
+
+	// Serve embedded/disk files with SPA fallback to index.html
+	try mux.get(clean + "{path...}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		rel := strings.trim_prefix(r.path_value("path"), "/")
+		if rel == "" {
+			http.serve_file(w, r, filesystem, "index.html")
+			return
+		}
+		if _, err := fs.stat(filesystem, rel); err == nil {
+			http.serve_file(w, r, filesystem, rel)
+			return
+		}
+		http.serve_file(w, r, filesystem, "index.html")
+	})
+
+	return nil
+}

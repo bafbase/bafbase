@@ -1,0 +1,5 @@
+name = "github.com/bafbase/bafbase"
+baf = "0.0.24"
+
+[dependencies]
+"github.com/twharmon/emsql" = "v0.0.2"

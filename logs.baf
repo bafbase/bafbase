@@ -1,0 +1,211 @@
+import (
+	"github.com/twharmon/emsql"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+)
+
+pub type RequestLog struct {
+	pub id          str
+	pub method      str
+	pub path        str
+	pub status      i64
+	pub duration_ms i64
+	pub ip          str
+	pub user_agent  str
+	pub created_at  str
+}
+
+fn bootstrap_logs_db(db *emsql.DB) error {
+	steps := []emsql.Migration{
+		{
+			name: "001_request_logs",
+			sql: "CREATE TABLE _request_logs (" +
+			"id TEXT PRIMARY KEY, " +
+			"method TEXT NOT NULL, " +
+			"path TEXT NOT NULL, " +
+			"status INTEGER NOT NULL, " +
+			"duration_ms INTEGER NOT NULL, " +
+			"ip TEXT NOT NULL, " +
+			"user_agent TEXT NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE INDEX idx_request_logs_created ON _request_logs (created_at);",
+		},
+	}
+	_, err := db.migrate(steps)
+	return err
+}
+
+pub fn (a *App) record_log(method str, path str, status i64, duration_ms i64, ip str, ua str) void {
+	if a.logs_db == nil {
+		return
+	}
+	id := uuid.new_v7().string()
+	now := time.now()
+	_ = a.logs_db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _request_logs (id, method, path, status, duration_ms, ip, user_agent, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+			id,
+			method,
+			path,
+			status,
+			duration_ms,
+			ip,
+			ua,
+			now,
+		)
+		return nil
+	})
+}
+
+pub fn (a *App) list_logs(limit i64, status_min i64, method str) ([]RequestLog, error) {
+	if a.logs_db == nil {
+		return []RequestLog{}, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	where := []str{}
+	args := []any{}
+	if status_min > 0 {
+		args = append(args, status_min)
+		where = append(where, "status >= $" + strconv.itoa(len(args)))
+	}
+	if strings.trim_space(method) != "" {
+		args = append(args, strings.to_upper(strings.trim_space(method)))
+		where = append(where, "method = $" + strconv.itoa(len(args)))
+	}
+	q := "SELECT id, method, path, status, duration_ms, ip, user_agent, created_at FROM _request_logs"
+	if len(where) > 0 {
+		q += " WHERE " + strings.join(where, " AND ")
+	}
+	q += " ORDER BY created_at DESC LIMIT " + strconv.itoa(limit)
+
+	out := make([]RequestLog, 0)
+	err := a.logs_db.read(tx => {
+		try for row := range tx.query(q, ...args) {
+			ct := try row.get<time.Time>("created_at")
+			out = append(out, RequestLog{
+				id: try row.get<str>("id"),
+				method: try row.get<str>("method"),
+				path: try row.get<str>("path"),
+				status: try row.get<i64>("status"),
+				duration_ms: try row.get<i64>("duration_ms"),
+				ip: try row.get<str>("ip"),
+				user_agent: try row.get<str>("user_agent"),
+				created_at: time.format_rfc3339(ct),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return out, nil
+}
+
+pub fn (a *App) prune_logs(max_age_days i64) error {
+	if a.logs_db == nil || max_age_days <= 0 {
+		return nil
+	}
+	cutoff := time.now().add(time.hours(-24 * max_age_days))
+	return a.logs_db.write(tx => {
+		_ = try tx.exec("DELETE FROM _request_logs WHERE created_at < $1", cutoff)
+		return nil
+	})
+}
+
+type StatusCaptureWriter struct {
+	inner  http.ResponseWriter
+	status i64
+}
+
+pub fn (w *StatusCaptureWriter) header() *http.Header {
+	return w.inner.header()
+}
+
+pub fn (w *StatusCaptureWriter) write_header(code i64) void {
+	if w.status == 0 {
+		w.status = code
+	}
+	w.inner.write_header(code)
+}
+
+pub fn (w *StatusCaptureWriter) write(data []u8) (i64, error) {
+	if w.status == 0 {
+		w.status = http.status_ok
+	}
+	return w.inner.write(data)
+}
+
+type LoggingHandler struct {
+	app   *App
+	inner http.Handler
+}
+
+fn apply_cors_headers(w http.ResponseWriter, r *http.ServerRequest, origins []str) bool {
+	origin := strings.trim_space(r.header.get("Origin"))
+	if origin == "" || len(origins) == 0 {
+		return false
+	}
+	allowed_val := ""
+	allow_creds := false
+	for _, o := range origins {
+		trimmed := strings.trim_space(o)
+		if trimmed == "*" {
+			allowed_val = "*"
+			break
+		}
+		if strings.equal_fold(trimmed, origin) {
+			allowed_val = origin
+			allow_creds = true
+			break
+		}
+	}
+	if allowed_val == "" {
+		return false
+	}
+	w.header().set("Access-Control-Allow-Origin", allowed_val)
+	w.header().set("Vary", "Origin")
+	if allow_creds {
+		w.header().set("Access-Control-Allow-Credentials", "true")
+	}
+	w.header().set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	w.header().set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key")
+	if r.method == http.method_options {
+		w.header().set("Access-Control-Max-Age", "86400")
+		w.write_header(http.status_no_content)
+		return true
+	}
+	return false
+}
+
+pub fn (h *LoggingHandler) serve_http(w http.ResponseWriter, r *http.ServerRequest) void {
+	// Skip WebSocket upgrades so Hijack works directly on ServerResponse
+	if strings.equal_fold(r.header.get("Upgrade"), "websocket") {
+		h.inner.serve_http(w, r)
+		return
+	}
+	if h.app.settings != nil {
+		if apply_cors_headers(w, r, h.app.settings.get().cors_origins) {
+			return
+		}
+	}
+	start := time.monotonic_now()
+	cw := &StatusCaptureWriter{inner: w}
+	h.inner.serve_http(cw, r)
+	dur_ms := (time.monotonic_now() - start) / time.millisecond
+	status := cw.status
+	if status == 0 {
+		status = http.status_ok
+	}
+	if strings.has_prefix(r.url.path, "/api/") && !strings.has_prefix(r.url.path, "/api/v1/admin/logs") {
+		h.app.record_log(r.method, r.url.path, status, dur_ms, client_ip_from_request(r), r.header.get("User-Agent"))
+	}
+}

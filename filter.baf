@@ -1,0 +1,1082 @@
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// AuthContext carries the caller's identity for rule evaluation and auditing.
+pub type AuthContext struct {
+	pub is_admin       bool
+	pub collection     str
+	pub record_id      str
+	pub record         map[str]json.Value
+	pub api_key_id     str
+	pub api_key_scopes []ApiKeyScope
+}
+
+pub fn admin_auth() AuthContext {
+	return AuthContext{is_admin: true}
+}
+
+pub fn guest_auth() AuthContext {
+	return AuthContext{}
+}
+
+type TokKind enum {
+	eof
+	ident
+	ctx_var
+	string_lit
+	int_lit
+	float_lit
+	kw_true
+	kw_false
+	kw_null
+	kw_in
+	op_eq
+	op_neq
+	op_lt
+	op_lte
+	op_gt
+	op_gte
+	op_like
+	op_nlike
+	op_and
+	op_or
+	op_not
+	lparen
+	rparen
+	lbracket
+	rbracket
+	comma
+}
+
+type Token struct {
+	kind TokKind
+	text str
+	pos  i64
+}
+
+type Lexer struct {
+	src str
+	pos i64
+}
+
+fn (l *Lexer) skip_ws() void {
+	for l.pos < len(l.src) {
+		c := l.src[l.pos]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			l.pos++
+		} else {
+			break
+		}
+	}
+}
+
+fn is_ident_start(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_ident_cont(c u8) bool {
+	return is_ident_start(c) || (c >= '0' && c <= '9') || c == '.'
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn (l *Lexer) next() (Token, error) {
+	l.skip_ws()
+	if l.pos >= len(l.src) {
+		return Token{kind: .eof, pos: l.pos}, nil
+	}
+	start := l.pos
+	c := l.src[l.pos]
+
+	switch c {
+	case '(':
+		l.pos++
+		return Token{kind: .lparen, text: "(", pos: start}, nil
+	case ')':
+		l.pos++
+		return Token{kind: .rparen, text: ")", pos: start}, nil
+	case '[':
+		l.pos++
+		return Token{kind: .lbracket, text: "[", pos: start}, nil
+	case ']':
+		l.pos++
+		return Token{kind: .rbracket, text: "]", pos: start}, nil
+	case ',':
+		l.pos++
+		return Token{kind: .comma, text: ",", pos: start}, nil
+	case '~':
+		l.pos++
+		return Token{kind: .op_like, text: "~", pos: start}, nil
+	case '=':
+		l.pos++
+		if l.pos < len(l.src) && l.src[l.pos] == '=' {
+			l.pos++
+		}
+		return Token{kind: .op_eq, text: "=", pos: start}, nil
+	case '!':
+		l.pos++
+		if l.pos < len(l.src) && l.src[l.pos] == '=' {
+			l.pos++
+			return Token{kind: .op_neq, text: "!=", pos: start}, nil
+		}
+		if l.pos < len(l.src) && l.src[l.pos] == '~' {
+			l.pos++
+			return Token{kind: .op_nlike, text: "!~", pos: start}, nil
+		}
+		return Token{kind: .op_not, text: "!", pos: start}, nil
+	case '<':
+		l.pos++
+		if l.pos < len(l.src) && l.src[l.pos] == '=' {
+			l.pos++
+			return Token{kind: .op_lte, text: "<=", pos: start}, nil
+		}
+		return Token{kind: .op_lt, text: "<", pos: start}, nil
+	case '>':
+		l.pos++
+		if l.pos < len(l.src) && l.src[l.pos] == '=' {
+			l.pos++
+			return Token{kind: .op_gte, text: ">=", pos: start}, nil
+		}
+		return Token{kind: .op_gt, text: ">", pos: start}, nil
+	case '&':
+		if l.pos + 1 < len(l.src) && l.src[l.pos + 1] == '&' {
+			l.pos += 2
+			return Token{kind: .op_and, text: "&&", pos: start}, nil
+		}
+		return Token{}, bad_request("invalid_filter", "unexpected '&' at position " + strconv.itoa(start))
+	case '|':
+		if l.pos + 1 < len(l.src) && l.src[l.pos + 1] == '|' {
+			l.pos += 2
+			return Token{kind: .op_or, text: "||", pos: start}, nil
+		}
+		return Token{}, bad_request("invalid_filter", "unexpected '|' at position " + strconv.itoa(start))
+	case '\'', '"':
+		quote := c
+		l.pos++
+		var b strings.Builder
+		closed := false
+		for l.pos < len(l.src) {
+			ch := l.src[l.pos]
+			if ch == '\\' && l.pos + 1 < len(l.src) {
+				l.pos++
+				esc := l.src[l.pos]
+				switch esc {
+				case 'n':
+					b.write_byte('\n')
+				case 'r':
+					b.write_byte('\r')
+				case 't':
+					b.write_byte('\t')
+				case '\\', '\'', '"':
+					b.write_byte(esc)
+				default:
+					b.write_byte(esc)
+				}
+				l.pos++
+				continue
+			}
+			if ch == quote {
+				l.pos++
+				closed = true
+				break
+			}
+			b.write_byte(ch)
+			l.pos++
+		}
+		if !closed {
+			return Token{}, bad_request("invalid_filter", "unterminated string literal at position " + strconv.itoa(start))
+		}
+		return Token{kind: .string_lit, text: b.string(), pos: start}, nil
+	case '@':
+		l.pos++
+		if l.pos >= len(l.src) || !is_ident_start(l.src[l.pos]) {
+			return Token{}, bad_request("invalid_filter", "invalid context variable at position " + strconv.itoa(start))
+		}
+		for l.pos < len(l.src) && is_ident_cont(l.src[l.pos]) {
+			l.pos++
+		}
+		return Token{kind: .ctx_var, text: l.src[start:l.pos], pos: start}, nil
+	default:
+		if is_digit(c) || (c == '-' && l.pos + 1 < len(l.src) && is_digit(l.src[l.pos + 1])) {
+			if c == '-' {
+				l.pos++
+			}
+			is_float := false
+			for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
+				l.pos++
+			}
+			if l.pos < len(l.src) && l.src[l.pos] == '.' && l.pos + 1 < len(l.src) && is_digit(l.src[l.pos + 1]) {
+				is_float = true
+				l.pos++
+				for l.pos < len(l.src) && is_digit(l.src[l.pos]) {
+					l.pos++
+				}
+			}
+			tok_kind := TokKind.int_lit
+			if is_float {
+				tok_kind = .float_lit
+			}
+			return Token{kind: tok_kind, text: l.src[start:l.pos], pos: start}, nil
+		}
+		if is_ident_start(c) {
+			for l.pos < len(l.src) && is_ident_cont(l.src[l.pos]) {
+				l.pos++
+			}
+			word := l.src[start:l.pos]
+			switch word {
+			case "true":
+				return Token{kind: .kw_true, text: word, pos: start}, nil
+			case "false":
+				return Token{kind: .kw_false, text: word, pos: start}, nil
+			case "null":
+				return Token{kind: .kw_null, text: word, pos: start}, nil
+			case "in":
+				return Token{kind: .kw_in, text: word, pos: start}, nil
+			case "AND", "and":
+				return Token{kind: .op_and, text: word, pos: start}, nil
+			case "OR", "or":
+				return Token{kind: .op_or, text: word, pos: start}, nil
+			default:
+				return Token{kind: .ident, text: word, pos: start}, nil
+			}
+		}
+		return Token{}, bad_request("invalid_filter", "unexpected character at position " + strconv.itoa(start))
+	}
+}
+
+type ExprKind enum {
+	or_op
+	and_op
+	not_op
+	cmp
+	literal
+	field_ref
+	ctx_ref
+	list_lit
+}
+
+type CmpOp enum {
+	eq
+	neq
+	lt
+	lte
+	gt
+	gte
+	like
+	nlike
+	in_op
+}
+
+type ExprNode struct {
+	kind      ExprKind
+	cmp_op    CmpOp
+	left      *ExprNode
+	right     *ExprNode
+	ident     str
+	lit_val   json.Value
+	list_vals []*ExprNode
+}
+
+type Parser struct {
+	tokens []Token
+	pos    i64
+}
+
+fn (p *Parser) peek() Token {
+	if p.pos >= len(p.tokens) {
+		return Token{kind: .eof}
+	}
+	return p.tokens[p.pos]
+}
+
+fn (p *Parser) advance() Token {
+	t := p.peek()
+	if p.pos < len(p.tokens) {
+		p.pos++
+	}
+	return t
+}
+
+fn parse_filter(src str) (*ExprNode, error) {
+	lex := Lexer{src: src}
+	toks := make([]Token, 0, 16)
+	for {
+		tok := try lex.next()
+		toks = append(toks, tok)
+		if tok.kind == .eof {
+			break
+		}
+	}
+	p := Parser{tokens: toks}
+	node := try p.parse_or()
+	if p.peek().kind != .eof {
+		return nil, bad_request("invalid_filter", "unexpected token '" + p.peek().text + "' at position " + strconv.itoa(p.peek().pos))
+	}
+	return node, nil
+}
+
+fn (p *Parser) parse_or() (*ExprNode, error) {
+	left := try p.parse_and()
+	for p.peek().kind == .op_or {
+		_ = p.advance()
+		right := try p.parse_and()
+		left = &ExprNode{kind: .or_op, left: left, right: right}
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_and() (*ExprNode, error) {
+	left := try p.parse_unary()
+	for p.peek().kind == .op_and {
+		_ = p.advance()
+		right := try p.parse_unary()
+		left = &ExprNode{kind: .and_op, left: left, right: right}
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_unary() (*ExprNode, error) {
+	if p.peek().kind == .op_not {
+		_ = p.advance()
+		inner := try p.parse_unary()
+		return &ExprNode{kind: .not_op, left: inner}, nil
+	}
+	return p.parse_cmp()
+}
+
+fn (p *Parser) parse_cmp() (*ExprNode, error) {
+	if p.peek().kind == .lparen {
+		_ = p.advance()
+		inner := try p.parse_or()
+		if p.peek().kind != .rparen {
+			return nil, bad_request("invalid_filter", "expected ')'")
+		}
+		_ = p.advance()
+		return inner, nil
+	}
+	left := try p.parse_atom()
+	tok := p.peek()
+	var op CmpOp
+	has_op := true
+	switch tok.kind {
+	case .op_eq:
+		op = .eq
+	case .op_neq:
+		op = .neq
+	case .op_lt:
+		op = .lt
+	case .op_lte:
+		op = .lte
+	case .op_gt:
+		op = .gt
+	case .op_gte:
+		op = .gte
+	case .op_like:
+		op = .like
+	case .op_nlike:
+		op = .nlike
+	case .kw_in:
+		op = .in_op
+	default:
+		has_op = false
+	}
+	if !has_op {
+		// Allow standalone boolean field/literal (e.g. `published` or `true`)
+		return left, nil
+	}
+	_ = p.advance()
+	right := try p.parse_atom()
+	return &ExprNode{kind: .cmp, cmp_op: op, left: left, right: right}, nil
+}
+
+fn (p *Parser) parse_atom() (*ExprNode, error) {
+	tok := p.advance()
+	switch tok.kind {
+	case .ident:
+		return &ExprNode{kind: .field_ref, ident: tok.text}, nil
+	case .ctx_var:
+		return &ExprNode{kind: .ctx_ref, ident: tok.text}, nil
+	case .string_lit:
+		return &ExprNode{kind: .literal, lit_val: json.string_val(tok.text)}, nil
+	case .int_lit:
+		n := strconv.atoi(tok.text) catch {
+			return nil, bad_request("invalid_filter", "invalid integer literal: " + tok.text)
+		}
+		return &ExprNode{kind: .literal, lit_val: json.number_val(f64(n))}, nil
+	case .float_lit:
+		f := strconv.parse_f64(tok.text) catch {
+			return nil, bad_request("invalid_filter", "invalid float literal: " + tok.text)
+		}
+		return &ExprNode{kind: .literal, lit_val: json.number_val(f)}, nil
+	case .kw_true:
+		return &ExprNode{kind: .literal, lit_val: json.bool_val(true)}, nil
+	case .kw_false:
+		return &ExprNode{kind: .literal, lit_val: json.bool_val(false)}, nil
+	case .kw_null:
+		return &ExprNode{kind: .literal, lit_val: json.null_val()}, nil
+	case .lbracket:
+		items := make([]*ExprNode, 0, 4)
+		if p.peek().kind != .rbracket {
+			for {
+				item := try p.parse_atom()
+				items = append(items, item)
+				if p.peek().kind == .comma {
+					_ = p.advance()
+					continue
+				}
+				break
+			}
+		}
+		if p.peek().kind != .rbracket {
+			return nil, bad_request("invalid_filter", "expected ']'")
+		}
+		_ = p.advance()
+		return &ExprNode{kind: .list_lit, list_vals: items}, nil
+	default:
+		return nil, bad_request("invalid_filter", "unexpected token '" + tok.text + "'")
+	}
+}
+
+// --- SQL Compiler ---
+
+type SqlCompileCtx struct {
+	col        *Collection
+	schemas    map[str]*Collection
+	auth       AuthContext
+	body       map[str]json.Value
+	base_alias str
+	args       []any
+	joins      []str
+	join_map   map[str]str
+	next_join  i64
+	now        time.Time
+}
+
+type CompiledFilter struct {
+	where_sql str
+	joins     []str
+	args      []any
+}
+
+fn (c *SqlCompileCtx) add_arg(v any) str {
+	c.args = append(c.args, v)
+	return "$" + strconv.itoa(len(c.args))
+}
+
+fn (c *SqlCompileCtx) resolve_ctx(ident str) (any, bool) {
+	if ident == "@now" {
+		return c.now, true
+	}
+	if ident == "@auth.id" {
+		return c.auth.record_id, true
+	}
+	if ident == "@auth.collection" {
+		return c.auth.collection, true
+	}
+	if strings.has_prefix(ident, "@auth.") {
+		field := ident[6:]
+		if c.auth.record != nil {
+			if v, ok := c.auth.record[field]; ok {
+				return json_val_to_sql_arg(v), true
+			}
+		}
+		return nil, true
+	}
+	if strings.has_prefix(ident, "@body.") {
+		field := ident[6:]
+		if c.body != nil {
+			if v, ok := c.body[field]; ok {
+				return json_val_to_sql_arg(v), true
+			}
+		}
+		return nil, true
+	}
+	return nil, false
+}
+
+fn json_val_to_sql_arg(v json.Value) any {
+	switch v.kind {
+	case .null:
+		return nil
+	case .bool:
+		return v.b
+	case .number:
+		n := i64(v.num)
+		if f64(n) == v.num {
+			return n
+		}
+		return v.num
+	case .string:
+		return v.s
+	default:
+		return nil
+	}
+}
+
+fn coerce_arg_for_field(val any, f *Field, col_name str) any {
+	if val == nil {
+		return nil
+	}
+	if col_name == "created_at" || col_name == "updated_at" || (f != nil && f.kind == .datetime) {
+		switch type s := val {
+		case str:
+			t := time.parse_rfc3339(s) catch {
+				return val
+			}
+			return t
+		default:
+			return val
+		}
+	}
+	if f != nil && f.kind == .float {
+		switch type n := val {
+		case i64:
+			return f64(n)
+		default:
+			return val
+		}
+	}
+	return val
+}
+
+type ResolvedField struct {
+	sql_expr  str
+	field     *Field
+	col_name  str
+	is_multi  bool
+	owner_col *Collection
+	owner_al  str
+}
+
+fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
+	parts := strings.split(path, ".")
+	cur_col := c.col
+	cur_alias := c.base_alias
+	join_key := ""
+
+	for i := 0; i < len(parts) - 1; i++ {
+		seg := parts[i]
+		f := cur_col.find_field(seg)
+		if f == nil || f.kind != .relation {
+			return ResolvedField{}, bad_request("invalid_filter", "unknown relation segment '" + seg + "' in '" + path + "'")
+		}
+		if f.is_multi() {
+			return ResolvedField{}, bad_request("invalid_filter", "dot traversal across multi-relation '" + seg + "' is not supported yet")
+		}
+		target_col, ok := c.schemas[f.target]
+		if !ok {
+			return ResolvedField{}, bad_request("invalid_filter", "relation target not found: " + f.target)
+		}
+		if join_key == "" {
+			join_key = seg
+		} else {
+			join_key = join_key + "." + seg
+		}
+		if existing_alias, exists := c.join_map[join_key]; exists {
+			cur_alias = existing_alias
+		} else {
+			c.next_join++
+			new_alias := "j" + strconv.itoa(c.next_join)
+			c.join_map[join_key] = new_alias
+			c.joins = append(c.joins, "LEFT JOIN " + target_col.name + " " + new_alias + " ON " + cur_alias + "." + f.name + " = " + new_alias + ".id")
+			cur_alias = new_alias
+		}
+		cur_col = target_col
+	}
+
+	leaf := parts[len(parts) - 1]
+	if leaf == "id" || leaf == "created_at" || leaf == "updated_at" {
+		return ResolvedField{
+			sql_expr: cur_alias + "." + leaf,
+			col_name: leaf,
+			owner_col: cur_col,
+			owner_al: cur_alias,
+		}, nil
+	}
+	if cur_col.kind == .auth && (leaf == "email" || leaf == "verified") {
+		return ResolvedField{
+			sql_expr: cur_alias + "." + leaf,
+			col_name: leaf,
+			owner_col: cur_col,
+			owner_al: cur_alias,
+		}, nil
+	}
+	f := cur_col.find_field(leaf)
+	if f == nil || f.kind == .password {
+		return ResolvedField{}, bad_request("invalid_filter", "unknown field '" + path + "'")
+	}
+	if f.is_multi() {
+		return ResolvedField{
+			field: f,
+			col_name: leaf,
+			is_multi: true,
+			owner_col: cur_col,
+			owner_al: cur_alias,
+		}, nil
+	}
+	return ResolvedField{
+		sql_expr: cur_alias + "." + f.name,
+		field: f,
+		col_name: leaf,
+		owner_col: cur_col,
+		owner_al: cur_alias,
+	}, nil
+}
+
+fn like_pattern(s str) str {
+	if strings.contains(s, "%") || strings.contains(s, "_") {
+		return s
+	}
+	return "%" + s + "%"
+}
+
+fn (c *SqlCompileCtx) compile_node(n *ExprNode) (str, error) {
+	switch n.kind {
+	case .or_op:
+		l := try c.compile_node(n.left)
+		r := try c.compile_node(n.right)
+		return "(" + l + " OR " + r + ")", nil
+	case .and_op:
+		l := try c.compile_node(n.left)
+		r := try c.compile_node(n.right)
+		return "(" + l + " AND " + r + ")", nil
+	case .not_op:
+		inner := try c.compile_node(n.left)
+		return "(NOT (" + inner + "))", nil
+	case .literal:
+		if n.lit_val.kind == .bool {
+			if n.lit_val.b {
+				return "TRUE", nil
+			}
+			return "FALSE", nil
+		}
+		return "", bad_request("invalid_filter", "standalone literal must be boolean")
+	case .field_ref:
+		rf := try c.resolve_field_path(n.ident)
+		if rf.is_multi {
+			return "", bad_request("invalid_filter", "multi-value field '" + n.ident + "' requires a comparison operator")
+		}
+		return rf.sql_expr + " = TRUE", nil
+	case .cmp:
+		return c.compile_cmp(n)
+	default:
+		return "", bad_request("invalid_filter", "unsupported expression node")
+	}
+}
+
+fn (c *SqlCompileCtx) compile_scalar_operand(n *ExprNode, target_field *Field, target_col str) (str, bool, error) {
+	switch n.kind {
+	case .field_ref:
+		rf := try c.resolve_field_path(n.ident)
+		if rf.is_multi {
+			return "", false, bad_request("invalid_filter", "cannot use multi-value field '" + n.ident + "' as scalar operand")
+		}
+		return rf.sql_expr, false, nil
+	case .ctx_ref:
+		v, ok := c.resolve_ctx(n.ident)
+		if !ok {
+			return "", false, bad_request("invalid_filter", "unknown context variable: " + n.ident)
+		}
+		if v == nil {
+			return "NULL", true, nil
+		}
+		return c.add_arg(coerce_arg_for_field(v, target_field, target_col)), false, nil
+	case .literal:
+		if n.lit_val.kind == .null {
+			return "NULL", true, nil
+		}
+		raw := json_val_to_sql_arg(n.lit_val)
+		return c.add_arg(coerce_arg_for_field(raw, target_field, target_col)), false, nil
+	default:
+		return "", false, bad_request("invalid_filter", "invalid operand")
+	}
+}
+
+fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
+	// Case 1: 'value' in multi_field
+	if n.cmp_op == .in_op && n.right.kind == .field_ref {
+		rf := try c.resolve_field_path(n.right.ident)
+		if rf.is_multi {
+			val_sql, is_null, err := c.compile_scalar_operand(n.left, nil, "")
+			if err != nil {
+				return "", err
+			}
+			if is_null {
+				return "FALSE", nil
+			}
+			jname := junction_table_name(rf.owner_col.name, rf.field.name)
+			return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value = " + val_sql + ")", nil
+		}
+	}
+
+	// Case 2: multi_field <op> value/list
+	if n.left.kind == .field_ref {
+		rf := try c.resolve_field_path(n.left.ident)
+		if rf.is_multi {
+			jname := junction_table_name(rf.owner_col.name, rf.field.name)
+			switch n.cmp_op {
+			case .eq:
+				val_sql, is_null, err := c.compile_scalar_operand(n.right, nil, "")
+				if err != nil {
+					return "", err
+				}
+				if is_null {
+					return "NOT EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id)", nil
+				}
+				return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value = " + val_sql + ")", nil
+			case .neq:
+				val_sql, is_null, err := c.compile_scalar_operand(n.right, nil, "")
+				if err != nil {
+					return "", err
+				}
+				if is_null {
+					return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id)", nil
+				}
+				return "NOT EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value = " + val_sql + ")", nil
+			case .like, .nlike:
+				if n.right.kind != .literal || n.right.lit_val.kind != .string {
+					return "", bad_request("invalid_filter", "~ operator requires a string pattern")
+				}
+				ph := c.add_arg(like_pattern(n.right.lit_val.s))
+				prefix := "EXISTS"
+				if n.cmp_op == .nlike {
+					prefix = "NOT EXISTS"
+				}
+				return prefix + " (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value ILIKE " + ph + ")", nil
+			case .in_op:
+				if n.right.kind != .list_lit {
+					return "", bad_request("invalid_filter", "'in' operator requires a list literal")
+				}
+				if len(n.right.list_vals) == 0 {
+					return "FALSE", nil
+				}
+				phs := make([]str, 0, len(n.right.list_vals))
+				for _, item := range n.right.list_vals {
+					s, _, err := c.compile_scalar_operand(item, nil, "")
+					if err != nil {
+						return "", err
+					}
+					phs = append(phs, s)
+				}
+				return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value IN (" + strings.join(phs, ", ") + "))", nil
+			default:
+				return "", bad_request("invalid_filter", "operator not supported on multi-value field '" + n.left.ident + "'")
+			}
+		}
+	}
+
+	// Case 3: scalar_field in [...]
+	if n.cmp_op == .in_op {
+		if n.right.kind != .list_lit {
+			return "", bad_request("invalid_filter", "'in' right operand must be a list or multi-value field")
+		}
+		var target_f *Field
+		target_col := ""
+		if n.left.kind == .field_ref {
+			rf := try c.resolve_field_path(n.left.ident)
+			target_f = rf.field
+			target_col = rf.col_name
+		}
+		lhs, _, err := c.compile_scalar_operand(n.left, nil, "")
+		if err != nil {
+			return "", err
+		}
+		if len(n.right.list_vals) == 0 {
+			return "FALSE", nil
+		}
+		phs := make([]str, 0, len(n.right.list_vals))
+		for _, item := range n.right.list_vals {
+			s, _, ierr := c.compile_scalar_operand(item, target_f, target_col)
+			if ierr != nil {
+				return "", ierr
+			}
+			phs = append(phs, s)
+		}
+		return lhs + " IN (" + strings.join(phs, ", ") + ")", nil
+	}
+
+	// Case 4: General scalar comparisons
+	var lf *Field
+	lcol := ""
+	if n.left.kind == .field_ref {
+		rf := try c.resolve_field_path(n.left.ident)
+		lf = rf.field
+		lcol = rf.col_name
+	}
+	var rf_field *Field
+	rcol := ""
+	if n.right.kind == .field_ref {
+		rf := try c.resolve_field_path(n.right.ident)
+		rf_field = rf.field
+		rcol = rf.col_name
+	}
+
+	lhs, l_null, lerr := c.compile_scalar_operand(n.left, rf_field, rcol)
+	if lerr != nil {
+		return "", lerr
+	}
+
+	// Handle LIKE / NOT LIKE pattern wrapping when right side is string literal
+	if n.cmp_op == .like || n.cmp_op == .nlike {
+		var rhs str
+		if n.right.kind == .literal && n.right.lit_val.kind == .string {
+			rhs = c.add_arg(like_pattern(n.right.lit_val.s))
+		} else {
+			r_sql, _, rerr := c.compile_scalar_operand(n.right, lf, lcol)
+			if rerr != nil {
+				return "", rerr
+			}
+			rhs = r_sql
+		}
+		if n.cmp_op == .like {
+			return lhs + " ILIKE " + rhs, nil
+		}
+		return lhs + " NOT ILIKE " + rhs, nil
+	}
+
+	rhs, r_null, rerr := c.compile_scalar_operand(n.right, lf, lcol)
+	if rerr != nil {
+		return "", rerr
+	}
+
+	if r_null {
+		if n.cmp_op == .eq {
+			return lhs + " IS NULL", nil
+		}
+		if n.cmp_op == .neq {
+			return lhs + " IS NOT NULL", nil
+		}
+		return "FALSE", nil
+	}
+	if l_null {
+		if n.cmp_op == .eq {
+			return rhs + " IS NULL", nil
+		}
+		if n.cmp_op == .neq {
+			return rhs + " IS NOT NULL", nil
+		}
+		return "FALSE", nil
+	}
+
+	op_str := "="
+	switch n.cmp_op {
+	case .eq:
+		op_str = "="
+	case .neq:
+		op_str = "!="
+	case .lt:
+		op_str = "<"
+	case .lte:
+		op_str = "<="
+	case .gt:
+		op_str = ">"
+	case .gte:
+		op_str = ">="
+	default:
+	}
+	return lhs + " " + op_str + " " + rhs, nil
+}
+
+fn compile_filter_expr(
+	store *SchemaStore,
+	col *Collection,
+	expr str,
+	auth AuthContext,
+	body map[str]json.Value,
+	base_alias str,
+	existing_args []any,
+	existing_joins []str,
+	join_map map[str]str,
+) (CompiledFilter, error) {
+	node := try store.parse_expr_cached(expr)
+	ctx := SqlCompileCtx{
+		col: col,
+		schemas: store.snapshot(),
+		auth: auth,
+		body: body,
+		base_alias: base_alias,
+		args: existing_args,
+		joins: existing_joins,
+		join_map: join_map,
+		next_join: len(join_map),
+		now: time.now(),
+	}
+	where_sql := try ctx.compile_node(node)
+	return CompiledFilter{
+		where_sql: where_sql,
+		joins: ctx.joins,
+		args: ctx.args,
+	}, nil
+}
+
+// Evaluates an expression in memory against a record map (used for create rules & realtime WS).
+fn eval_expr_in_memory(node *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value) (bool, error) {
+	switch node.kind {
+	case .or_op:
+		if try eval_expr_in_memory(node.left, record, auth, body) {
+			return true, nil
+		}
+		return eval_expr_in_memory(node.right, record, auth, body)
+	case .and_op:
+		if !try eval_expr_in_memory(node.left, record, auth, body) {
+			return false, nil
+		}
+		return eval_expr_in_memory(node.right, record, auth, body)
+	case .not_op:
+		res := try eval_expr_in_memory(node.left, record, auth, body)
+		return !res, nil
+	case .literal:
+		return node.lit_val.kind == .bool && node.lit_val.b, nil
+	case .field_ref:
+		v := resolve_mem_val(node, record, auth, body)
+		return v.kind == .bool && v.b, nil
+	case .cmp:
+		lv := resolve_mem_val(node.left, record, auth, body)
+		if node.cmp_op == .in_op {
+			if node.right.kind == .list_lit {
+				for _, item := range node.right.list_vals {
+					iv := resolve_mem_val(item, record, auth, body)
+					if mem_vals_equal(lv, iv) {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			rv := resolve_mem_val(node.right, record, auth, body)
+			if rv.kind == .array {
+				for _, elem := range rv.arr {
+					if mem_vals_equal(lv, elem) {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			return false, nil
+		}
+		rv := resolve_mem_val(node.right, record, auth, body)
+		if lv.kind == .array {
+			if node.cmp_op == .eq {
+				for _, elem := range lv.arr {
+					if mem_vals_equal(elem, rv) {
+						return true, nil
+					}
+				}
+				return false, nil
+			}
+			if node.cmp_op == .neq {
+				for _, elem := range lv.arr {
+					if mem_vals_equal(elem, rv) {
+						return false, nil
+					}
+				}
+				return true, nil
+			}
+			return false, nil
+		}
+		switch node.cmp_op {
+		case .eq:
+			return mem_vals_equal(lv, rv), nil
+		case .neq:
+			return !mem_vals_equal(lv, rv), nil
+		case .lt:
+			return mem_vals_cmp(lv, rv) < 0, nil
+		case .lte:
+			return mem_vals_cmp(lv, rv) <= 0, nil
+		case .gt:
+			return mem_vals_cmp(lv, rv) > 0, nil
+		case .gte:
+			return mem_vals_cmp(lv, rv) >= 0, nil
+		case .like:
+			if lv.kind != .string || rv.kind != .string {
+				return false, nil
+			}
+			return strings.contains(strings.to_lower(lv.s), strings.to_lower(rv.s)), nil
+		case .nlike:
+			if lv.kind != .string || rv.kind != .string {
+				return false, nil
+			}
+			return !strings.contains(strings.to_lower(lv.s), strings.to_lower(rv.s)), nil
+		default:
+			return false, nil
+		}
+	default:
+		return false, nil
+	}
+}
+
+fn resolve_mem_val(n *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value) json.Value {
+	switch n.kind {
+	case .literal:
+		return n.lit_val
+	case .field_ref:
+		if record != nil {
+			if v, ok := record[n.ident]; ok {
+				return v
+			}
+		}
+		return json.null_val()
+	case .ctx_ref:
+		if n.ident == "@auth.id" {
+			return json.string_val(auth.record_id)
+		}
+		if n.ident == "@auth.collection" {
+			return json.string_val(auth.collection)
+		}
+		if n.ident == "@now" {
+			return json.string_val(time.format_rfc3339(time.now()))
+		}
+		if strings.has_prefix(n.ident, "@auth.") && auth.record != nil {
+			if v, ok := auth.record[n.ident[6:]]; ok {
+				return v
+			}
+		}
+		if strings.has_prefix(n.ident, "@body.") && body != nil {
+			if v, ok := body[n.ident[6:]]; ok {
+				return v
+			}
+		}
+		return json.null_val()
+	default:
+		return json.null_val()
+	}
+}
+
+fn mem_vals_equal(a json.Value, b json.Value) bool {
+	if a.kind != b.kind {
+		return false
+	}
+	switch a.kind {
+	case .null:
+		return true
+	case .bool:
+		return a.b == b.b
+	case .number:
+		return a.num == b.num
+	case .string:
+		return a.s == b.s
+	default:
+		return false
+	}
+}
+
+fn mem_vals_cmp(a json.Value, b json.Value) i64 {
+	if a.kind == .number && b.kind == .number {
+		if a.num < b.num {
+			return -1
+		}
+		if a.num > b.num {
+			return 1
+		}
+		return 0
+	}
+	if a.kind == .string && b.kind == .string {
+		return strings.compare(a.s, b.s)
+	}
+	return 0
+}

@@ -1,0 +1,170 @@
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/argon2"
+	"encoding/json"
+	"image"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+fn make_test_png(t *testing.T, w i64, h i64) []u8 {
+	img := image.new_image(w, h)
+	data, err := png.encode(img)
+	if err != nil {
+		fail_now(t, "png encode failed: " + err.error())
+	}
+	return data
+}
+
+fn test_file_upload_serve_thumbnails_and_etag(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "photos",
+		fields: []Field{
+			{name: "caption", kind: .text, required: true},
+			{name: "picture", kind: .file, required: true, mime_types: []str{"image/*"}},
+		},
+		rules: Rules{
+			list: rule(""),
+			view: rule(""),
+			create: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	png_bytes := make_test_png(t, 64, 48)
+	boundary := "bafbaseboundary123"
+	var body bytes.Buffer
+	_, _ = body.write_string("--" + boundary + "\r\n")
+	_, _ = body.write_string("Content-Disposition: form-data; name=\"caption\"\r\n\r\nSunset\r\n")
+	_, _ = body.write_string("--" + boundary + "\r\n")
+	_, _ = body.write_string("Content-Disposition: form-data; name=\"picture\"; filename=\"sunset.png\"\r\n")
+	_, _ = body.write_string("Content-Type: image/png\r\n\r\n")
+	_, _ = body.write(png_bytes)
+	_, _ = body.write_string("\r\n--" + boundary + "--\r\n")
+
+	req, err := httptest.new_request("POST", "/api/v1/c/photos", bytes.new_buffer(body.bytes()))
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	req.header.set("Content-Type", "multipart/form-data; boundary=" + boundary)
+	rec := httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	resp := rec.result()
+	if resp.status_code != 201 {
+		fail_now(t, "multipart upload failed: " + resp.body.string())
+	}
+
+	v := json.parse(resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	rec_id := v.obj["id"].s
+	fname := v.obj["picture"].s
+	if fname == "" {
+		fail_now(t, "expected sanitized filename on created record")
+	}
+
+	// Fetch original file
+	file_url := "/api/v1/files/photos/" + rec_id + "/" + fname
+	fresp := do_http(t, app, "GET", file_url, "")
+	if fresp.status_code != 200 {
+		fail_now(t, "file fetch failed")
+	}
+	if fresp.header.get("Content-Type") != "image/png" {
+		t.error("expected image/png Content-Type")
+	}
+	etag := fresp.header.get("ETag")
+	if etag == "" {
+		t.error("expected ETag header")
+	}
+	// Conditional GET -> 304 Not Modified
+	not_mod := do_http_hdr(t, app, "GET", file_url, "", map[str]str{"If-None-Match": etag})
+	if not_mod.status_code != 304 {
+		t.error("expected 304 Not Modified on matching ETag")
+	}
+
+	// Fetch resized thumbnail (?thumb=20x20)
+	tresp := do_http(t, app, "GET", file_url + "?thumb=20x20", "")
+	if tresp.status_code != 200 {
+		fail_now(t, "thumbnail fetch failed: " + tresp.body.string())
+	}
+	tw, th, derr := png.decode_size(tresp.body.bytes())
+	if derr != nil {
+		fail_now(t, "thumbnail png decode_size failed: " + derr.error())
+	}
+	if tw != 20 || th != 20 {
+		t.error("expected 20x20 thumbnail dimensions")
+	}
+}
+
+fn test_logs_mailer_and_online_backup(t *testing.T) void {
+	dir := t.temp_dir()
+	fast := argon2.Params{memory_kib: 1024, passes: 1, lanes: 1, salt_len: 16, hash_len: 32}
+	app, err := open_with(Options{
+		data_dir: dir,
+		argon2_params: &fast,
+		disable_ratelimit: true,
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	defer app.close()
+
+	// Mailer test
+	mm := new_memory_mailer()
+	app.set_mailer(mm)
+	if merr := app.send_mail(MailMessage{
+		from: "no-reply@baf.dev",
+		to: []str{"user@baf.dev"},
+		subject: "Welcome",
+		text: "Hello!",
+	}); merr != nil {
+		fail_now(t, "send_mail failed: " + merr.error())
+	}
+	if len(mm.messages()) != 1 || mm.messages()[0].subject != "Welcome" {
+		t.error("expected captured mail message")
+	}
+
+	// Admin setup + hit an API route so logs.emsql records it
+	admin_tok := setup_test_admin_token(t, app)
+	admin_hdr := map[str]str{"Authorization": "Bearer " + admin_tok}
+	_ = do_http(t, app, "GET", "/api/v1/health", "")
+
+	// Query logs via admin endpoint
+	logs_resp := do_http_hdr(t, app, "GET", "/api/v1/admin/logs?limit=10", "", admin_hdr)
+	if logs_resp.status_code != 200 {
+		fail_now(t, "list logs failed: " + logs_resp.body.string())
+	}
+	lv := json.parse(logs_resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if len(lv.arr) == 0 {
+		t.error("expected request logs in logs.emsql")
+	}
+
+	// Create online backup archive via admin endpoint and verify valid zip containing data.emsql
+	b_resp := do_http_hdr(t, app, "POST", "/api/v1/admin/backups", `{"name":"daily_test"}`, admin_hdr)
+	if b_resp.status_code != 201 {
+		fail_now(t, "create backup failed: " + b_resp.body.string())
+	}
+	dl_resp := do_http_hdr(t, app, "GET", "/api/v1/admin/backups/daily_test.zip", "", admin_hdr)
+	if dl_resp.status_code != 200 {
+		fail_now(t, "download backup failed")
+	}
+	zr, zerr := zip.new_reader_bytes(dl_resp.body.bytes())
+	if zerr != nil {
+		fail_now(t, "backup zip invalid: " + zerr.error())
+	}
+	if _, serr := zr.stat("data.emsql"); serr != nil {
+		t.error("expected data.emsql inside backup zip")
+	}
+}

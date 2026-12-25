@@ -1,0 +1,120 @@
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/smtp"
+	"sync"
+	"time"
+)
+
+pub type MailMessage struct {
+	pub from    str
+	pub to      []str
+	pub subject str
+	pub text    str
+	pub html    str
+}
+
+pub type Mailer interface {
+	send(msg MailMessage) error
+}
+
+// SmtpMailer delivers email via Baf's std/net/smtp (STARTTLS or SMTPS).
+pub type SmtpMailer struct {
+	pub config       smtp.Config
+	pub default_from str
+}
+
+pub fn (m *SmtpMailer) send(msg MailMessage) error {
+	from_addr := msg.from
+	if from_addr == "" {
+		from_addr = m.default_from
+	}
+	if from_addr == "" {
+		return errors.new("mailer: missing from address")
+	}
+	to_addrs := make([]smtp.Address, 0, len(msg.to))
+	for _, addr := range msg.to {
+		to_addrs = append(to_addrs, smtp.Address{email: addr})
+	}
+	smsg := smtp.Message{
+		from: smtp.Address{email: from_addr},
+		to: to_addrs,
+		subject: msg.subject,
+		text: msg.text,
+		html: msg.html,
+	}
+	return smtp.send(m.config, smsg)
+}
+
+// HttpMailer posts JSON mail payloads to a transactional email API (e.g. Resend/Postmark/webhook).
+pub type HttpMailer struct {
+	pub endpoint     str
+	pub api_key      str
+	pub default_from str
+	pub client       http.Client
+}
+
+pub fn new_http_mailer(endpoint str, api_key str, default_from str) *HttpMailer {
+	return &HttpMailer{
+		endpoint: endpoint,
+		api_key: api_key,
+		default_from: default_from,
+		client: http.Client{timeout: time.seconds(10)},
+	}
+}
+
+pub fn (m *HttpMailer) send(msg MailMessage) error {
+	if msg.from == "" {
+		msg.from = m.default_from
+	}
+	payload := try json.marshal(&msg)
+	req := try http.new_request(http.method_post, m.endpoint, bytes.new_buffer(payload))
+	req.header.set("Content-Type", "application/json")
+	if m.api_key != "" {
+		req.header.set("Authorization", "Bearer " + m.api_key)
+	}
+	resp := try m.client.do(req)
+	_, _ = resp.read_all(4096)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return errors.new("http mailer returned status " + http.status_text(resp.status_code))
+	}
+	return nil
+}
+
+// MemoryMailer captures sent emails in RAM (useful for tests & local dev).
+pub type MemoryMailer struct {
+	mu   sync.Mutex
+	sent []MailMessage
+}
+
+pub fn new_memory_mailer() *MemoryMailer {
+	return &MemoryMailer{sent: []MailMessage{}}
+}
+
+pub fn (m *MemoryMailer) send(msg MailMessage) error {
+	m.mu.lock()
+	defer m.mu.unlock()
+	m.sent = append(m.sent, msg)
+	return nil
+}
+
+pub fn (m *MemoryMailer) messages() []MailMessage {
+	m.mu.lock()
+	defer m.mu.unlock()
+	out := make([]MailMessage, len(m.sent))
+	copy(out, m.sent)
+	return out
+}
+
+pub fn (a *App) set_mailer(m Mailer) void {
+	a.mailer = m
+}
+
+pub fn (a *App) send_mail(msg MailMessage) error {
+	if a.mailer == nil {
+		return bad_request("mailer_not_configured", "no mailer is configured")
+	}
+	return a.mailer.send(msg)
+}

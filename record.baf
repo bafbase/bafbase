@@ -1,0 +1,748 @@
+import (
+	"encoding/json"
+	"encoding/utf8"
+	"errors"
+	"github.com/twharmon/emsql"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+)
+
+// Record is a dynamic collection row represented as a map of field name to JSON value.
+pub type Record = map[str]json.Value
+
+pub type ListOptions struct {
+	pub filter   str
+	pub sort     str
+	pub page     i64
+	pub per_page i64
+	pub cursor   str
+	pub expand   []str
+	pub fields   []str
+}
+
+pub type ListResult struct {
+	pub items       []Record
+	pub page        i64
+	pub per_page    i64
+	pub total_items i64
+	pub total_pages i64
+	@json.omit_empty()
+	pub next_cursor str
+}
+
+fn emsql_val_to_json(v emsql.Value) json.Value {
+	switch v {
+	case .null:
+		return json.null_val()
+	case .integer(n):
+		return json.number_val(f64(n))
+	case .real(f):
+		return json.number_val(f)
+	case .text(s):
+		return json.string_val(s)
+	case .boolean(b):
+		return json.bool_val(b)
+	case .timestamp(ns):
+		return json.string_val(time.format_rfc3339(time.unix_nano(ns)))
+	case .uuid(u):
+		return json.string_val(u.string())
+	case .json(raw):
+		parsed := json.parse([]u8(raw)) catch {
+			return json.string_val(raw)
+		}
+		return parsed
+	default:
+		return json.string_val(v.string())
+	}
+}
+
+fn is_valid_email(s str) bool {
+	if len(s) < 3 || len(s) > 254 {
+		return false
+	}
+	at := -1
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= ' ' || c == 127 {
+			return false
+		}
+		if c == '@' {
+			if at >= 0 {
+				return false
+			}
+			at = i
+		}
+	}
+	if at <= 0 || at >= len(s) - 3 {
+		return false
+	}
+	domain := s[at + 1:]
+	dot := strings.index(domain, ".")
+	if dot <= 0 || dot >= len(domain) - 1 {
+		return false
+	}
+	return true
+}
+
+fn is_valid_url(s str) bool {
+	u := url.parse(s) catch {
+		return false
+	}
+	return (u.scheme == "http" || u.scheme == "https") && u.host != ""
+}
+
+fn rune_count(s str) i64 {
+	return utf8.count_string(s)
+}
+
+fn is_in_list(val str, allowed []str) bool {
+	for _, a := range allowed {
+		if a == val {
+			return true
+		}
+	}
+	return false
+}
+
+fn dedupe_strings(in []str) []str {
+	out := make([]str, 0, len(in))
+	seen := map[str]bool{}
+	for _, s := range in {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+type PreparedWrite struct {
+	scalar_cols []str
+	scalar_vals []any
+	multi_vals  map[str][]str
+}
+
+fn validate_and_prepare_write(col *Collection, input map[str]json.Value, is_create bool, hash_pw fn(str) (str, error)) (PreparedWrite, error) {
+	errs := map[str]str{}
+	pw := PreparedWrite{
+		scalar_cols: make([]str, 0, len(col.fields)),
+		scalar_vals: make([]any, 0, len(col.fields)),
+		multi_vals: map[str][]str{},
+	}
+
+	if col.kind == .auth {
+		if v, ok := input["email"]; ok {
+			if v.kind != .string || !is_valid_email(v.s) {
+				errs["email"] = "must be a valid email address"
+			} else {
+				pw.scalar_cols = append(pw.scalar_cols, "email")
+				pw.scalar_vals = append(pw.scalar_vals, strings.to_lower(v.s))
+			}
+		} else if is_create {
+			errs["email"] = "is required"
+		}
+		if v, ok := input["verified"]; ok {
+			if v.kind != .bool {
+				errs["verified"] = "must be a boolean"
+			} else {
+				pw.scalar_cols = append(pw.scalar_cols, "verified")
+				pw.scalar_vals = append(pw.scalar_vals, v.b)
+			}
+		} else if is_create {
+			pw.scalar_cols = append(pw.scalar_cols, "verified")
+			pw.scalar_vals = append(pw.scalar_vals, false)
+		}
+		if v, ok := input["password"]; ok {
+			if v.kind != .string {
+				errs["password"] = "must be a string"
+			} else {
+				hashed, herr := hash_pw(v.s)
+				if herr != nil {
+					errs["password"] = herr.error()
+				} else {
+					pw.scalar_cols = append(pw.scalar_cols, "password_hash")
+					pw.scalar_vals = append(pw.scalar_vals, hashed)
+				}
+			}
+		} else if v, ok := input["password_hash"]; ok {
+			if v.kind != .string {
+				errs["password_hash"] = "must be a string"
+			} else {
+				pw.scalar_cols = append(pw.scalar_cols, "password_hash")
+				pw.scalar_vals = append(pw.scalar_vals, v.s)
+			}
+		} else if is_create {
+			errs["password"] = "is required"
+		}
+	}
+
+	for _, f := range col.fields {
+		val, present := input[f.name]
+		if !present {
+			if is_create && f.required {
+				errs[f.name] = "is required"
+			}
+			continue
+		}
+
+		if val.kind == .null {
+			if f.required {
+				errs[f.name] = "is required"
+				continue
+			}
+			if f.is_multi() {
+				pw.multi_vals[f.name] = []str{}
+			} else {
+				pw.scalar_cols = append(pw.scalar_cols, f.name)
+				pw.scalar_vals = append(pw.scalar_vals, nil)
+			}
+			continue
+		}
+
+		if f.is_multi() {
+			if val.kind != .array {
+				errs[f.name] = "must be an array of strings"
+				continue
+			}
+			raw := make([]str, 0, len(val.arr))
+			bad_elem := false
+			for _, elem := range val.arr {
+				if elem.kind != .string || elem.s == "" {
+					errs[f.name] = "all elements must be non-empty strings"
+					bad_elem = true
+					break
+				}
+				if f.kind == .select && !is_in_list(elem.s, f.values) {
+					errs[f.name] = "invalid select value: " + elem.s
+					bad_elem = true
+					break
+				}
+				raw = append(raw, elem.s)
+			}
+			if bad_elem {
+				continue
+			}
+			items := dedupe_strings(raw)
+			if f.required && len(items) == 0 {
+				errs[f.name] = "is required"
+				continue
+			}
+			if f.max_select > 0 && len(items) > f.max_select {
+				errs[f.name] = "exceeds max_select of " + strconv.itoa(f.max_select)
+				continue
+			}
+			if f.min != nil && f64(len(items)) < *f.min {
+				errs[f.name] = "must have at least " + strconv.itoa(i64(*f.min)) + " items"
+				continue
+			}
+			pw.multi_vals[f.name] = items
+			continue
+		}
+
+		switch f.kind {
+		case .password:
+			if val.kind != .string {
+				errs[f.name] = "must be a string"
+				continue
+			}
+			if val.s == "" {
+				if f.required {
+					errs[f.name] = "is required"
+				}
+				continue
+			}
+			hashed, herr := hash_pw(val.s)
+			if herr != nil {
+				errs[f.name] = herr.error()
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, hashed)
+
+		case .text:
+			if val.kind != .string {
+				errs[f.name] = "must be a string"
+				continue
+			}
+			n := rune_count(val.s)
+			if f.required && n == 0 {
+				errs[f.name] = "is required"
+				continue
+			}
+			if f.min != nil && f64(n) < *f.min {
+				errs[f.name] = "must be at least " + strconv.itoa(i64(*f.min)) + " characters"
+				continue
+			}
+			if f.max != nil && f64(n) > *f.max {
+				errs[f.name] = "must be at most " + strconv.itoa(i64(*f.max)) + " characters"
+				continue
+			}
+			if f.pattern != "" && val.s != "" {
+				re := regexp.compile(f.pattern) catch {
+					errs[f.name] = "invalid field pattern"
+					continue
+				}
+				if !re.matches(val.s) {
+					errs[f.name] = "does not match required pattern"
+					continue
+				}
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+
+		case .email:
+			if val.kind != .string {
+				errs[f.name] = "must be an email string"
+				continue
+			}
+			if val.s == "" {
+				if f.required {
+					errs[f.name] = "is required"
+					continue
+				}
+			} else if !is_valid_email(val.s) {
+				errs[f.name] = "must be a valid email address"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+
+		case .url:
+			if val.kind != .string {
+				errs[f.name] = "must be a URL string"
+				continue
+			}
+			if val.s == "" {
+				if f.required {
+					errs[f.name] = "is required"
+					continue
+				}
+			} else if !is_valid_url(val.s) {
+				errs[f.name] = "must be a valid http(s) URL"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+
+		case .int:
+			if val.kind != .number {
+				errs[f.name] = "must be an integer"
+				continue
+			}
+			iv := i64(val.num)
+			if f64(iv) != val.num {
+				errs[f.name] = "must be a whole integer"
+				continue
+			}
+			if f.min != nil && val.num < *f.min {
+				errs[f.name] = "must be >= " + strconv.itoa(i64(*f.min))
+				continue
+			}
+			if f.max != nil && val.num > *f.max {
+				errs[f.name] = "must be <= " + strconv.itoa(i64(*f.max))
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, iv)
+
+		case .float:
+			if val.kind != .number {
+				errs[f.name] = "must be a number"
+				continue
+			}
+			if val.num - val.num != 0.0 {
+				errs[f.name] = "must be a finite number"
+				continue
+			}
+			if f.min != nil && val.num < *f.min {
+				errs[f.name] = "is below minimum"
+				continue
+			}
+			if f.max != nil && val.num > *f.max {
+				errs[f.name] = "exceeds maximum"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.num)
+
+		case .bool:
+			if val.kind != .bool {
+				errs[f.name] = "must be a boolean"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.b)
+
+		case .datetime:
+			if val.kind != .string {
+				errs[f.name] = "must be an RFC3339 timestamp string"
+				continue
+			}
+			parsed_t := time.parse_rfc3339(val.s) catch {
+				errs[f.name] = "invalid RFC3339 timestamp"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, parsed_t)
+
+		case .json:
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val)
+
+		case .select:
+			if val.kind != .string {
+				errs[f.name] = "must be a string"
+				continue
+			}
+			if val.s == "" {
+				if f.required {
+					errs[f.name] = "is required"
+					continue
+				}
+				pw.scalar_cols = append(pw.scalar_cols, f.name)
+				pw.scalar_vals = append(pw.scalar_vals, nil)
+				continue
+			}
+			if !is_in_list(val.s, f.values) {
+				errs[f.name] = "invalid select value: " + val.s
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+
+		case .relation:
+			if val.kind != .string {
+				errs[f.name] = "must be a record ID string"
+				continue
+			}
+			if val.s == "" {
+				if f.required {
+					errs[f.name] = "is required"
+					continue
+				}
+				pw.scalar_cols = append(pw.scalar_cols, f.name)
+				pw.scalar_vals = append(pw.scalar_vals, nil)
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+
+		case .file:
+			if val.kind != .string {
+				errs[f.name] = "must be a filename string"
+				continue
+			}
+			if val.s == "" && f.required {
+				errs[f.name] = "is required"
+				continue
+			}
+			pw.scalar_cols = append(pw.scalar_cols, f.name)
+			pw.scalar_vals = append(pw.scalar_vals, val.s)
+		}
+	}
+
+	if len(errs) > 0 {
+		return PreparedWrite{}, validation_error("record validation failed", errs)
+	}
+	return pw, nil
+}
+
+fn select_columns_for_collection(col *Collection) []str {
+	cols := []str{"id", "created_at", "updated_at"}
+	if col.kind == .auth {
+		cols = append(cols, "email", "verified")
+	}
+	for _, f := range col.fields {
+		if !f.is_multi() && f.kind != .password {
+			cols = append(cols, f.name)
+		}
+	}
+	return cols
+}
+
+fn row_to_record(col *Collection, row emsql.Row, auth AuthContext) Record {
+	rec := make(Record, len(row.columns) + 2)
+	for i, name := range row.columns {
+		if name == "password_hash" {
+			continue
+		}
+		if f := col.find_field(name); f != nil {
+			if f.kind == .password {
+				continue
+			}
+			if f.hidden && !auth.is_admin {
+				continue
+			}
+		}
+		rec[name] = emsql_val_to_json(row.values[i])
+	}
+	for _, f := range col.fields {
+		if f.is_multi() && (!f.hidden || auth.is_admin) {
+			rec[f.name] = json.array_val([]json.Value{})
+		}
+	}
+	return rec
+}
+
+fn hydrate_multi_fields(tx *emsql.Tx, col *Collection, records []Record, auth AuthContext) error {
+	if len(records) == 0 {
+		return nil
+	}
+	by_id := make(map[str]Record, len(records))
+	ids := make([]any, 0, len(records))
+	phs := make([]str, 0, len(records))
+	for i, rec := range records {
+		if idv, ok := rec["id"]; ok && idv.kind == .string {
+			by_id[idv.s] = rec
+			ids = append(ids, idv.s)
+			phs = append(phs, "$" + strconv.itoa(i + 1))
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	in_clause := strings.join(phs, ", ")
+
+	for _, f := range col.fields {
+		if !f.is_multi() {
+			continue
+		}
+		if f.hidden && !auth.is_admin {
+			continue
+		}
+		jname := junction_table_name(col.name, f.name)
+		q := "SELECT record_id, value FROM " + jname + " WHERE record_id IN (" + in_clause + ") ORDER BY record_id, ord"
+		grouped := map[str][]json.Value{}
+		try for row := range tx.query(q, ...ids) {
+			rid := try row.get<str>("record_id")
+			val := try row.get<str>("value")
+			grouped[rid] = append(grouped[rid], json.string_val(val))
+		}
+		for rid, vals := range grouped {
+			if rec, ok := by_id[rid]; ok {
+				rec[f.name] = json.array_val(vals)
+			}
+		}
+	}
+	return nil
+}
+
+fn build_order_by(col *Collection, sort_expr str, alias str) (str, error) {
+	if strings.trim_space(sort_expr) == "" {
+		return alias + ".id DESC", nil
+	}
+	parts := strings.split(sort_expr, ",")
+	clauses := make([]str, 0, len(parts))
+	for _, raw := range parts {
+		item := strings.trim_space(raw)
+		if item == "" {
+			continue
+		}
+		dir := "ASC"
+		if strings.has_prefix(item, "-") {
+			dir = "DESC"
+			item = item[1:]
+		} else if strings.has_prefix(item, "+") {
+			item = item[1:]
+		}
+		if !col.has_column(item) {
+			return "", bad_request("invalid_sort", "cannot sort by field '" + item + "'")
+		}
+		clauses = append(clauses, alias + "." + item + " " + dir)
+	}
+	if len(clauses) == 0 {
+		return alias + ".id DESC", nil
+	}
+	return strings.join(clauses, ", "), nil
+}
+
+fn project_fields(rec Record, fields []str) Record {
+	if len(fields) == 0 {
+		return rec
+	}
+	out := make(Record, len(fields) + 1)
+	for _, f := range fields {
+		name := strings.trim_space(f)
+		if v, ok := rec[name]; ok {
+			out[name] = v
+		}
+	}
+	if exp, ok := rec["expand"]; ok {
+		out["expand"] = exp
+	}
+	return out
+}
+
+fn expand_records_depth(
+	tx *emsql.Tx,
+	store *SchemaStore,
+	col *Collection,
+	records []Record,
+	expand_paths []str,
+	auth AuthContext,
+	depth i64,
+) error {
+	if len(records) == 0 || len(expand_paths) == 0 || depth > 4 {
+		return nil
+	}
+	sub_by_field := map[str][]str{}
+	top_fields := make([]str, 0, len(expand_paths))
+	seen_top := map[str]bool{}
+	for _, raw := range expand_paths {
+		p := strings.trim_space(raw)
+		if p == "" {
+			continue
+		}
+		head, tail, has_dot := strings.cut(p, ".")
+		if !seen_top[head] {
+			seen_top[head] = true
+			top_fields = append(top_fields, head)
+		}
+		if has_dot && tail != "" {
+			sub_by_field[head] = append(sub_by_field[head], tail)
+		}
+	}
+
+	for _, fname := range top_fields {
+		f := col.find_field(fname)
+		if f == nil || f.kind != .relation {
+			continue
+		}
+		target_col := store.get(f.target)
+		if target_col == nil {
+			continue
+		}
+		if !auth.is_admin && target_col.rules.view == nil {
+			continue
+		}
+
+		id_set := map[str]bool{}
+		target_ids := make([]str, 0, len(records))
+		for _, rec := range records {
+			v, ok := rec[fname]
+			if !ok {
+				continue
+			}
+			if f.is_multi() {
+				if v.kind == .array {
+					for _, elem := range v.arr {
+						if elem.kind == .string && elem.s != "" && !id_set[elem.s] {
+							id_set[elem.s] = true
+							target_ids = append(target_ids, elem.s)
+						}
+					}
+				}
+			} else {
+				if v.kind == .string && v.s != "" && !id_set[v.s] {
+					id_set[v.s] = true
+					target_ids = append(target_ids, v.s)
+				}
+			}
+		}
+		if len(target_ids) == 0 {
+			continue
+		}
+
+		sel_cols := select_columns_for_collection(target_col)
+		sel_exprs := make([]str, 0, len(sel_cols))
+		for _, c := range sel_cols {
+			sel_exprs = append(sel_exprs, "t0." + c)
+		}
+		args := make([]any, 0, len(target_ids) + 4)
+		phs := make([]str, 0, len(target_ids))
+		for i, tid := range target_ids {
+			args = append(args, tid)
+			phs = append(phs, "$" + strconv.itoa(i + 1))
+		}
+		where_parts := []str{"t0.id IN (" + strings.join(phs, ", ") + ")"}
+		joins := []str{}
+		join_map := map[str]str{}
+		if !auth.is_admin && target_col.rules.view != nil && *target_col.rules.view != "" {
+			cf := try compile_filter_expr(store, target_col, *target_col.rules.view, auth, nil, "t0", args, joins, join_map)
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+			args = cf.args
+			joins = cf.joins
+		}
+
+		q := "SELECT " + strings.join(sel_exprs, ", ") + " FROM " + target_col.name + " t0"
+		if len(joins) > 0 {
+			q += " " + strings.join(joins, " ")
+		}
+		q += " WHERE " + strings.join(where_parts, " AND ")
+
+		fetched := make([]Record, 0, len(target_ids))
+		fetched_by_id := make(map[str]Record, len(target_ids))
+		try for row := range tx.query(q, ...args) {
+			trec := row_to_record(target_col, row, auth)
+			fetched = append(fetched, trec)
+			if idv, ok := trec["id"]; ok && idv.kind == .string {
+				fetched_by_id[idv.s] = trec
+			}
+		}
+		try hydrate_multi_fields(tx, target_col, fetched, auth)
+		if subs, has_subs := sub_by_field[fname]; has_subs && len(subs) > 0 {
+			try expand_records_depth(tx, store, target_col, fetched, subs, auth, depth + 1)
+		}
+
+		for _, rec := range records {
+			v, ok := rec[fname]
+			if !ok {
+				continue
+			}
+			var exp_map map[str]json.Value
+			if existing, has_exp := rec["expand"]; has_exp && existing.kind == .object {
+				exp_map = existing.obj
+			} else {
+				exp_map = map[str]json.Value{}
+			}
+			if f.is_multi() {
+				arr := make([]json.Value, 0)
+				if v.kind == .array {
+					for _, elem := range v.arr {
+						if elem.kind == .string {
+							if trec, found := fetched_by_id[elem.s]; found {
+								arr = append(arr, json.object_val(trec))
+							}
+						}
+					}
+				}
+				exp_map[fname] = json.array_val(arr)
+			} else if v.kind == .string {
+				if trec, found := fetched_by_id[v.s]; found {
+					exp_map[fname] = json.object_val(trec)
+				}
+			}
+			if len(exp_map) > 0 {
+				rec["expand"] = json.object_val(exp_map)
+			}
+		}
+	}
+	return nil
+}
+
+fn translate_db_error(err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.as<*ApiError>(err); ok {
+		return err
+	}
+	if errors.is(err, emsql.err_unique()) {
+		return conflict("unique_violation", err.error())
+	}
+	if errors.is(err, emsql.err_foreign_key()) {
+		return validation_error("foreign key constraint failed", map[str]str{"_fk": err.error()})
+	}
+	if errors.is(err, emsql.err_not_null()) || errors.is(err, emsql.err_check()) || errors.is(err, emsql.err_type_mismatch()) {
+		return bad_request("constraint_violation", err.error())
+	}
+	return internal_error(err.error())
+}
+
+fn new_record_id() str {
+	return uuid.new_v7().string()
+}

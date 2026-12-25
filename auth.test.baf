@@ -1,0 +1,323 @@
+import (
+	"crypto/argon2"
+	"encoding/json"
+	"testing"
+)
+
+fn test_admin_setup_login_and_cookies(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	// Before setup: has_admin = false
+	st := do_http(t, app, "GET", "/api/v1/admin/status", "")
+	if st.status_code != 200 {
+		fail_now(t, "status failed")
+	}
+	sv := json.parse(st.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if sv.obj["has_admin"].b {
+		t.error("expected has_admin=false initially")
+	}
+
+	// First-run setup succeeds
+	setup := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"boss@baf.dev","password":"strongpassword123"}`)
+	if setup.status_code != 201 {
+		fail_now(t, "setup failed: " + setup.body.string())
+	}
+
+	// Second setup is permanently blocked
+	setup2 := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"hacker@baf.dev","password":"strongpassword123"}`)
+	if setup2.status_code != 403 {
+		t.error("expected 403 on second admin setup")
+	}
+
+	// Wrong password fails
+	bad_login := do_http(t, app, "POST", "/api/v1/admin/login", `{"email":"boss@baf.dev","password":"wrongpassword"}`)
+	if bad_login.status_code != 401 {
+		t.error("expected 401 on wrong admin password")
+	}
+
+	// Valid login succeeds and returns tokens + sets HttpOnly cookies
+	login := do_http(t, app, "POST", "/api/v1/admin/login", `{"email":"boss@baf.dev","password":"strongpassword123"}`)
+	if login.status_code != 200 {
+		fail_now(t, "admin login failed: " + login.body.string())
+	}
+	lv := json.parse(login.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	access := lv.obj["access_token"].s
+	refresh := lv.obj["refresh_token"].s
+	if access == "" || refresh == "" {
+		fail_now(t, "expected access and refresh tokens")
+	}
+
+	// /api/v1/auth/me works with Bearer token
+	me := do_http_hdr(t, app, "GET", "/api/v1/auth/me", "", map[str]str{"Authorization": "Bearer " + access})
+	if me.status_code != 200 {
+		fail_now(t, "auth/me failed: " + me.body.string())
+	}
+	mv := json.parse(me.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if !mv.obj["is_admin"].b || mv.obj["admin"].obj["email"].s != "boss@baf.dev" {
+		t.error("unexpected /auth/me admin response")
+	}
+
+	// Cookie auth + CSRF protection check
+	cookie_hdr := map[str]str{"Cookie": access_cookie_name + "=" + access}
+	me_cookie := do_http_hdr(t, app, "GET", "/api/v1/auth/me", "", cookie_hdr)
+	if me_cookie.status_code != 200 {
+		t.error("expected GET with HttpOnly cookie to succeed")
+	}
+	csrf_blocked := do_http_hdr(t, app, "POST", "/api/v1/admin/collections", `{"name":"evil"}`, map[str]str{
+		"Cookie": access_cookie_name + "=" + access,
+		"Sec-Fetch-Site": "cross-site",
+	})
+	if csrf_blocked.status_code != 403 {
+		t.error("expected cross-site cookie POST to be blocked with 403")
+	}
+
+	// Refresh rotates session and invalidates old refresh token
+	ref := do_http(t, app, "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + refresh + `"}`)
+	if ref.status_code != 200 {
+		fail_now(t, "refresh failed: " + ref.body.string())
+	}
+	rv := json.parse(ref.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	new_refresh := rv.obj["refresh_token"].s
+	if new_refresh == "" || new_refresh == refresh {
+		t.error("expected rotated refresh token")
+	}
+	old_ref_again := do_http(t, app, "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + refresh + `"}`)
+	if old_ref_again.status_code != 401 {
+		t.error("expected old refresh token to be rejected after rotation")
+	}
+
+	// Logout revokes current session
+	lo := do_http(t, app, "POST", "/api/v1/auth/logout", `{"refresh_token":"` + new_refresh + `"}`)
+	if lo.status_code != 204 {
+		t.error("expected 204 on logout")
+	}
+	after_lo := do_http(t, app, "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + new_refresh + `"}`)
+	if after_lo.status_code != 401 {
+		t.error("expected revoked refresh token to return 401")
+	}
+}
+
+fn test_auth_collection_and_scoped_api_keys(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	admin_tok := setup_test_admin_token(t, app)
+	admin_hdr := map[str]str{"Authorization": "Bearer " + admin_tok}
+
+	// Create users auth collection + private notes collection
+	_, err := app.create_collection(Collection{
+		name: "users",
+		kind: .auth,
+		fields: []Field{
+			{name: "display_name", kind: .text, required: true},
+		},
+		rules: Rules{
+			list: rule("id = @auth.id"),
+			view: rule("id = @auth.id"),
+			create: rule(""),
+			update: rule("id = @auth.id"),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	_, err = app.create_collection(Collection{
+		name: "notes",
+		fields: []Field{
+			{name: "text", kind: .text, required: true},
+			{name: "owner", kind: .relation, target: "users", on_delete: .cascade},
+		},
+		rules: Rules{
+			list: rule("owner = @auth.id"),
+			view: rule("owner = @auth.id"),
+			create: rule("@auth.id != '' && owner = @auth.id"),
+			update: rule("owner = @auth.id"),
+			delete: rule("owner = @auth.id"),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	// Register a user via /api/v1/auth/users/register
+	reg := do_http(t, app, "POST", "/api/v1/auth/users/register", `{"email":"ada@baf.dev","password":"password1234","display_name":"Ada"}`)
+	if reg.status_code != 201 {
+		fail_now(t, "register failed: " + reg.body.string())
+	}
+	reg_v := json.parse(reg.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if _, has_pw := reg_v.obj["password_hash"]; has_pw {
+		t.error("password_hash must never be returned in JSON")
+	}
+	uid := reg_v.obj["id"].s
+
+	// Login as user
+	login := do_http(t, app, "POST", "/api/v1/auth/users/login", `{"email":"ada@baf.dev","password":"password1234"}`)
+	if login.status_code != 200 {
+		fail_now(t, "user login failed: " + login.body.string())
+	}
+	lv := json.parse(login.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	user_tok := lv.obj["access_token"].s
+	user_hdr := map[str]str{"Authorization": "Bearer " + user_tok}
+
+	// Regular user is forbidden from admin endpoints
+	adm_try := do_http_hdr(t, app, "GET", "/api/v1/admin/collections", "", user_hdr)
+	if adm_try.status_code != 403 {
+		t.error("expected 403 for non-admin accessing /admin/collections")
+	}
+
+	// Regular user creates a note owned by themselves
+	c_note := do_http_hdr(t, app, "POST", "/api/v1/c/notes", `{"text":"My private note","owner":"` + uid + `"}`, user_hdr)
+	if c_note.status_code != 201 {
+		fail_now(t, "user note create failed: " + c_note.body.string())
+	}
+
+	// Create a read-only scoped API key for `notes`
+	k_resp := do_http_hdr(t, app, "POST", "/api/v1/admin/api-keys", `{
+		"name": "readonly-notes",
+		"scopes": [{"collection": "notes", "actions": ["list", "view"]}]
+	}`, admin_hdr)
+	if k_resp.status_code != 201 {
+		fail_now(t, "create api key failed: " + k_resp.body.string())
+	}
+	kv := json.parse(k_resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	api_key := kv.obj["key"].s
+	key_id := kv.obj["info"].obj["id"].s
+	key_hdr := map[str]str{"X-API-Key": api_key}
+
+	// API key can list notes (granted scope)
+	list_r := do_http_hdr(t, app, "GET", "/api/v1/c/notes", "", key_hdr)
+	if list_r.status_code != 200 {
+		fail_now(t, "api key list notes failed: " + list_r.body.string())
+	}
+	list_v := json.parse(list_r.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if len(list_v.obj["items"].arr) != 1 {
+		t.error("expected 1 note via scoped api key")
+	}
+
+	// API key cannot create notes (not in scope) or read users (not in scope)
+	if do_http_hdr(t, app, "POST", "/api/v1/c/notes", `{"text":"Nope","owner":"` + uid + `"}`, key_hdr).status_code != 403 {
+		t.error("expected 403 when api key exceeds action scope")
+	}
+	if do_http_hdr(t, app, "GET", "/api/v1/c/users", "", key_hdr).status_code != 403 {
+		t.error("expected 403 when api key accesses ungranted collection")
+	}
+
+	// Delete API key -> immediately rejected with 401
+	del_k := do_http_hdr(t, app, "DELETE", "/api/v1/admin/api-keys/" + key_id, "", admin_hdr)
+	if del_k.status_code != 204 {
+		t.error("expected 204 deleting api key")
+	}
+	if do_http_hdr(t, app, "GET", "/api/v1/c/notes", "", key_hdr).status_code != 401 {
+		t.error("expected 401 after api key deleted")
+	}
+}
+
+fn test_transactional_batch_and_ratelimit(t *testing.T) void {
+	fast := argon2.Params{memory_kib: 1024, passes: 1, lanes: 1, salt_len: 16, hash_len: 32}
+	app, err := open_with(Options{
+		in_memory: true,
+		argon2_params: &fast,
+		disable_ratelimit: false,
+		api_rate_per_sec: 0.1,
+		api_burst: 3,
+		auth_rate_per_sec: 0.1,
+		auth_burst: 2,
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	defer app.close()
+
+	_, err = app.create_collection(Collection{
+		name: "items",
+		fields: []Field{
+			{name: "sku", kind: .text, required: true, unique: true},
+			{name: "qty", kind: .int, min: num_bound(0)},
+		},
+		rules: Rules{
+			list: rule(""),
+			view: rule(""),
+			create: rule(""),
+			update: rule(""),
+			delete: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	// Batch where step 2 fails validation -> step 1 MUST roll back!
+	bad_batch := do_http(t, app, "POST", "/api/v1/batch", `{
+		"requests": [
+			{"method": "POST", "collection": "items", "body": {"sku": "A1", "qty": 10}},
+			{"method": "POST", "collection": "items", "body": {"sku": "A2", "qty": -5}}
+		]
+	}`)
+	if bad_batch.status_code != 422 {
+		fail_now(t, "expected 422 on invalid batch, got " + bad_batch.body.string())
+	}
+	// Verify A1 was rolled back
+	res, err := app.list_records("items", admin_auth(), ListOptions{})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res.total_items != 0 {
+		t.error("expected 0 items after failed batch rollback")
+	}
+
+	// Valid batch commits atomically
+	ok_batch := do_http(t, app, "POST", "/api/v1/batch", `{
+		"requests": [
+			{"method": "POST", "collection": "items", "body": {"sku": "B1", "qty": 5}},
+			{"method": "POST", "collection": "items", "body": {"sku": "B2", "qty": 8}}
+		]
+	}`)
+	if ok_batch.status_code != 200 {
+		fail_now(t, "expected 200 on valid batch, got " + ok_batch.body.string())
+	}
+	res2, err := app.list_records("items", admin_auth(), ListOptions{})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res2.total_items != 2 {
+		t.error("expected 2 items after successful batch")
+	}
+
+	// Rate limiter: burst=3 on API; we already used 2 API calls above, so 3rd succeeds and 4th hits 429!
+	r3 := do_http(t, app, "GET", "/api/v1/c/items", "")
+	if r3.status_code != 200 {
+		t.error("expected 3rd request within burst to succeed")
+	}
+	r4 := do_http(t, app, "GET", "/api/v1/c/items", "")
+	if r4.status_code != 429 {
+		t.error("expected 429 rate limit exceeded on 4th request")
+	}
+	if r4.header.get("Retry-After") == "" {
+		t.error("expected Retry-After header on 429")
+	}
+}

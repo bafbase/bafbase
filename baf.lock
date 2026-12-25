@@ -1,0 +1,8 @@
+# Written by baf. Commit this file.
+version = 1
+
+[[package]]
+name = "github.com/twharmon/emsql"
+revision = "v0.0.2"
+commit = "0c148f9e117f59e491e027e30126935dc1cfd7ea"
+direct = true

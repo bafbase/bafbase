@@ -1,0 +1,142 @@
+import (
+	"encoding/json"
+	"sync"
+)
+
+// RecordEvent carries context for before/after record lifecycle hooks, webhooks, and realtime events.
+pub type RecordEvent struct {
+	pub collection str
+	pub action     str // "create", "update", "delete"
+	pub record_id  str
+	pub input      map[str]json.Value
+	pub record     Record
+	pub old_record Record
+	pub auth       AuthContext
+}
+
+pub type BeforeHook = fn(*RecordEvent) error
+pub type AfterHook = fn(*RecordEvent) void
+
+type HookRegistry struct {
+	mu            sync.Mutex
+	before_create map[str][]BeforeHook
+	after_create  map[str][]AfterHook
+	before_update map[str][]BeforeHook
+	after_update  map[str][]AfterHook
+	before_delete map[str][]BeforeHook
+	after_delete  map[str][]AfterHook
+}
+
+fn new_hook_registry() *HookRegistry {
+	return &HookRegistry{
+		before_create: map[str][]BeforeHook{},
+		after_create: map[str][]AfterHook{},
+		before_update: map[str][]BeforeHook{},
+		after_update: map[str][]AfterHook{},
+		before_delete: map[str][]BeforeHook{},
+		after_delete: map[str][]AfterHook{},
+	}
+}
+
+fn (h *HookRegistry) add_before(m map[str][]BeforeHook, col str, f BeforeHook) void {
+	h.mu.lock()
+	defer h.mu.unlock()
+	if col == "" {
+		col = "*"
+	}
+	m[col] = append(m[col], f)
+}
+
+fn (h *HookRegistry) add_after(m map[str][]AfterHook, col str, f AfterHook) void {
+	h.mu.lock()
+	defer h.mu.unlock()
+	if col == "" {
+		col = "*"
+	}
+	m[col] = append(m[col], f)
+}
+
+fn (h *HookRegistry) run_before(m map[str][]BeforeHook, ev *RecordEvent) error {
+	h.mu.lock()
+	var list []BeforeHook
+	if wild, ok := m["*"]; ok {
+		list = append(list, ...wild)
+	}
+	if exact, ok := m[ev.collection]; ok {
+		list = append(list, ...exact)
+	}
+	h.mu.unlock()
+
+	for _, f := range list {
+		try f(ev)
+	}
+	return nil
+}
+
+fn (h *HookRegistry) run_after(m map[str][]AfterHook, ev *RecordEvent) void {
+	h.mu.lock()
+	var list []AfterHook
+	if wild, ok := m["*"]; ok {
+		list = append(list, ...wild)
+	}
+	if exact, ok := m[ev.collection]; ok {
+		list = append(list, ...exact)
+	}
+	h.mu.unlock()
+
+	for _, f := range list {
+		f(ev)
+	}
+}
+
+// Registers a hook invoked before creating a record (pass "*" for all collections).
+pub fn (a *App) on_before_create(col str, f BeforeHook) void {
+	a.hooks.add_before(a.hooks.before_create, col, f)
+}
+
+// Registers a hook invoked after a record creation commits.
+pub fn (a *App) on_after_create(col str, f AfterHook) void {
+	a.hooks.add_after(a.hooks.after_create, col, f)
+}
+
+// Registers a hook invoked before updating a record.
+pub fn (a *App) on_before_update(col str, f BeforeHook) void {
+	a.hooks.add_before(a.hooks.before_update, col, f)
+}
+
+// Registers a hook invoked after a record update commits.
+pub fn (a *App) on_after_update(col str, f AfterHook) void {
+	a.hooks.add_after(a.hooks.after_update, col, f)
+}
+
+// Registers a hook invoked before deleting a record.
+pub fn (a *App) on_before_delete(col str, f BeforeHook) void {
+	a.hooks.add_before(a.hooks.before_delete, col, f)
+}
+
+// Registers a hook invoked after a record deletion commits.
+pub fn (a *App) on_after_delete(col str, f AfterHook) void {
+	a.hooks.add_after(a.hooks.after_delete, col, f)
+}
+
+fn (a *App) emit_after_event(ev *RecordEvent) void {
+	switch ev.action {
+	case "create":
+		a.hooks.run_after(a.hooks.after_create, ev)
+	case "update":
+		if col := a.schemas.get(ev.collection); col != nil && ev.old_record != nil {
+			a.cleanup_replaced_record_files(col, ev.record_id, ev.old_record, ev.record)
+		}
+		a.hooks.run_after(a.hooks.after_update, ev)
+	case "delete":
+		a.cleanup_deleted_record_files(ev.collection, ev.record_id)
+		a.hooks.run_after(a.hooks.after_delete, ev)
+	default:
+	}
+	if a.webhooks != nil {
+		a.webhooks.enqueue(ev)
+	}
+	if a.realtime != nil {
+		a.realtime.publish(a, ev)
+	}
+}

@@ -1,0 +1,1027 @@
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const max_json_body_bytes i64 = 2 * 1024 * 1024
+
+fn read_body_limited(r io.Reader, max_bytes i64) ([]u8, error) {
+	out := make([]u8, 0, 512)
+	var chunk [4096]u8
+	for {
+		n, err := r.read(chunk[:])
+		if n > 0 {
+			if len(out) + n > max_bytes {
+				return nil, &ApiError{status: http.status_request_entity_too_large, code: "body_too_large", message: "request body exceeds limit"}
+			}
+			out = append(out, ...chunk[:n])
+		}
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				return out, nil
+			}
+			return nil, bad_request("read_failed", err.error())
+		}
+	}
+	return out, nil
+}
+
+fn write_json(w http.ResponseWriter, status i64, payload []u8) void {
+	w.header().set("Content-Type", "application/json; charset=utf-8")
+	w.write_header(status)
+	_, _ = w.write(payload)
+}
+
+fn write_error(w http.ResponseWriter, err error) void {
+	api_err := as_api_error(err)
+	write_json(w, api_err.status, api_err.to_json())
+}
+
+fn write_value<T>(w http.ResponseWriter, status i64, v *T) void {
+	b := json.marshal(v) catch err {
+		write_error(w, internal_error(err.error()))
+		return
+	}
+	write_json(w, status, b)
+}
+
+fn read_json_object(r *http.ServerRequest) (map[str]json.Value, error) {
+	if r.body == nil {
+		return nil, bad_request("invalid_json", "empty request body")
+	}
+	data := try read_body_limited(r.body, max_json_body_bytes)
+	v := json.parse(data) catch err {
+		return nil, bad_request("invalid_json", err.error())
+	}
+	if v.kind != .object {
+		return nil, bad_request("invalid_json", "expected JSON object")
+	}
+	return v.obj, nil
+}
+
+fn read_json_into<T>(r *http.ServerRequest, out *T) error {
+	if r.body == nil {
+		return bad_request("invalid_json", "empty request body")
+	}
+	data := try read_body_limited(r.body, max_json_body_bytes)
+	json.unmarshal(data, out) catch err {
+		return bad_request("invalid_json", err.error())
+	}
+	return nil
+}
+
+fn split_csv_param(s str) []str {
+	trimmed := strings.trim_space(s)
+	if trimmed == "" {
+		return nil
+	}
+	parts := strings.split(trimmed, ",")
+	out := make([]str, 0, len(parts))
+	for _, p := range parts {
+		item := strings.trim_space(p)
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+fn check_rate_limit(w http.ResponseWriter, r *http.ServerRequest, limiter *RateLimiter, bucket_prefix str) bool {
+	if limiter == nil {
+		return true
+	}
+	key := bucket_prefix + ":" + client_ip_from_request(r)
+	allowed, retry_after := limiter.allow(key)
+	if !allowed {
+		w.header().set("Retry-After", strconv.itoa(retry_after))
+		write_error(w, &ApiError{
+			status: 429,
+			code: "rate_limited",
+			message: "too many requests; please retry shortly",
+		})
+		return false
+	}
+	return true
+}
+
+fn (a *App) require_admin(w http.ResponseWriter, r *http.ServerRequest) (AuthContext, bool) {
+	auth := a.resolve_auth_from_request(r) catch err {
+		write_error(w, err)
+		return AuthContext{}, false
+	}
+	if !auth.is_admin {
+		if auth.record_id == "" && auth.api_key_id == "" {
+			write_error(w, unauthorized("admin authentication required"))
+		} else {
+			write_error(w, forbidden("admin privileges required"))
+		}
+		return AuthContext{}, false
+	}
+	return auth, true
+}
+
+type CredentialsPayload struct {
+	pub email    str
+	pub password str
+}
+
+type RefreshPayload struct {
+	pub refresh_token str
+}
+
+type CreateApiKeyPayload struct {
+	pub name       str
+	pub scopes     []ApiKeyScope
+	pub expires_at str
+}
+
+type AdminStatusResponse struct {
+	pub has_admin bool
+}
+
+type EmailPayload struct {
+	pub email str
+}
+
+type TokenPayload struct {
+	pub token str
+}
+
+type ConfirmResetPayload struct {
+	pub token    str
+	pub password str
+}
+
+type TestEmailPayload struct {
+	pub to str
+}
+
+type MeResponse struct {
+	pub is_admin   bool
+	pub collection str
+	@json.omit_empty()
+	pub admin *AdminUser
+	@json.omit_empty()
+	pub record Record
+}
+
+fn (a *App) register_routes() error {
+	try a.mux.get("/api/v1/health", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		_ = r
+		write_json(w, http.status_ok, []u8("{\"status\":\"ok\"}"))
+	})
+
+	// --- Admin Auth & First-Run Setup ---
+
+	try a.mux.get("/api/v1/admin/status", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		_ = r
+		has := a.has_admin() catch err {
+			write_error(w, err)
+			return
+		}
+		res := AdminStatusResponse{has_admin: has}
+		write_value(w, http.status_ok, &res)
+	})
+
+	try a.mux.post("/api/v1/admin/setup", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "setup") {
+			return
+		}
+		has := a.has_admin() catch err {
+			write_error(w, err)
+			return
+		}
+		if has {
+			write_error(w, forbidden("admin setup already completed"))
+			return
+		}
+		var payload CredentialsPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		adm := a.create_admin(payload.email, payload.password) catch err {
+			write_error(w, err)
+			return
+		}
+		// Immediately log the new admin in
+		ua := r.header.get("User-Agent")
+		ip := client_ip_from_request(r)
+		access_tok, refresh_tok, exp, err := a.issue_session_tokens("_admins", adm.id, true, ua, ip)
+		if err != nil {
+			write_error(w, err)
+			return
+		}
+		res := AuthResult{
+			access_token: access_tok,
+			refresh_token: refresh_tok,
+			expires_at: time.format_rfc3339(exp),
+			admin: adm,
+		}
+		set_auth_cookies(w, r, res, a.access_ttl_sec, a.refresh_ttl_sec)
+		write_value(w, http.status_created, &res)
+	})
+
+	try a.mux.post("/api/v1/admin/login", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "admin_login") {
+			return
+		}
+		var payload CredentialsPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		res := a.login_admin(payload.email, payload.password, r.header.get("User-Agent"), client_ip_from_request(r)) catch err {
+			write_error(w, err)
+			return
+		}
+		set_auth_cookies(w, r, res, a.access_ttl_sec, a.refresh_ttl_sec)
+		write_value(w, http.status_ok, &res)
+	})
+
+	// --- Auth Collections & Sessions ---
+
+	try a.mux.post("/api/v1/auth/{col}/register", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "register") {
+			return
+		}
+		col_name := r.path_value("col")
+		col := a.get_collection(col_name) catch err {
+			write_error(w, err)
+			return
+		}
+		if col.kind != .auth {
+			write_error(w, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection"))
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		body := read_json_object(r) catch err {
+			write_error(w, err)
+			return
+		}
+		rec := a.create_record(col_name, body, auth) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, &rec)
+	})
+
+	try a.mux.post("/api/v1/auth/{col}/login", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "login") {
+			return
+		}
+		var payload CredentialsPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		res := a.login_auth_record(r.path_value("col"), payload.email, payload.password, r.header.get("User-Agent"), client_ip_from_request(r)) catch err {
+			write_error(w, err)
+			return
+		}
+		set_auth_cookies(w, r, res, a.access_ttl_sec, a.refresh_ttl_sec)
+		write_value(w, http.status_ok, &res)
+	})
+
+	try a.mux.post("/api/v1/auth/refresh", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "refresh") {
+			return
+		}
+		refresh_tok := ""
+		if r.body != nil {
+			var payload RefreshPayload
+			if data, rerr := read_body_limited(r.body, max_json_body_bytes); rerr == nil && len(data) > 0 {
+				_ = json.unmarshal(data, &payload)
+				refresh_tok = payload.refresh_token
+			}
+		}
+		if refresh_tok == "" {
+			if c := r.cookie(refresh_cookie_name); c != nil {
+				verify_cookie_csrf(r) catch err {
+					write_error(w, err)
+					return
+				}
+				refresh_tok = c.value
+			}
+		}
+		res := a.refresh_session(refresh_tok, r.header.get("User-Agent"), client_ip_from_request(r)) catch err {
+			write_error(w, err)
+			return
+		}
+		set_auth_cookies(w, r, res, a.access_ttl_sec, a.refresh_ttl_sec)
+		write_value(w, http.status_ok, &res)
+	})
+
+	try a.mux.post("/api/v1/auth/logout", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		refresh_tok := ""
+		if r.body != nil {
+			var payload RefreshPayload
+			if data, rerr := read_body_limited(r.body, max_json_body_bytes); rerr == nil && len(data) > 0 {
+				_ = json.unmarshal(data, &payload)
+				refresh_tok = payload.refresh_token
+			}
+		}
+		if refresh_tok == "" {
+			if c := r.cookie(refresh_cookie_name); c != nil {
+				refresh_tok = c.value
+			}
+		}
+		_ = a.logout_session(refresh_tok)
+		clear_auth_cookies(w)
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.post("/api/v1/auth/logout-all", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		if auth.record_id == "" {
+			write_error(w, unauthorized("authentication required"))
+			return
+		}
+		a.logout_all_sessions(auth.collection, auth.record_id) catch err {
+			write_error(w, err)
+			return
+		}
+		clear_auth_cookies(w)
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.get("/api/v1/auth/me", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		if !auth.is_admin && auth.record_id == "" {
+			write_error(w, unauthorized("authentication required"))
+			return
+		}
+		res := MeResponse{
+			is_admin: auth.is_admin,
+			collection: auth.collection,
+			record: auth.record,
+		}
+		if auth.is_admin {
+			adm := a.get_admin_by_id(auth.record_id) catch err {
+				write_error(w, err)
+				return
+			}
+			res.admin = adm
+		}
+		write_value(w, http.status_ok, &res)
+	})
+
+	// --- Email Verification & Password Reset ---
+
+	try a.mux.post("/api/v1/auth/{col}/request-verification", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "verify_req") {
+			return
+		}
+		var payload EmailPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		a.request_verification(r.path_value("col"), payload.email) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.post("/api/v1/auth/{col}/confirm-verification", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		var payload TokenPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		a.confirm_verification(r.path_value("col"), payload.token) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.post("/api/v1/auth/{col}/request-password-reset", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.auth_limiter, "reset_req") {
+			return
+		}
+		var payload EmailPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		a.request_password_reset(r.path_value("col"), payload.email) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.post("/api/v1/auth/{col}/confirm-password-reset", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		var payload ConfirmResetPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		a.confirm_password_reset(r.path_value("col"), payload.token, payload.password) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	// --- OAuth2 / OIDC ---
+
+	try a.mux.get("/api/v1/auth/{col}/oauth", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		_ = r
+		providers := a.list_enabled_oauth_providers()
+		write_value(w, http.status_ok, &providers)
+	})
+
+	try a.mux.get("/api/v1/auth/{col}/oauth/{provider}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		col_name := r.path_value("col")
+		provider := r.path_value("provider")
+		q, _ := r.url.query()
+		redirect_url := q.get("redirect")
+		cb_url := strings.trim_suffix(a.get_settings().app_url, "/") + "/api/v1/auth/" + col_name + "/oauth/" + provider + "/callback"
+		start := a.start_oauth(col_name, provider, cb_url, redirect_url) catch err {
+			write_error(w, err)
+			return
+		}
+		if q.get("mode") == "json" {
+			write_value(w, http.status_ok, &start)
+			return
+		}
+		w.header().set("Location", start.url)
+		w.write_header(http.status_found)
+	})
+
+	try a.mux.get("/api/v1/auth/{col}/oauth/{provider}/callback", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		col_name := r.path_value("col")
+		provider := r.path_value("provider")
+		q, _ := r.url.query()
+		cb_url := strings.trim_suffix(a.get_settings().app_url, "/") + "/api/v1/auth/" + col_name + "/oauth/" + provider + "/callback"
+		res := a.complete_oauth(
+			col_name,
+			provider,
+			q.get("state"),
+			q.get("code"),
+			cb_url,
+			r.header.get("User-Agent"),
+			client_ip_from_request(r),
+		) catch err {
+			write_error(w, err)
+			return
+		}
+		set_auth_cookies(w, r, res.auth, a.access_ttl_sec, a.refresh_ttl_sec)
+		if res.redirect_url != "" {
+			w.header().set("Location", res.redirect_url)
+			w.write_header(http.status_found)
+			return
+		}
+		write_value(w, http.status_ok, &res.auth)
+	})
+
+	// --- Short-Lived File Tokens ---
+
+	try a.mux.post("/api/v1/files/token", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		tok := a.create_file_token(auth) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &tok)
+	})
+
+	// --- Admin Collections & API Keys (Admin Auth Required) ---
+
+	try a.mux.get("/api/v1/admin/collections", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		cols := a.list_collections()
+		write_value(w, http.status_ok, &cols)
+	})
+	try a.mux.post("/api/v1/admin/collections", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var def Collection
+		read_json_into(r, &def) catch err {
+			write_error(w, err)
+			return
+		}
+		col := a.create_collection(def) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, col)
+	})
+	try a.mux.get("/api/v1/admin/collections/{col}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		col := a.get_collection(r.path_value("col")) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, col)
+	})
+	try a.mux.patch("/api/v1/admin/collections/{col}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var def Collection
+		read_json_into(r, &def) catch err {
+			write_error(w, err)
+			return
+		}
+		col := a.update_collection(r.path_value("col"), def) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, col)
+	})
+	try a.mux.delete("/api/v1/admin/collections/{col}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.delete_collection(r.path_value("col")) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.get("/api/v1/admin/api-keys", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		keys := a.list_api_keys() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &keys)
+	})
+	try a.mux.post("/api/v1/admin/api-keys", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var payload CreateApiKeyPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		var exp *time.Time
+		if payload.expires_at != "" {
+			parsed := time.parse_rfc3339(payload.expires_at) catch {
+				write_error(w, validation_error("invalid api key", map[str]str{"expires_at": "invalid RFC3339 timestamp"}))
+				return
+			}
+			exp = &parsed
+		}
+		created := a.create_api_key(payload.name, payload.scopes, exp) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, &created)
+	})
+	try a.mux.delete("/api/v1/admin/api-keys/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.delete_api_key(r.path_value("id")) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	// --- Admin Webhooks ---
+
+	try a.mux.get("/api/v1/admin/webhooks", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		hooks := a.list_webhooks()
+		write_value(w, http.status_ok, &hooks)
+	})
+	try a.mux.post("/api/v1/admin/webhooks", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var cfg WebhookConfig
+		read_json_into(r, &cfg) catch err {
+			write_error(w, err)
+			return
+		}
+		created := a.create_webhook(cfg) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, &created)
+	})
+	try a.mux.delete("/api/v1/admin/webhooks/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.delete_webhook(r.path_value("id")) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	// --- Realtime WebSocket Endpoint ---
+
+	try a.mux.get("/api/v1/ws", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		a.handle_ws(w, r)
+	})
+
+	// --- File Serving (with cached image thumbnails) ---
+
+	try a.mux.get("/api/v1/files/{col}/{id}/{filename}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		a.serve_record_file(w, r)
+	})
+
+	// --- Admin Logs & Backups ---
+
+	try a.mux.get("/api/v1/admin/logs", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		q, _ := r.url.query()
+		var limit i64 = 50
+		if ls := q.get("limit"); ls != "" {
+			if v, err := strconv.atoi(ls); err == nil {
+				limit = v
+			}
+		}
+		var status_min i64 = 0
+		if ss := q.get("status_min"); ss != "" {
+			if v, err := strconv.atoi(ss); err == nil {
+				status_min = v
+			}
+		}
+		logs := a.list_logs(limit, status_min, q.get("method")) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &logs)
+	})
+
+	try a.mux.get("/api/v1/admin/backups", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		list := a.list_backups() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &list)
+	})
+
+	try a.mux.post("/api/v1/admin/backups", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		name := ""
+		if r.body != nil {
+			if data, rerr := read_body_limited(r.body, max_json_body_bytes); rerr == nil && len(data) > 0 {
+				if v, perr := json.parse(data); perr == nil && v.kind == .object {
+					if nv, ok := v.obj["name"]; ok && nv.kind == .string {
+						name = nv.s
+					}
+				}
+			}
+		}
+		info := a.create_backup(name) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, &info)
+	})
+
+	try a.mux.get("/api/v1/admin/backups/{name}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		bname := r.path_value("name")
+		data := a.read_backup(bname) catch err {
+			write_error(w, err)
+			return
+		}
+		w.header().set("Content-Type", "application/zip")
+		w.header().set("Content-Disposition", "attachment; filename=\"" + bname + "\"")
+		w.header().set("Content-Length", strconv.itoa(len(data)))
+		w.write_header(http.status_ok)
+		_, _ = w.write(data)
+	})
+
+	try a.mux.delete("/api/v1/admin/backups/{name}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.delete_backup(r.path_value("name")) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.post("/api/v1/admin/backups/{name}/restore", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.restore_backup(r.path_value("name")) catch err {
+			write_error(w, err)
+			return
+		}
+		write_json(w, http.status_ok, []u8("{\"status\":\"restored\"}"))
+	})
+
+	// --- Admin Settings & Sessions ---
+
+	try a.mux.get("/api/v1/admin/settings", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		s := a.get_settings()
+		write_value(w, http.status_ok, &s)
+	})
+
+	try a.mux.patch("/api/v1/admin/settings", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var next AppSettings
+		read_json_into(r, &next) catch err {
+			write_error(w, err)
+			return
+		}
+		saved := a.update_settings(next) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &saved)
+	})
+
+	try a.mux.post("/api/v1/admin/settings/test-email", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var payload TestEmailPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		if !is_valid_email(payload.to) {
+			write_error(w, validation_error("invalid recipient", map[str]str{"to": "must be a valid email address"}))
+			return
+		}
+		s := a.get_settings()
+		a.send_mail(MailMessage{
+			to: []str{payload.to},
+			subject: s.app_name + " test email",
+			text: "Your " + s.app_name + " mailer configuration is working.",
+		}) catch err {
+			write_error(w, bad_request("mail_failed", err.error()))
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	try a.mux.get("/api/v1/admin/sessions", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		list := a.list_sessions() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &list)
+	})
+
+	try a.mux.delete("/api/v1/admin/sessions/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.revoke_session_by_id(r.path_value("id")) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	// --- Transactional Batch Endpoint ---
+
+	try a.mux.post("/api/v1/batch", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		var payload BatchPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		res := a.execute_batch(payload.requests, auth) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &res)
+	})
+
+	// --- Record CRUD Endpoints ---
+
+	try a.mux.get("/api/v1/c/{col}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		q := r.url.query() catch err {
+			write_error(w, bad_request("invalid_query", err.error()))
+			return
+		}
+		var page i64 = 1
+		if ps := q.get("page"); ps != "" {
+			p := strconv.atoi(ps) catch {
+				write_error(w, bad_request("invalid_query", "page must be an integer"))
+				return
+			}
+			page = p
+		}
+		var per_page i64 = 30
+		if pps := q.get("per_page"); pps != "" {
+			pp := strconv.atoi(pps) catch {
+				write_error(w, bad_request("invalid_query", "per_page must be an integer"))
+				return
+			}
+			per_page = pp
+		}
+		opts := ListOptions{
+			filter: q.get("filter"),
+			sort: q.get("sort"),
+			page: page,
+			per_page: per_page,
+			cursor: q.get("cursor"),
+			expand: split_csv_param(q.get("expand")),
+			fields: split_csv_param(q.get("fields")),
+		}
+		res := a.list_records(r.path_value("col"), auth, opts) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &res)
+	})
+
+	try a.mux.get("/api/v1/c/{col}/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		q := r.url.query() catch err {
+			write_error(w, bad_request("invalid_query", err.error()))
+			return
+		}
+		rec := a.get_record(
+			r.path_value("col"),
+			r.path_value("id"),
+			auth,
+			split_csv_param(q.get("expand")),
+			split_csv_param(q.get("fields")),
+		) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &rec)
+	})
+
+	try a.mux.post("/api/v1/c/{col}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		col_name := r.path_value("col")
+		ct := strings.to_lower(r.header.get("Content-Type"))
+		var body map[str]json.Value
+		var uploads []UploadedFile
+		if strings.has_prefix(ct, "multipart/form-data") {
+			col := a.get_collection(col_name) catch err {
+				write_error(w, err)
+				return
+			}
+			b, u, err := parse_multipart_record(r, col)
+			if err != nil {
+				write_error(w, err)
+				return
+			}
+			body = b
+			uploads = u
+		} else {
+			b := read_json_object(r) catch err {
+				write_error(w, err)
+				return
+			}
+			body = b
+		}
+		rec := a.create_record(col_name, body, auth) catch err {
+			write_error(w, err)
+			return
+		}
+		if len(uploads) > 0 {
+			a.store_uploaded_files(col_name, rec["id"].s, uploads) catch err {
+				write_error(w, internal_error(err.error()))
+				return
+			}
+		}
+		write_value(w, http.status_created, &rec)
+	})
+
+	try a.mux.patch("/api/v1/c/{col}/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		col_name := r.path_value("col")
+		rec_id := r.path_value("id")
+		ct := strings.to_lower(r.header.get("Content-Type"))
+		var body map[str]json.Value
+		var uploads []UploadedFile
+		if strings.has_prefix(ct, "multipart/form-data") {
+			col := a.get_collection(col_name) catch err {
+				write_error(w, err)
+				return
+			}
+			b, u, err := parse_multipart_record(r, col)
+			if err != nil {
+				write_error(w, err)
+				return
+			}
+			body = b
+			uploads = u
+		} else {
+			b := read_json_object(r) catch err {
+				write_error(w, err)
+				return
+			}
+			body = b
+		}
+		rec := a.update_record(col_name, rec_id, body, auth) catch err {
+			write_error(w, err)
+			return
+		}
+		if len(uploads) > 0 {
+			a.store_uploaded_files(col_name, rec_id, uploads) catch err {
+				write_error(w, internal_error(err.error()))
+				return
+			}
+		}
+		write_value(w, http.status_ok, &rec)
+	})
+
+	try a.mux.delete("/api/v1/c/{col}/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		auth := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		a.delete_record(r.path_value("col"), r.path_value("id"), auth) catch err {
+			write_error(w, err)
+			return
+		}
+		w.write_header(http.status_no_content)
+	})
+
+	return nil
+}

@@ -1,0 +1,380 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"html/template"
+	"net/smtp"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+)
+
+pub type MailerSettings struct {
+	pub mode          str // "none", "smtp", "http"
+	pub from          str
+	pub smtp_address  str
+	pub smtp_security str // "starttls", "implicit_tls", "plaintext"
+	pub smtp_username str
+	pub smtp_password str
+	pub http_endpoint str
+	pub http_api_key  str
+}
+
+pub type OAuthProviderConfig struct {
+	pub name          str
+	pub display_name  str
+	pub enabled       bool
+	pub client_id     str
+	pub client_secret str
+	@json.omit_empty()
+	pub auth_url str
+	@json.omit_empty()
+	pub token_url str
+	@json.omit_empty()
+	pub userinfo_url str
+	@json.omit_empty()
+	pub scopes []str
+}
+
+pub type AppSettings struct {
+	pub app_name           str
+	pub app_url            str
+	pub cors_origins       []str
+	pub log_retention_days i64
+	pub mailer             MailerSettings
+	pub oauth_providers    map[str]OAuthProviderConfig
+}
+
+pub type SessionInfo struct {
+	pub id         str
+	pub collection str
+	pub record_id  str
+	pub user_agent str
+	pub ip         str
+	pub expires_at str
+	pub created_at str
+}
+
+fn default_settings() AppSettings {
+	return AppSettings{
+		app_name: "BafBase",
+		app_url: "http://127.0.0.1:8090",
+		cors_origins: []str{"*"},
+		log_retention_days: 7,
+		mailer: MailerSettings{mode: "none"},
+		oauth_providers: map[str]OAuthProviderConfig{},
+	}
+}
+
+type SettingsStore struct {
+	mu       sync.Mutex
+	settings AppSettings
+}
+
+fn new_settings_store() *SettingsStore {
+	return &SettingsStore{settings: default_settings()}
+}
+
+fn (s *SettingsStore) load(db *emsql.DB) error {
+	loaded := default_settings()
+	try db.read(tx => {
+		try for row := range tx.query("SELECT value_json FROM _settings WHERE key = $1", "app.settings") {
+			raw := try row.get<str>("value_json")
+			try json.unmarshal([]u8(raw), &loaded)
+		}
+		return nil
+	})
+	if loaded.app_name == "" {
+		loaded.app_name = "BafBase"
+	}
+	if loaded.log_retention_days <= 0 {
+		loaded.log_retention_days = 7
+	}
+	if loaded.oauth_providers == nil {
+		loaded.oauth_providers = map[str]OAuthProviderConfig{}
+	}
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.settings = loaded
+	return nil
+}
+
+fn (s *SettingsStore) get() AppSettings {
+	s.mu.lock()
+	defer s.mu.unlock()
+	return s.settings
+}
+
+fn (s *SettingsStore) set(next AppSettings) void {
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.settings = next
+}
+
+pub fn (a *App) get_settings() AppSettings {
+	return a.settings.get()
+}
+
+pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
+	if next.app_name == "" {
+		next.app_name = "BafBase"
+	}
+	if next.log_retention_days <= 0 {
+		next.log_retention_days = 7
+	}
+	if next.oauth_providers == nil {
+		next.oauth_providers = map[str]OAuthProviderConfig{}
+	}
+	raw := try json.marshal(&next)
+	now := time.now()
+	err := a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _settings (key, value_json, updated_at) VALUES ($1, $2, $3) ON CONFLICT (key) DO UPDATE SET value_json = $2, updated_at = $3",
+			"app.settings",
+			str(raw),
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return AppSettings{}, translate_db_error(err)
+	}
+	a.settings.set(next)
+	a.apply_mailer_settings(next.mailer)
+	return next, nil
+}
+
+fn (a *App) apply_mailer_settings(m MailerSettings) void {
+	switch m.mode {
+	case "smtp":
+		if m.smtp_address == "" {
+			return
+		}
+		sec := smtp.Security.starttls
+		if m.smtp_security == "implicit_tls" {
+			sec = .implicit_tls
+		} else if m.smtp_security == "plaintext" {
+			sec = .plaintext
+		}
+		a.mailer = &SmtpMailer{
+			config: smtp.Config{
+				address: m.smtp_address,
+				security: sec,
+				username: m.smtp_username,
+				password: m.smtp_password,
+				timeout: time.seconds(15),
+			},
+			default_from: m.from,
+		}
+	case "http":
+		if m.http_endpoint == "" {
+			return
+		}
+		a.mailer = new_http_mailer(m.http_endpoint, m.http_api_key, m.from)
+	default:
+	}
+}
+
+// --- Action Tokens (Email Verification & Password Reset) ---
+
+fn (a *App) create_action_token(purpose str, col_name str, record_id str, ttl time.Duration) (str, error) {
+	raw_tok := random_token(32)
+	tok_hash := sha256_hex(raw_tok)
+	now := time.now()
+	exp := now.add(ttl)
+	id := uuid.new_v7().string()
+
+	err := a.db.write(tx => {
+		// Invalidate any prior unused tokens for the same purpose + owner
+		_ = try tx.exec(
+			"DELETE FROM _action_tokens WHERE purpose = $1 AND collection = $2 AND record_id = $3",
+			purpose,
+			col_name,
+			record_id,
+		)
+		_ = try tx.exec(
+			"INSERT INTO _action_tokens (id, purpose, collection, record_id, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+			id,
+			purpose,
+			col_name,
+			record_id,
+			tok_hash,
+			exp,
+			now,
+		)
+		return nil
+	})
+	if err != nil {
+		return "", translate_db_error(err)
+	}
+	return raw_tok, nil
+}
+
+fn (a *App) consume_action_token(tx *emsql.Tx, purpose str, col_name str, raw_tok str) (str, error) {
+	if strings.trim_space(raw_tok) == "" {
+		return "", bad_request("invalid_token", "missing token")
+	}
+	tok_hash := sha256_hex(raw_tok)
+	now := time.now()
+	var tid str
+	var rec_id str
+	var exp time.Time
+	found := false
+
+	try for row := range tx.query(
+		"SELECT id, record_id, expires_at FROM _action_tokens WHERE purpose = $1 AND collection = $2 AND token_hash = $3 LIMIT 1",
+		purpose,
+		col_name,
+		tok_hash,
+	) {
+		tid = try row.get<str>("id")
+		rec_id = try row.get<str>("record_id")
+		exp = try row.get<time.Time>("expires_at")
+		found = true
+	}
+	if !found {
+		return "", bad_request("invalid_token", "invalid or already used token")
+	}
+	_ = try tx.exec("DELETE FROM _action_tokens WHERE id = $1", tid)
+	if !exp.after(now) {
+		return "", bad_request("expired_token", "token has expired")
+	}
+	return rec_id, nil
+}
+
+fn (a *App) find_auth_record_id_by_email(col_name str, email str) (str, bool, error) {
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return "", false, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	norm := strings.to_lower(strings.trim_space(email))
+	if !is_valid_email(norm) {
+		return "", false, nil
+	}
+	var rec_id str
+	found := false
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id FROM " + col.name + " WHERE email = $1 LIMIT 1", norm) {
+			rec_id = try row.get<str>("id")
+			found = true
+		}
+		return nil
+	})
+	if err != nil {
+		return "", false, translate_db_error(err)
+	}
+	return rec_id, found, nil
+}
+
+pub fn (a *App) request_verification(col_name str, email str) error {
+	rec_id, found, err := a.find_auth_record_id_by_email(col_name, email)
+	if err != nil {
+		return err
+	}
+	if !found {
+		// Do not reveal whether the email exists
+		return nil
+	}
+	tok := try a.create_action_token("verify_email", col_name, rec_id, time.hours(24))
+	s := a.get_settings()
+	base_url := strings.trim_suffix(s.app_url, "/")
+	link := base_url + "/confirm-verification?collection=" + col_name + "&token=" + tok
+	esc_app := template.escape_string(s.app_name)
+	esc_link := template.escape_string(link)
+	return a.send_mail(MailMessage{
+		to: []str{strings.to_lower(strings.trim_space(email))},
+		subject: "Verify your " + s.app_name + " email",
+		text: "Verify your email address using this link:\n\n" + link + "\n\nToken: " + tok,
+		html: "<h2>Verify your " + esc_app + " email</h2><p>Click the link below to verify your email address:</p><p><a href=\"" + esc_link + "\">Verify Email</a></p><p>Or use token: <code>" + template.escape_string(tok) + "</code></p>",
+	})
+}
+
+pub fn (a *App) confirm_verification(col_name str, token str) error {
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	now := time.now()
+	err := a.db.write(tx => {
+		rec_id := try a.consume_action_token(tx, "verify_email", col.name, token)
+		_ = try tx.exec("UPDATE " + col.name + " SET verified = TRUE, updated_at = $1 WHERE id = $2", now, rec_id)
+		return nil
+	})
+	return translate_db_error(err)
+}
+
+pub fn (a *App) request_password_reset(col_name str, email str) error {
+	rec_id, found, err := a.find_auth_record_id_by_email(col_name, email)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return nil
+	}
+	tok := try a.create_action_token("reset_password", col_name, rec_id, time.hours(1))
+	s := a.get_settings()
+	base_url := strings.trim_suffix(s.app_url, "/")
+	link := base_url + "/confirm-password-reset?collection=" + col_name + "&token=" + tok
+	esc_app := template.escape_string(s.app_name)
+	esc_link := template.escape_string(link)
+	return a.send_mail(MailMessage{
+		to: []str{strings.to_lower(strings.trim_space(email))},
+		subject: "Reset your " + s.app_name + " password",
+		text: "Reset your password using this link:\n\n" + link + "\n\nToken: " + tok,
+		html: "<h2>Reset your " + esc_app + " password</h2><p>Click the link below to choose a new password:</p><p><a href=\"" + esc_link + "\">Reset Password</a></p><p>Or use token: <code>" + template.escape_string(tok) + "</code></p>",
+	})
+}
+
+pub fn (a *App) confirm_password_reset(col_name str, token str, new_password str) error {
+	col := try a.get_collection(col_name)
+	if col.kind != .auth {
+		return bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
+	}
+	pw_hash := try a.hash_password(new_password)
+	now := time.now()
+	err := a.db.write(tx => {
+		rec_id := try a.consume_action_token(tx, "reset_password", col.name, token)
+		_ = try tx.exec("UPDATE " + col.name + " SET password_hash = $1, updated_at = $2 WHERE id = $3", pw_hash, now, rec_id)
+		// Revoke all active sessions on password reset
+		_ = try tx.exec("DELETE FROM _sessions WHERE collection = $1 AND record_id = $2", col.name, rec_id)
+		return nil
+	})
+	return translate_db_error(err)
+}
+
+// --- Admin Sessions Viewer ---
+
+pub fn (a *App) list_sessions() ([]SessionInfo, error) {
+	out := make([]SessionInfo, 0)
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT id, collection, record_id, user_agent, ip, expires_at, created_at FROM _sessions ORDER BY created_at DESC LIMIT 200") {
+			exp := try row.get<time.Time>("expires_at")
+			ct := try row.get<time.Time>("created_at")
+			out = append(out, SessionInfo{
+				id: try row.get<str>("id"),
+				collection: try row.get<str>("collection"),
+				record_id: try row.get<str>("record_id"),
+				user_agent: try row.get<str>("user_agent"),
+				ip: try row.get<str>("ip"),
+				expires_at: time.format_rfc3339(exp),
+				created_at: time.format_rfc3339(ct),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return out, nil
+}
+
+pub fn (a *App) revoke_session_by_id(id str) error {
+	err := a.db.write(tx => {
+		res := try tx.exec("DELETE FROM _sessions WHERE id = $1", id)
+		if res.rows_affected == 0 {
+			return not_found("session not found")
+		}
+		return nil
+	})
+	return translate_db_error(err)
+}

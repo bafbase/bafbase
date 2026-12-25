@@ -1,0 +1,97 @@
+import (
+	"sync"
+	"time"
+)
+
+const rate_limiter_shards i64 = 64
+
+type RateBucket struct {
+	tokens  f64
+	last_ns i64
+}
+
+type RateShard struct {
+	mu      sync.Mutex
+	buckets map[str]RateBucket
+}
+
+// Sharded in-memory token bucket rate limiter (zero external dependencies).
+pub type RateLimiter struct {
+	enabled      bool
+	rate_per_sec f64
+	burst        f64
+	shards       [rate_limiter_shards]RateShard
+}
+
+pub fn new_rate_limiter(rate_per_sec f64, burst i64) *RateLimiter {
+	rl := &RateLimiter{
+		enabled: rate_per_sec > 0.0 && burst > 0,
+		rate_per_sec: rate_per_sec,
+		burst: f64(burst),
+	}
+	for i := 0; i < rate_limiter_shards; i++ {
+		rl.shards[i].buckets = map[str]RateBucket{}
+	}
+	return rl
+}
+
+fn fnv1a_shard(key str) i64 {
+	var h u64 = 14695981039346656037
+	for i := 0; i < len(key); i++ {
+		h ^= u64(key[i])
+		h *= 1099511628211
+	}
+	return i64(h & u64(rate_limiter_shards - 1))
+}
+
+// Consumes 1 token for key. Returns (allowed, retry_after_seconds).
+pub fn (rl *RateLimiter) allow(key str) (bool, i64) {
+	if rl == nil || !rl.enabled {
+		return true, 0
+	}
+	now_ns := time.monotonic_now()
+	sh := &rl.shards[fnv1a_shard(key)]
+	sh.mu.lock()
+	defer sh.mu.unlock()
+
+	// Lazy eviction if a shard accumulates many stale keys
+	if len(sh.buckets) > 4096 {
+		stale_cutoff := now_ns - 120 * time.second
+		to_del := make([]str, 0, 256)
+		for k, b := range sh.buckets {
+			if b.last_ns < stale_cutoff {
+				to_del = append(to_del, k)
+			}
+		}
+		for _, k := range to_del {
+			delete(sh.buckets, k)
+		}
+	}
+
+	b, exists := sh.buckets[key]
+	if !exists {
+		sh.buckets[key] = RateBucket{tokens: rl.burst - 1.0, last_ns: now_ns}
+		return true, 0
+	}
+
+	elapsed_sec := f64(now_ns - b.last_ns) / f64(time.second)
+	if elapsed_sec > 0.0 {
+		b.tokens += elapsed_sec * rl.rate_per_sec
+		if b.tokens > rl.burst {
+			b.tokens = rl.burst
+		}
+		b.last_ns = now_ns
+	}
+	if b.tokens >= 1.0 {
+		b.tokens -= 1.0
+		sh.buckets[key] = b
+		return true, 0
+	}
+	sh.buckets[key] = b
+	need := (1.0 - b.tokens) / rl.rate_per_sec
+	retry_sec := i64(need) + 1
+	if retry_sec < 1 {
+		retry_sec = 1
+	}
+	return false, retry_sec
+}

@@ -1,0 +1,617 @@
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const default_max_upload_bytes i64 = 16 * 1024 * 1024
+const file_token_ttl_sec i64 = 120
+
+pub type FileTokenResult struct {
+	pub token      str
+	pub expires_at str
+}
+
+pub type Storage interface {
+	put(key str, data []u8) error
+	get(key str) ([]u8, error)
+	delete(key str) error
+	delete_prefix(prefix str) error
+	exists(key str) bool
+}
+
+// LocalStorage persists uploaded files atomically under root_dir.
+pub type LocalStorage struct {
+	root_dir str
+}
+
+pub fn new_local_storage(root_dir str) (*LocalStorage, error) {
+	try os.mkdir_all(root_dir, 0x1ed)
+	return &LocalStorage{root_dir: root_dir}, nil
+}
+
+fn clean_storage_key(key str) (str, error) {
+	if key == "" || strings.has_prefix(key, "/") || strings.contains(key, "..") || strings.contains(key, "\\") {
+		return "", bad_request("invalid_file_key", "unsafe storage key")
+	}
+	return key, nil
+}
+
+pub fn (s *LocalStorage) put(key str, data []u8) error {
+	clean := try clean_storage_key(key)
+	full := filepath.join(s.root_dir, clean)
+	dir := filepath.dir(full)
+	try os.mkdir_all(dir, 0x1ed)
+	tmp := full + ".tmp." + random_hex(6)
+	try os.write_file(tmp, data, 0x1a4)
+	if err := os.rename(tmp, full); err != nil {
+		_ = os.remove(tmp)
+		return err
+	}
+	return nil
+}
+
+pub fn (s *LocalStorage) get(key str) ([]u8, error) {
+	clean := try clean_storage_key(key)
+	full := filepath.join(s.root_dir, clean)
+	return os.read_file(full)
+}
+
+pub fn (s *LocalStorage) delete(key str) error {
+	clean := try clean_storage_key(key)
+	full := filepath.join(s.root_dir, clean)
+	_ = os.remove(full)
+	return nil
+}
+
+pub fn (s *LocalStorage) delete_prefix(prefix str) error {
+	clean := try clean_storage_key(prefix)
+	full := filepath.join(s.root_dir, clean)
+	_ = os.remove_all(full)
+	return nil
+}
+
+pub fn (s *LocalStorage) exists(key str) bool {
+	clean := clean_storage_key(key) catch {
+		return false
+	}
+	full := filepath.join(s.root_dir, clean)
+	_, err := os.stat(full)
+	return err == nil
+}
+
+// MemoryStorage stores uploaded files in RAM (used by open_memory for tests).
+pub type MemoryStorage struct {
+	mu    sync.Mutex
+	files map[str][]u8
+}
+
+pub fn new_memory_storage() *MemoryStorage {
+	return &MemoryStorage{files: map[str][]u8{}}
+}
+
+pub fn (s *MemoryStorage) put(key str, data []u8) error {
+	clean := try clean_storage_key(key)
+	cp := make([]u8, len(data))
+	copy(cp, data)
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.files[clean] = cp
+	return nil
+}
+
+pub fn (s *MemoryStorage) get(key str) ([]u8, error) {
+	clean := try clean_storage_key(key)
+	s.mu.lock()
+	defer s.mu.unlock()
+	data, ok := s.files[clean]
+	if !ok {
+		return nil, not_found("file not found")
+	}
+	cp := make([]u8, len(data))
+	copy(cp, data)
+	return cp, nil
+}
+
+pub fn (s *MemoryStorage) delete(key str) error {
+	clean := try clean_storage_key(key)
+	s.mu.lock()
+	defer s.mu.unlock()
+	delete(s.files, clean)
+	return nil
+}
+
+pub fn (s *MemoryStorage) delete_prefix(prefix str) error {
+	clean := try clean_storage_key(prefix)
+	s.mu.lock()
+	defer s.mu.unlock()
+	to_del := make([]str, 0)
+	for k := range s.files {
+		if k == clean || strings.has_prefix(k, clean + "/") || strings.has_prefix(k, clean) {
+			to_del = append(to_del, k)
+		}
+	}
+	for _, k := range to_del {
+		delete(s.files, k)
+	}
+	return nil
+}
+
+pub fn (s *MemoryStorage) exists(key str) bool {
+	clean := clean_storage_key(key) catch {
+		return false
+	}
+	s.mu.lock()
+	defer s.mu.unlock()
+	_, ok := s.files[clean]
+	return ok
+}
+
+pub type UploadedFile struct {
+	pub field        str
+	pub filename     str
+	pub content_type str
+	pub data         []u8
+}
+
+fn sanitize_filename(orig str) str {
+	base := filepath.base(orig)
+	ext := strings.to_lower(filepath.ext(base))
+	stem := base
+	if ext != "" && len(base) > len(ext) {
+		stem = base[:len(base) - len(ext)]
+	}
+	var b strings.Builder
+	for i := 0; i < len(stem) && b.len() < 48; i++ {
+		c := stem[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.write_byte(c)
+		} else if c == ' ' || c == '.' {
+			b.write_byte('_')
+		}
+	}
+	clean_stem := b.string()
+	if clean_stem == "" {
+		clean_stem = "file"
+	}
+	clean_ext := ""
+	if len(ext) <= 12 {
+		valid_ext := true
+		for i := 1; i < len(ext); i++ {
+			c := ext[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+				valid_ext = false
+				break
+			}
+		}
+		if valid_ext {
+			clean_ext = ext
+		}
+	}
+	return clean_stem + "_" + random_hex(5) + clean_ext
+}
+
+fn detect_content_type(filename str, data []u8, declared str) str {
+	if sniffed := image.sniff(data); sniffed != "" {
+		return sniffed
+	}
+	ext := strings.to_lower(filepath.ext(filename))
+	switch ext {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".pdf":
+		return "application/pdf"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	case ".json":
+		return "application/json"
+	case ".csv":
+		return "text/csv"
+	case ".zip":
+		return "application/zip"
+	default:
+	}
+	if declared != "" {
+		return declared
+	}
+	return "application/octet-stream"
+}
+
+fn mime_allowed(ct str, allowed []str) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	base, _, _ := strings.cut(strings.to_lower(ct), ";")
+	base = strings.trim_space(base)
+	for _, pat := range allowed {
+		p := strings.to_lower(strings.trim_space(pat))
+		if p == base || p == "*/*" {
+			return true
+		}
+		if strings.has_suffix(p, "/*") {
+			prefix := p[:len(p) - 1]
+			if strings.has_prefix(base, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.Value, []UploadedFile, error) {
+	ct := r.header.get("Content-Type")
+	boundary := multipart.form_boundary(ct) catch err {
+		return nil, nil, bad_request("invalid_multipart", err.error())
+	}
+	mr := multipart.new_reader(r.body, boundary) catch err {
+		return nil, nil, bad_request("invalid_multipart", err.error())
+	}
+
+	fields := map[str]json.Value{}
+	uploads := make([]UploadedFile, 0)
+	errs := map[str]str{}
+
+	try for part := range mr.parts() {
+		if part.is_file {
+			fdef := col.find_field(part.name)
+			if fdef == nil || fdef.kind != .file {
+				errs[part.name] = "not a file field"
+				continue
+			}
+			limit := fdef.max_size
+			if limit <= 0 {
+				limit = default_max_upload_bytes
+			}
+			data := read_body_limited(part, limit) catch err {
+				errs[part.name] = err.error()
+				continue
+			}
+			detected := detect_content_type(part.filename, data, part.content_type)
+			if !mime_allowed(detected, fdef.mime_types) {
+				errs[part.name] = "disallowed file type: " + detected
+				continue
+			}
+			safe_name := sanitize_filename(part.filename)
+			uploads = append(uploads, UploadedFile{
+				field: part.name,
+				filename: safe_name,
+				content_type: detected,
+				data: data,
+			})
+			if fdef.is_multi() {
+				if existing, ok := fields[part.name]; ok && existing.kind == .array {
+					existing.arr = append(existing.arr, json.string_val(safe_name))
+					fields[part.name] = existing
+				} else {
+					fields[part.name] = json.array_val([]json.Value{json.string_val(safe_name)})
+				}
+			} else {
+				fields[part.name] = json.string_val(safe_name)
+			}
+		} else {
+			raw := read_body_limited(part, max_json_body_bytes) catch err {
+				return nil, nil, err
+			}
+			text := str(raw)
+			if part.name == "_json" {
+				v := json.parse(raw) catch err {
+					return nil, nil, bad_request("invalid_json", err.error())
+				}
+				if v.kind == .object {
+					for k, val := range v.obj {
+						fields[k] = val
+					}
+				}
+				continue
+			}
+			// Coerce scalar form field string according to target field type
+			fdef := col.find_field(part.name)
+			if fdef != nil {
+				switch fdef.kind {
+				case .int:
+					if iv, err := strconv.atoi(text); err == nil {
+						fields[part.name] = json.number_val(f64(iv))
+					} else {
+						fields[part.name] = json.string_val(text)
+					}
+				case .float:
+					if fv, err := strconv.parse_f64(text); err == nil {
+						fields[part.name] = json.number_val(fv)
+					} else {
+						fields[part.name] = json.string_val(text)
+					}
+				case .bool:
+					fields[part.name] = json.bool_val(text == "true" || text == "1")
+				case .json:
+					if jv, err := json.parse(raw); err == nil {
+						fields[part.name] = jv
+					} else {
+						fields[part.name] = json.string_val(text)
+					}
+				default:
+					fields[part.name] = json.string_val(text)
+				}
+			} else {
+				fields[part.name] = json.string_val(text)
+			}
+		}
+	}
+
+	if len(errs) > 0 {
+		return nil, nil, validation_error("file upload validation failed", errs)
+	}
+	return fields, uploads, nil
+}
+
+fn (a *App) store_uploaded_files(col_name str, record_id str, uploads []UploadedFile) error {
+	for _, u := range uploads {
+		key := col_name + "/" + record_id + "/" + u.filename
+		try a.storage.put(key, u.data)
+	}
+	return nil
+}
+
+// Parses thumb spec like "200x200", "200x200f" (fit), "200x200c" (cover), "200x0" (scale width).
+type ThumbSpec struct {
+	width  i64
+	height i64
+	mode   str // "cover", "fit", "resize"
+	clean  str
+}
+
+fn parse_thumb_spec(raw str) (ThumbSpec, error) {
+	s := strings.to_lower(strings.trim_space(raw))
+	mode := "cover"
+	if strings.has_suffix(s, "f") {
+		mode = "fit"
+		s = s[:len(s) - 1]
+	} else if strings.has_suffix(s, "c") {
+		mode = "cover"
+		s = s[:len(s) - 1]
+	} else if strings.has_suffix(s, "r") {
+		mode = "resize"
+		s = s[:len(s) - 1]
+	}
+	w_str, h_str, has_x := strings.cut(s, "x")
+	if !has_x {
+		return ThumbSpec{}, bad_request("invalid_thumb", "thumb must be WxH (e.g. 200x200 or 200x200f)")
+	}
+	w := strconv.atoi(w_str) catch {
+		return ThumbSpec{}, bad_request("invalid_thumb", "invalid thumb width")
+	}
+	h := strconv.atoi(h_str) catch {
+		return ThumbSpec{}, bad_request("invalid_thumb", "invalid thumb height")
+	}
+	if w < 0 || h < 0 || (w == 0 && h == 0) || w > 4096 || h > 4096 {
+		return ThumbSpec{}, bad_request("invalid_thumb", "thumb dimensions out of bounds (1..4096)")
+	}
+	clean := strconv.itoa(w) + "x" + strconv.itoa(h) + "_" + mode
+	return ThumbSpec{width: w, height: h, mode: mode, clean: clean}, nil
+}
+
+fn generate_thumbnail(orig []u8, spec ThumbSpec) ([]u8, str, error) {
+	ct := image.sniff(orig)
+	var img *image.Image
+	var err error
+	if ct == "image/png" {
+		img, err = png.decode(orig)
+	} else if ct == "image/jpeg" {
+		img, err = jpeg.decode(orig)
+	} else {
+		return nil, "", errors.new("unsupported image format for thumbnailing")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	tw := spec.width
+	th := spec.height
+	if tw == 0 && img.height > 0 {
+		tw = (img.width * th) / img.height
+		if tw < 1 {
+			tw = 1
+		}
+	}
+	if th == 0 && img.width > 0 {
+		th = (img.height * tw) / img.width
+		if th < 1 {
+			th = 1
+		}
+	}
+
+	var out *image.Image
+	if spec.mode == "fit" {
+		out = img.fit(tw, th)
+	} else if spec.mode == "resize" {
+		out = img.resize(tw, th)
+	} else {
+		out = img.cover(tw, th)
+	}
+
+	if ct == "image/png" {
+		enc := try png.encode(out)
+		return enc, "image/png", nil
+	}
+	enc := try jpeg.encode(out, jpeg.default_quality)
+	return enc, "image/jpeg", nil
+}
+
+// Issues a short-lived signed file token for accessing protected files via ?token=...
+pub fn (a *App) create_file_token(auth AuthContext) (FileTokenResult, error) {
+	if !auth.is_admin && auth.record_id == "" {
+		return FileTokenResult{}, unauthorized("authentication required to request a file token")
+	}
+	now := time.now()
+	exp := now.add(time.seconds(file_token_ttl_sec))
+	tok := try a.sign_access_token(JwtClaims{
+		sub: auth.record_id,
+		col: auth.collection,
+		adm: auth.is_admin,
+		sid: "file",
+		iat: now.unix(),
+		exp: exp.unix(),
+	})
+	return FileTokenResult{
+		token: tok,
+		expires_at: time.format_rfc3339(exp),
+	}, nil
+}
+
+fn collect_record_filenames(col *Collection, rec Record) map[str]bool {
+	out := map[str]bool{}
+	if rec == nil || col == nil {
+		return out
+	}
+	for _, f := range col.fields {
+		if f.kind != .file {
+			continue
+		}
+		v, ok := rec[f.name]
+		if !ok {
+			continue
+		}
+		if f.is_multi() && v.kind == .array {
+			for _, elem := range v.arr {
+				if elem.kind == .string && elem.s != "" {
+					out[elem.s] = true
+				}
+			}
+		} else if v.kind == .string && v.s != "" {
+			out[v.s] = true
+		}
+	}
+	return out
+}
+
+fn (a *App) cleanup_deleted_record_files(col_name str, rec_id str) void {
+	if a.storage == nil {
+		return
+	}
+	_ = a.storage.delete_prefix(col_name + "/" + rec_id)
+}
+
+fn (a *App) cleanup_replaced_record_files(col *Collection, rec_id str, old_rec Record, new_rec Record) void {
+	if a.storage == nil || old_rec == nil {
+		return
+	}
+	old_files := collect_record_filenames(col, old_rec)
+	if len(old_files) == 0 {
+		return
+	}
+	new_files := collect_record_filenames(col, new_rec)
+	for fname := range old_files {
+		if !new_files[fname] {
+			_ = a.storage.delete(col.name + "/" + rec_id + "/" + fname)
+			// Also clear cached thumbnails for this record if any exist
+			_ = a.storage.delete_prefix(col.name + "/" + rec_id + "/.thumbs")
+		}
+	}
+}
+
+fn (a *App) serve_record_file(w http.ResponseWriter, r *http.ServerRequest) void {
+	col_name := r.path_value("col")
+	record_id := r.path_value("id")
+	filename := r.path_value("filename")
+
+	if strings.contains(filename, "/") || strings.contains(filename, "..") || strings.contains(filename, "\\") {
+		write_error(w, bad_request("invalid_filename", "invalid filename"))
+		return
+	}
+
+	q, _ := r.url.query()
+	var auth AuthContext
+	if ftok := strings.trim_space(q.get("token")); ftok != "" {
+		a_ctx, err := a.auth_context_from_jwt(ftok)
+		if err != nil {
+			write_error(w, err)
+			return
+		}
+		auth = a_ctx
+	} else {
+		a_ctx := a.resolve_auth_from_request(r) catch err {
+			write_error(w, err)
+			return
+		}
+		auth = a_ctx
+	}
+	// Enforce collection view rule on the owning record
+	_ = a.get_record(col_name, record_id, auth, nil, nil) catch err {
+		write_error(w, err)
+		return
+	}
+
+	key := col_name + "/" + record_id + "/" + filename
+	thumb_raw := strings.trim_space(q.get("thumb"))
+
+	var data []u8
+	var ct str
+
+	if thumb_raw != "" {
+		spec := parse_thumb_spec(thumb_raw) catch err {
+			write_error(w, err)
+			return
+		}
+		thumb_key := col_name + "/" + record_id + "/.thumbs/" + spec.clean + "_" + filename
+		cached, cerr := a.storage.get(thumb_key)
+		if cerr == nil {
+			data = cached
+			ct = detect_content_type(filename, data, "")
+		} else {
+			orig := a.storage.get(key) catch {
+				write_error(w, not_found("file not found"))
+				return
+			}
+			gen, gen_ct, gerr := generate_thumbnail(orig, spec)
+			if gerr != nil {
+				// Fall back to serving original bytes if not a resizable image
+				data = orig
+				ct = detect_content_type(filename, data, "")
+			} else {
+				_ = a.storage.put(thumb_key, gen)
+				data = gen
+				ct = gen_ct
+			}
+		}
+	} else {
+		orig := a.storage.get(key) catch {
+			write_error(w, not_found("file not found"))
+			return
+		}
+		data = orig
+		ct = detect_content_type(filename, data, "")
+	}
+
+	sum := sha256.sum256(data)
+	etag := "\"" + hex.encode_to_string(sum[:8]) + "\""
+	w.header().set("ETag", etag)
+	w.header().set("Cache-Control", "public, max-age=3600")
+	if r.header.get("If-None-Match") == etag {
+		w.write_header(http.status_not_modified)
+		return
+	}
+
+	w.header().set("Content-Type", ct)
+	w.header().set("Content-Length", strconv.itoa(len(data)))
+	w.write_header(http.status_ok)
+	_, _ = w.write(data)
+}

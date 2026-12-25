@@ -1,0 +1,330 @@
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/websocket"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_hooks_and_batch_rollback_safety(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "widgets",
+		fields: []Field{
+			{name: "name", kind: .text, required: true},
+			{name: "slug", kind: .text},
+		},
+		rules: Rules{
+			list: rule(""),
+			view: rule(""),
+			create: rule(""),
+			update: rule(""),
+			delete: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	// before_create populates slug automatically & blocks "forbidden"
+	app.on_before_create("widgets", (ev *RecordEvent) error => {
+		if n, ok := ev.input["name"]; ok && n.kind == .string {
+			if n.s == "forbidden" {
+				return bad_request("blocked_by_hook", "name forbidden")
+			}
+			ev.input["slug"] = json.string_val(strings.to_lower(strings.replace(n.s, " ", "-")))
+		}
+		return nil
+	})
+
+	var events []str
+	app.on_after_create("widgets", (ev *RecordEvent) void => {
+		events = append(events, "create:" + ev.record["slug"].s)
+	})
+	app.on_after_update("widgets", (ev *RecordEvent) void => {
+		events = append(events, "update:" + ev.record["name"].s)
+	})
+	app.on_after_delete("widgets", (ev *RecordEvent) void => {
+		events = append(events, "delete:" + ev.record["name"].s)
+	})
+
+	// Blocked by before_create -> no after event
+	_, berr := app.create_record("widgets", map[str]json.Value{"name": json.string_val("forbidden")}, guest_auth())
+	if berr == nil {
+		t.error("expected before_create hook to block record")
+	}
+	if len(events) != 0 {
+		t.error("after hook must not fire when before hook rejects")
+	}
+
+	// Normal create/update/delete lifecycle
+	w, err := app.create_record("widgets", map[str]json.Value{"name": json.string_val("My Widget")}, guest_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if w["slug"].s != "my-widget" {
+		t.error("before_create hook did not populate slug")
+	}
+	_, err = app.update_record("widgets", w["id"].s, map[str]json.Value{"name": json.string_val("Renamed")}, guest_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if err := app.delete_record("widgets", w["id"].s, guest_auth()); err != nil {
+		fail_now(t, err.error())
+	}
+
+	if len(events) != 3 || events[0] != "create:my-widget" || events[1] != "update:Renamed" || events[2] != "delete:Renamed" {
+		t.error("unexpected lifecycle hook sequence: " + strings.join(events, ", "))
+	}
+
+	// Failed batch rollback must NOT fire after_create for step 0!
+	events = []str{}
+	_, batch_err := app.execute_batch([]BatchRequest{
+		{method: "POST", collection: "widgets", body: map[str]json.Value{"name": json.string_val("Good One")}},
+		{method: "POST", collection: "widgets", body: map[str]json.Value{"name": json.string_val("forbidden")}},
+	}, guest_auth())
+	if batch_err == nil {
+		t.error("expected batch failure")
+	}
+	if len(events) != 0 {
+		t.error("after hooks must not fire on rolled-back batch")
+	}
+}
+
+fn test_cron_scheduler(t *testing.T) void {
+	sched := new_cron_scheduler()
+	var runs i64 = 0
+	if err := sched.add("every_test", "@every 1ms", () error => {
+		runs++
+		return nil
+	}); err != nil {
+		fail_now(t, err.error())
+	}
+	// Invalid cron rejected
+	if err := sched.add("bad", "99 * * * *", () error => nil); err == nil {
+		t.error("expected invalid cron schedule error")
+	}
+	// Tick past 1ms interval
+	now := time.now()
+	sched.tick(nil, now, time.monotonic_now() + 10 * time.millisecond)
+	if runs != 1 {
+		t.error("expected cron job to run once on tick")
+	}
+}
+
+fn test_signed_outbound_webhooks(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "orders",
+		fields: []Field{
+			{name: "total", kind: .int, required: true},
+		},
+		rules: Rules{create: rule("")},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	var mu sync.Mutex
+	var got_event str
+	var got_sig str
+	var got_body []u8
+
+	err = task.scope(s => {
+		srv := try httptest.new_server(s, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			body := read_body_limited(r.body, 65536) catch {
+				w.write_header(500)
+				return
+			}
+			mu.lock()
+			got_event = r.header.get("X-BafBase-Event")
+			got_sig = r.header.get("X-BafBase-Signature")
+			got_body = body
+			mu.unlock()
+			w.write_header(200)
+		}))
+		defer srv.close()
+
+		wh := try app.create_webhook(WebhookConfig{
+			name: "order-hook",
+			collection: "orders",
+			events: []str{"create"},
+			url: srv.url + "/hook",
+			secret: "my-test-secret",
+			enabled: true,
+		})
+		_ = wh
+
+		_, cerr := app.create_record("orders", map[str]json.Value{"total": json.number_val(99)}, guest_auth())
+		if cerr != nil {
+			return cerr
+		}
+
+		mu.lock()
+		ev := got_event
+		sig := got_sig
+		body := got_body
+		mu.unlock()
+
+		if ev != "orders.create" {
+			t.error("expected X-BafBase-Event=orders.create, got " + ev)
+		}
+		expected_sig := sign_webhook_payload("my-test-secret", body)
+		if sig != expected_sig {
+			t.error("HMAC webhook signature mismatch")
+		}
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+}
+
+fn read_ws_frame(t *testing.T, conn *websocket.Conn) WsServerFrame {
+	_, data, err := conn.read_message()
+	if err != nil {
+		fail_now(t, "ws read failed: " + err.error())
+	}
+	var f WsServerFrame
+	if uerr := json.unmarshal(data, &f); uerr != nil {
+		fail_now(t, "ws frame unmarshal failed: " + uerr.error())
+	}
+	return f
+}
+
+fn test_realtime_websockets_with_rules(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "users",
+		kind: .auth,
+		rules: Rules{
+			list: rule("id = @auth.id"),
+			view: rule("id = @auth.id"),
+			create: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	_, err = app.create_collection(Collection{
+		name: "messages",
+		fields: []Field{
+			{name: "body", kind: .text, required: true},
+			{name: "public", kind: .bool},
+			{name: "owner", kind: .relation, target: "users", on_delete: .cascade},
+		},
+		rules: Rules{
+			list: rule("public = true || owner = @auth.id"),
+			view: rule("public = true || owner = @auth.id"),
+			create: rule(""),
+			update: rule(""),
+			delete: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	alice, err := app.create_record("users", map[str]json.Value{
+		"email": json.string_val("alice@ws.dev"),
+		"password": json.string_val("password1234"),
+	}, admin_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	alice_id := alice["id"].s
+	login_res, err := app.login_auth_record("users", "alice@ws.dev", "password1234", "", "")
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	err = task.scope(s => {
+		srv := try httptest.new_server(s, app.handler())
+		defer srv.close()
+
+		ws_url := "ws" + srv.url[4:] + "/api/v1/ws"
+		conn := try websocket.dial(ws_url)
+		defer conn.close(websocket.status_normal_closure, "done")
+
+		// 1. Subscribe as guest to messages
+		try conn.write_text(`{"type":"subscribe","id":"s1","collection":"messages"}`)
+		ack := read_ws_frame(t, conn)
+		if ack.kind != "subscribed" || ack.id != "s1" {
+			t.error("expected subscribed ack")
+		}
+
+		// 2. Create private message for Alice -> guest MUST NOT receive it
+		_, err := app.create_record("messages", map[str]json.Value{
+			"body": json.string_val("Top Secret"),
+			"public": json.bool_val(false),
+			"owner": json.string_val(alice_id),
+		}, admin_auth())
+		if err != nil {
+			return err
+		}
+
+		// 3. Create public message -> guest MUST receive this one next (proving private was skipped!)
+		_, err = app.create_record("messages", map[str]json.Value{
+			"body": json.string_val("Hello Public"),
+			"public": json.bool_val(true),
+			"owner": json.string_val(alice_id),
+		}, admin_auth())
+		if err != nil {
+			return err
+		}
+		ev1 := read_ws_frame(t, conn)
+		if ev1.kind != "event" || ev1.action != "create" || ev1.record["body"].s != "Hello Public" {
+			t.error("guest received unexpected ws event: " + ev1.kind + " / " + ev1.record["body"].s)
+		}
+
+		// 4. Authenticate over the live WebSocket as Alice
+		try conn.write_text(`{"type":"auth","id":"a1","token":"` + login_res.access_token + `"}`)
+		auth_ack := read_ws_frame(t, conn)
+		if auth_ack.kind != "authenticated" {
+			t.error("expected authenticated ack, got " + auth_ack.kind)
+		}
+
+		// 5. Create another private message for Alice -> authenticated Alice MUST receive it!
+		priv2, err := app.create_record("messages", map[str]json.Value{
+			"body": json.string_val("Alice Private 2"),
+			"public": json.bool_val(false),
+			"owner": json.string_val(alice_id),
+		}, admin_auth())
+		if err != nil {
+			return err
+		}
+		ev2 := read_ws_frame(t, conn)
+		if ev2.kind != "event" || ev2.action != "create" || ev2.record["body"].s != "Alice Private 2" {
+			t.error("authenticated Alice did not receive her private create event")
+		}
+
+		// 6. Delete it -> Alice receives delete event with record snapshot
+		try app.delete_record("messages", priv2["id"].s, admin_auth())
+		ev3 := read_ws_frame(t, conn)
+		if ev3.kind != "event" || ev3.action != "delete" || ev3.record["id"].s != priv2["id"].s {
+			t.error("expected delete ws event with record snapshot")
+		}
+
+		// 7. Unsubscribe cleanly
+		try conn.write_text(`{"type":"unsubscribe","id":"s1"}`)
+		unsub := read_ws_frame(t, conn)
+		if unsub.kind != "unsubscribed" {
+			t.error("expected unsubscribed ack")
+		}
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+}

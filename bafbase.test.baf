@@ -1,0 +1,459 @@
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+fn fail_now(t *testing.T, msg str) void {
+	t.error(msg)
+	panic(msg)
+}
+
+fn must_open(t *testing.T) *App {
+	app := open_memory() catch err {
+		fail_now(t, "open_memory failed: " + err.error())
+		return nil
+	}
+	return app
+}
+
+fn do_http_hdr(t *testing.T, app *App, method str, target str, body str, headers map[str]str) httptest.Response {
+	var req *http.ServerRequest
+	var err error
+	if body != "" {
+		req, err = httptest.new_request(method, target, bytes.new_buffer_string(body))
+	} else {
+		req, err = httptest.new_request(method, target, nil)
+	}
+	if err != nil {
+		fail_now(t, "new_request failed: " + err.error())
+	}
+	for k, v := range headers {
+		req.header.set(k, v)
+	}
+	rec := httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	return rec.result()
+}
+
+fn do_http(t *testing.T, app *App, method str, target str, body str) httptest.Response {
+	return do_http_hdr(t, app, method, target, body, nil)
+}
+
+fn setup_test_admin_token(t *testing.T, app *App) str {
+	resp := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"admin@example.com","password":"supersecretpassword"}`)
+	if resp.status_code != 201 {
+		fail_now(t, "admin setup failed: " + resp.body.string())
+	}
+	v := json.parse(resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return ""
+	}
+	return v.obj["access_token"].s
+}
+
+fn test_collection_lifecycle_and_ddl(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	col, err := app.create_collection(Collection{
+		name: "articles",
+		fields: []Field{
+			{name: "title", kind: .text, required: true, min: num_bound(2), max: num_bound(100)},
+			{name: "views", kind: .int, min: num_bound(0)},
+			{name: "rating", kind: .float},
+			{name: "published", kind: .bool},
+			{name: "status", kind: .select, values: []str{"draft", "live", "archived"}},
+			{name: "tags", kind: .select, max_select: 5, values: []str{"baf", "sql", "web", "ops"}},
+			{name: "meta", kind: .json},
+			{name: "published_at", kind: .datetime},
+		},
+		indexes: []IndexDef{
+			{name: "status_idx", columns: []str{"status"}},
+		},
+		rules: Rules{
+			list: rule(""),
+			view: rule(""),
+			create: rule(""),
+			update: rule(""),
+			delete: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, "create_collection failed: " + err.error())
+	}
+	if col.revision != 1 {
+		t.error("expected revision 1")
+	}
+
+	_, dup_err := app.create_collection(Collection{name: "articles"})
+	if dup_err == nil {
+		t.error("expected duplicate collection error")
+	}
+
+	rec, cerr := app.create_record("articles", map[str]json.Value{
+		"title": json.string_val("Hello BafBase"),
+		"views": json.number_val(42),
+		"rating": json.number_val(4.5),
+		"published": json.bool_val(true),
+		"status": json.string_val("live"),
+		"tags": json.array_val([]json.Value{json.string_val("baf"), json.string_val("sql"), json.string_val("baf")}),
+		"meta": json.object_val(map[str]json.Value{"featured": json.bool_val(true)}),
+		"published_at": json.string_val("2026-12-24T12:00:00Z"),
+	}, guest_auth())
+	if cerr != nil {
+		fail_now(t, "create_record failed: " + cerr.error())
+	}
+	id := rec["id"].s
+	if id == "" {
+		fail_now(t, "expected generated UUIDv7 id")
+	}
+	if len(rec["tags"].arr) != 2 {
+		t.error("expected deduplicated 2 tags")
+	}
+
+	upd_fields := []Field{
+		{name: "title", kind: .text, required: true, min: num_bound(2), max: num_bound(100)},
+		{name: "views", kind: .int, min: num_bound(0)},
+		{name: "published", kind: .bool},
+		{name: "status", kind: .select, values: []str{"draft", "live", "archived"}},
+		{name: "tags", kind: .select, max_select: 5, values: []str{"baf", "sql", "web", "ops"}},
+		{name: "meta", kind: .json},
+		{name: "published_at", kind: .datetime},
+		{name: "summary", kind: .text},
+	}
+	col2, uerr := app.update_collection("articles", Collection{
+		name: "articles",
+		fields: upd_fields,
+		rules: col.rules,
+	})
+	if uerr != nil {
+		fail_now(t, "update_collection failed: " + uerr.error())
+	}
+	if col2.revision != 2 {
+		t.error("expected revision 2")
+	}
+
+	rec2, perr := app.update_record("articles", id, map[str]json.Value{
+		"summary": json.string_val("A quick summary"),
+		"tags": json.array_val([]json.Value{json.string_val("web")}),
+	}, guest_auth())
+	if perr != nil {
+		fail_now(t, "update_record failed: " + perr.error())
+	}
+	if rec2["summary"].s != "A quick summary" {
+		t.error("expected updated summary")
+	}
+	if len(rec2["tags"].arr) != 1 || rec2["tags"].arr[0].s != "web" {
+		t.error("expected replaced multi-select tags")
+	}
+
+	if derr := app.delete_collection("articles"); derr != nil {
+		fail_now(t, "delete_collection failed: " + derr.error())
+	}
+	if len(app.list_collections()) != 0 {
+		t.error("expected 0 collections after delete")
+	}
+}
+
+fn test_filters_relations_expand_and_rules(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_, err := app.create_collection(Collection{
+		name: "authors",
+		fields: []Field{
+			{name: "name", kind: .text, required: true},
+			{name: "role", kind: .select, values: []str{"admin", "writer"}},
+			{name: "is_public", kind: .bool},
+		},
+		rules: Rules{
+			list: rule("is_public = true || id = @auth.id"),
+			view: rule("is_public = true || id = @auth.id"),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	_, err = app.create_collection(Collection{
+		name: "tags",
+		fields: []Field{
+			{name: "label", kind: .text, required: true, unique: true},
+		},
+		rules: Rules{
+			list: rule(""),
+			view: rule(""),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	_, err = app.create_collection(Collection{
+		name: "posts",
+		fields: []Field{
+			{name: "title", kind: .text, required: true},
+			{name: "published", kind: .bool},
+			{name: "views", kind: .int},
+			{name: "author", kind: .relation, target: "authors", on_delete: .cascade},
+			{name: "tags", kind: .relation, target: "tags", max_select: 10},
+		},
+		rules: Rules{
+			list: rule("published = true || author = @auth.id"),
+			view: rule("published = true || author = @auth.id"),
+			create: rule("@auth.id != '' && author = @auth.id"),
+			update: rule("author = @auth.id"),
+			delete: rule("author = @auth.id"),
+		},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	alice, err := app.create_record("authors", map[str]json.Value{
+		"name": json.string_val("Alice"),
+		"role": json.string_val("admin"),
+		"is_public": json.bool_val(true),
+	}, admin_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	bob, err := app.create_record("authors", map[str]json.Value{
+		"name": json.string_val("Bob"),
+		"role": json.string_val("writer"),
+		"is_public": json.bool_val(false),
+	}, admin_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	t_baf, err := app.create_record("tags", map[str]json.Value{"label": json.string_val("baf")}, admin_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	t_db, err := app.create_record("tags", map[str]json.Value{"label": json.string_val("emsql")}, admin_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	alice_id := alice["id"].s
+	bob_id := bob["id"].s
+	alice_auth := AuthContext{collection: "authors", record_id: alice_id, record: alice}
+	bob_auth := AuthContext{collection: "authors", record_id: bob_id, record: bob}
+
+	_, g_err := app.create_record("posts", map[str]json.Value{
+		"title": json.string_val("Guest Hack"),
+		"published": json.bool_val(true),
+		"views": json.number_val(1),
+		"author": json.string_val(alice_id),
+	}, guest_auth())
+	if g_err == nil {
+		t.error("expected guest create to be denied")
+	}
+
+	_, spoof_err := app.create_record("posts", map[str]json.Value{
+		"title": json.string_val("Spoof"),
+		"published": json.bool_val(true),
+		"views": json.number_val(1),
+		"author": json.string_val(alice_id),
+	}, bob_auth)
+	if spoof_err == nil {
+		t.error("expected spoofed author create to be denied")
+	}
+
+	p1, err := app.create_record("posts", map[str]json.Value{
+		"title": json.string_val("Baf Intro"),
+		"published": json.bool_val(true),
+		"views": json.number_val(100),
+		"author": json.string_val(alice_id),
+		"tags": json.array_val([]json.Value{t_baf["id"], t_db["id"]}),
+	}, alice_auth)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	p2, err := app.create_record("posts", map[str]json.Value{
+		"title": json.string_val("Alice Secret Draft"),
+		"published": json.bool_val(false),
+		"views": json.number_val(5),
+		"author": json.string_val(alice_id),
+	}, alice_auth)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	p3, err := app.create_record("posts", map[str]json.Value{
+		"title": json.string_val("Bob Public Post"),
+		"published": json.bool_val(true),
+		"views": json.number_val(250),
+		"author": json.string_val(bob_id),
+		"tags": json.array_val([]json.Value{t_db["id"]}),
+	}, bob_auth)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	res, err := app.list_records("posts", guest_auth(), ListOptions{
+		sort: "-views",
+		expand: []str{"author", "tags"},
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res.total_items != 2 || len(res.items) != 2 {
+		fail_now(t, "expected 2 published posts for guest")
+	}
+	if res.items[0]["id"].s != p3["id"].s {
+		t.error("expected Bob's 250-view post first")
+	}
+	if exp, ok := res.items[0]["expand"]; ok {
+		if _, has_bob := exp.obj["author"]; has_bob {
+			t.error("expand leaked private author record to guest")
+		}
+	}
+	exp1 := res.items[1]["expand"].obj
+	if exp1["author"].obj["name"].s != "Alice" {
+		t.error("expected expanded author Alice")
+	}
+	if len(exp1["tags"].arr) != 2 {
+		t.error("expected 2 expanded tags")
+	}
+
+	res_alice, err := app.list_records("posts", alice_auth, ListOptions{})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res_alice.total_items != 3 {
+		t.error("expected 3 posts visible to Alice")
+	}
+
+	res_rel, err := app.list_records("posts", guest_auth(), ListOptions{
+		filter: "author.role = 'admin' && title ~ 'intro'",
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res_rel.total_items != 1 || res_rel.items[0]["id"].s != p1["id"].s {
+		t.error("expected 1 post matching relation dot-path + ILIKE filter")
+	}
+
+	res_tag, err := app.list_records("posts", guest_auth(), ListOptions{
+		filter: "tags = '" + t_baf["id"].s + "'",
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	if res_tag.total_items != 1 || res_tag.items[0]["id"].s != p1["id"].s {
+		t.error("expected 1 post matching multi-relation filter")
+	}
+
+	_, bob_upd_err := app.update_record("posts", p2["id"].s, map[str]json.Value{"title": json.string_val("Hacked")}, bob_auth)
+	if bob_upd_err == nil {
+		t.error("expected Bob update on Alice's post to fail")
+	}
+	if bob_del_err := app.delete_record("posts", p2["id"].s, bob_auth); bob_del_err == nil {
+		t.error("expected Bob delete on Alice's post to fail")
+	}
+
+	_, xfer_err := app.update_record("posts", p2["id"].s, map[str]json.Value{"author": json.string_val(bob_id)}, alice_auth)
+	if xfer_err == nil {
+		t.error("expected ownership transfer violating update rule to be denied")
+	}
+
+	if derr := app.delete_record("posts", p2["id"].s, alice_auth); derr != nil {
+		fail_now(t, "Alice delete failed: " + derr.error())
+	}
+}
+
+fn test_http_crud_and_pagination(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	resp := do_http(t, app, "GET", "/api/v1/health", "")
+	if resp.status_code != 200 {
+		fail_now(t, "expected 200 on health")
+	}
+
+	// Admin endpoint requires admin auth
+	unauth := do_http(t, app, "GET", "/api/v1/admin/collections", "")
+	if unauth.status_code != 401 {
+		t.error("expected 401 on unauthenticated admin endpoint")
+	}
+
+	admin_tok := setup_test_admin_token(t, app)
+	admin_hdr := map[str]str{"Authorization": "Bearer " + admin_tok}
+
+	resp = do_http_hdr(t, app, "POST", "/api/v1/admin/collections", `{
+		"name": "todos",
+		"fields": [
+			{"name": "title", "type": "text", "required": true, "min": 2},
+			{"name": "done", "type": "bool"}
+		],
+		"rules": {"list": "", "view": "", "create": "", "update": "", "delete": ""}
+	}`, admin_hdr)
+	if resp.status_code != 201 {
+		fail_now(t, "expected 201 creating collection, got " + resp.body.string())
+	}
+
+	resp = do_http(t, app, "POST", "/api/v1/c/todos", `{"title": "a", "done": false}`)
+	if resp.status_code != 422 {
+		t.error("expected 422 on too-short title")
+	}
+
+	ids := []str{}
+	for _, title := range []str{"First", "Second", "Third"} {
+		r := do_http(t, app, "POST", "/api/v1/c/todos", `{"title": "` + title + `", "done": false}`)
+		if r.status_code != 201 {
+			fail_now(t, "expected 201 creating todo, got " + r.body.string())
+		}
+		v := json.parse(r.body.bytes()) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		ids = append(ids, v.obj["id"].s)
+	}
+
+	resp = do_http(t, app, "GET", "/api/v1/c/todos?per_page=2&fields=id,title", "")
+	if resp.status_code != 200 {
+		fail_now(t, "expected 200 listing todos")
+	}
+	page1 := json.parse(resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if len(page1.obj["items"].arr) != 2 {
+		fail_now(t, "expected 2 items on page 1")
+	}
+	if _, has_done := page1.obj["items"].arr[0].obj["done"]; has_done {
+		t.error("fields projection should have omitted 'done'")
+	}
+	cursor := page1.obj["next_cursor"].s
+	if cursor == "" {
+		fail_now(t, "expected next_cursor")
+	}
+
+	resp = do_http(t, app, "GET", "/api/v1/c/todos?per_page=2&cursor=" + cursor, "")
+	if resp.status_code != 200 {
+		fail_now(t, "expected 200 on cursor page 2")
+	}
+	page2 := json.parse(resp.body.bytes()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	if len(page2.obj["items"].arr) != 1 {
+		t.error("expected 1 remaining item on cursor page 2")
+	}
+
+	resp = do_http(t, app, "PATCH", "/api/v1/c/todos/" + ids[0], `{"done": true}`)
+	if resp.status_code != 200 {
+		fail_now(t, "expected 200 on PATCH")
+	}
+	resp = do_http(t, app, "DELETE", "/api/v1/c/todos/" + ids[0], "")
+	if resp.status_code != 204 {
+		fail_now(t, "expected 204 on DELETE")
+	}
+	resp = do_http(t, app, "GET", "/api/v1/c/todos/" + ids[0], "")
+	if resp.status_code != 404 {
+		t.error("expected 404 after DELETE")
+	}
+}

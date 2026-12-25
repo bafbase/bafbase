@@ -1,0 +1,383 @@
+import (
+	"encoding/json"
+	"net/http"
+	"net/websocket"
+	"strings"
+	"sync"
+	"task"
+	"time"
+	"uuid"
+)
+
+const ws_send_queue_cap i64 = 64
+const ws_max_msg_bytes i64 = 64 * 1024
+
+type WsClientFrame struct {
+	@json.rename("type")
+	pub kind       str
+	pub id         str
+	pub token      str
+	pub collection str
+	pub record_id  str
+	pub filter     str
+}
+
+type WsServerFrame struct {
+	@json.rename("type")
+	pub kind str
+	@json.omit_empty()
+	pub id str
+	@json.omit_empty()
+	pub sub_id str
+	@json.omit_empty()
+	pub action str
+	@json.omit_empty()
+	pub collection str
+	@json.omit_empty()
+	pub record Record
+	@json.omit_empty()
+	pub code str
+	@json.omit_empty()
+	pub message str
+}
+
+type WsSubscription struct {
+	id         str
+	collection str
+	record_id  str
+	filter_ast *ExprNode
+}
+
+type WsClient struct {
+	id      str
+	conn    *websocket.Conn
+	send_ch *task.Channel<str>
+	mu      sync.Mutex
+	auth    AuthContext
+	subs    map[str]*WsSubscription
+	closed  bool
+}
+
+fn (c *WsClient) enqueue(frame WsServerFrame) bool {
+	b := json.marshal(&frame) catch {
+		return true
+	}
+	ok, err := c.send_ch.try_send(str(b))
+	if err != nil || !ok {
+		return false
+	}
+	return true
+}
+
+fn (c *WsClient) close() void {
+	c.mu.lock()
+	if c.closed {
+		c.mu.unlock()
+		return
+	}
+	c.closed = true
+	c.mu.unlock()
+	c.send_ch.close()
+	_ = c.conn.close(websocket.status_going_away, "closing")
+}
+
+pub type RealtimeHub struct {
+	mu      sync.Mutex
+	clients map[str]*WsClient
+}
+
+fn new_realtime_hub() *RealtimeHub {
+	return &RealtimeHub{
+		clients: map[str]*WsClient{},
+	}
+}
+
+fn (h *RealtimeHub) add(c *WsClient) void {
+	h.mu.lock()
+	defer h.mu.unlock()
+	h.clients[c.id] = c
+}
+
+fn (h *RealtimeHub) remove(id str) void {
+	h.mu.lock()
+	defer h.mu.unlock()
+	delete(h.clients, id)
+}
+
+pub fn (h *RealtimeHub) client_count() i64 {
+	h.mu.lock()
+	defer h.mu.unlock()
+	return len(h.clients)
+}
+
+// Gracefully closes all active WebSocket connections.
+pub fn (h *RealtimeHub) close_all() void {
+	h.mu.lock()
+	list := make([]*WsClient, 0, len(h.clients))
+	for _, c := range h.clients {
+		list = append(list, c)
+	}
+	h.clients = map[str]*WsClient{}
+	h.mu.unlock()
+	for _, c := range list {
+		c.close()
+	}
+}
+
+fn sanitize_record_for_auth(col *Collection, rec Record, auth AuthContext) Record {
+	if rec == nil {
+		return nil
+	}
+	if auth.is_admin {
+		return rec
+	}
+	has_hidden := false
+	for _, f := range col.fields {
+		if f.is_hidden() {
+			has_hidden = true
+			break
+		}
+	}
+	if !has_hidden {
+		return rec
+	}
+	out := make(Record, len(rec))
+	for k, v := range rec {
+		if f := col.find_field(k); f != nil && f.is_hidden() {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+fn (h *RealtimeHub) publish(app *App, ev *RecordEvent) void {
+	col := app.schemas.get(ev.collection)
+	if col == nil {
+		return
+	}
+
+	h.mu.lock()
+	if len(h.clients) == 0 {
+		h.mu.unlock()
+		return
+	}
+	snapshot := make([]*WsClient, 0, len(h.clients))
+	for _, c := range h.clients {
+		snapshot = append(snapshot, c)
+	}
+	h.mu.unlock()
+
+	var view_ast *ExprNode
+	if col.rules.view != nil && *col.rules.view != "" {
+		view_ast = app.schemas.parse_expr_cached(*col.rules.view) catch {
+			return
+		}
+	}
+
+	for _, c := range snapshot {
+		c.mu.lock()
+		if c.closed || len(c.subs) == 0 {
+			c.mu.unlock()
+			continue
+		}
+		auth := c.auth
+		matching := make([]*WsSubscription, 0)
+		for _, sub := range c.subs {
+			if sub.collection == ev.collection || sub.collection == "*" {
+				if sub.record_id == "" || sub.record_id == ev.record_id {
+					matching = append(matching, sub)
+				}
+			}
+		}
+		c.mu.unlock()
+
+		if len(matching) == 0 {
+			continue
+		}
+
+		// Authorize subscriber against collection view rule / API key scope
+		allowed := false
+		if auth.is_admin {
+			allowed = true
+		} else if auth.api_key_id != "" {
+			allowed = auth.allows_scope(col.name, "view") || auth.allows_scope(col.name, "list")
+		} else if col.rules.view != nil {
+			if *col.rules.view == "" {
+				allowed = true
+			} else if view_ast != nil {
+				ok, eerr := eval_expr_in_memory(view_ast, ev.record, auth, nil)
+				allowed = eerr == nil && ok
+			}
+		}
+		if !allowed {
+			continue
+		}
+
+		safe_rec := sanitize_record_for_auth(col, ev.record, auth)
+		for _, sub := range matching {
+			if sub.filter_ast != nil {
+				ok, eerr := eval_expr_in_memory(sub.filter_ast, ev.record, auth, nil)
+				if eerr != nil || !ok {
+					continue
+				}
+			}
+			sent := c.enqueue(WsServerFrame{
+				kind: "event",
+				sub_id: sub.id,
+				action: ev.action,
+				collection: ev.collection,
+				record: safe_rec,
+			})
+			if !sent {
+				// Evict slow consumer cleanly so writers never block
+				h.remove(c.id)
+				c.close()
+				break
+			}
+		}
+	}
+}
+
+fn (a *App) handle_ws(w http.ResponseWriter, r *http.ServerRequest) void {
+	init_auth, aerr := a.resolve_auth_from_request(r)
+	if aerr != nil {
+		init_auth = guest_auth()
+	}
+
+	conn := websocket.accept(w, r, &websocket.AcceptOptions{
+		max_message_size: ws_max_msg_bytes,
+	}) catch {
+		return
+	}
+
+	client := &WsClient{
+		id: uuid.new_v7().string(),
+		conn: conn,
+		send_ch: task.channel<str>(ws_send_queue_cap),
+		auth: init_auth,
+		subs: map[str]*WsSubscription{},
+	}
+	a.realtime.add(client)
+	defer a.realtime.remove(client.id)
+	defer client.close()
+
+	_ = task.scope(s => {
+		// Writer pump
+		s.spawn(() error => {
+			for {
+				msg := client.send_ch.recv() catch {
+					return nil
+				}
+				if err := conn.write_text(msg); err != nil {
+					client.close()
+					return nil
+				}
+			}
+			return nil
+		})
+
+		// Heartbeat ping pump
+		s.spawn(() error => {
+			for !task.canceled() {
+				task.sleep(time.seconds(30)) catch {
+					return nil
+				}
+				if err := conn.ping(nil); err != nil {
+					client.close()
+					return nil
+				}
+			}
+			return nil
+		})
+
+		// Reader loop
+		for {
+			_, data, err := conn.read_message()
+			if err != nil {
+				client.close()
+				s.cancel()
+				return nil
+			}
+			var frame WsClientFrame
+			json.unmarshal(data, &frame) catch {
+				_ = client.enqueue(WsServerFrame{kind: "error", code: "invalid_json", message: "malformed websocket frame"})
+				continue
+			}
+			a.handle_ws_frame(client, frame)
+		}
+		return nil
+	})
+}
+
+fn (a *App) handle_ws_frame(c *WsClient, frame WsClientFrame) void {
+	switch frame.kind {
+	case "ping":
+		_ = c.enqueue(WsServerFrame{kind: "pong", id: frame.id})
+
+	case "auth":
+		tok := strings.trim_space(frame.token)
+		if tok == "" {
+			c.mu.lock()
+			c.auth = guest_auth()
+			c.mu.unlock()
+			_ = c.enqueue(WsServerFrame{kind: "authenticated", id: frame.id})
+			return
+		}
+		var new_auth AuthContext
+		var err error
+		if strings.has_prefix(tok, "bb_") {
+			new_auth, err = a.verify_api_key(tok)
+		} else {
+			new_auth, err = a.auth_context_from_jwt(tok)
+		}
+		if err != nil {
+			_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, code: "unauthorized", message: err.error()})
+			return
+		}
+		c.mu.lock()
+		c.auth = new_auth
+		c.mu.unlock()
+		_ = c.enqueue(WsServerFrame{kind: "authenticated", id: frame.id})
+
+	case "subscribe":
+		sub_id := frame.id
+		if sub_id == "" {
+			sub_id = uuid.new_v7().string()
+		}
+		if frame.collection == "" {
+			_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_subscribe", message: "collection is required"})
+			return
+		}
+		if frame.collection != "*" && a.schemas.get(frame.collection) == nil {
+			_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "not_found", message: "collection not found: " + frame.collection})
+			return
+		}
+		var fast *ExprNode
+		if strings.trim_space(frame.filter) != "" {
+			parsed := a.schemas.parse_expr_cached(frame.filter) catch err {
+				_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_filter", message: err.error()})
+				return
+			}
+			fast = parsed
+		}
+		c.mu.lock()
+		c.subs[sub_id] = &WsSubscription{
+			id: sub_id,
+			collection: frame.collection,
+			record_id: frame.record_id,
+			filter_ast: fast,
+		}
+		c.mu.unlock()
+		_ = c.enqueue(WsServerFrame{kind: "subscribed", id: sub_id, collection: frame.collection})
+
+	case "unsubscribe":
+		c.mu.lock()
+		delete(c.subs, frame.id)
+		c.mu.unlock()
+		_ = c.enqueue(WsServerFrame{kind: "unsubscribed", id: frame.id})
+
+	default:
+		_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, code: "unknown_type", message: "unsupported message type: " + frame.kind})
+	}
+}

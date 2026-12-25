@@ -1,0 +1,55 @@
+import (
+	"github.com/bafbase/bafbase"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+fn test_embedded_admin_ui(t *testing.T) void {
+	app, err := bafbase.open_memory()
+	if err != nil {
+		t.error("open_memory failed: " + err.error())
+		return
+	}
+	defer app.close()
+
+	if merr := mount(app, "/_/"); merr != nil {
+		t.error("admin.mount failed: " + merr.error())
+		return
+	}
+
+	// Redirect /_ -> /_/
+	req, _ := httptest.new_request("GET", "/_", nil)
+	rec := httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	if rec.result().status_code != 301 {
+		t.error("expected 301 redirect from /_ to /_/")
+	}
+
+	// Serves embedded index.html at /_/
+	req, _ = httptest.new_request("GET", "/_/", nil)
+	rec = httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	res := rec.result()
+	if res.status_code != 200 || !strings.contains(res.body.string(), "BafBase Admin") {
+		t.error("expected embedded index.html at /_/")
+	}
+
+	// Serves embedded app.js
+	req, _ = httptest.new_request("GET", "/_/app.js", nil)
+	rec = httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	res = rec.result()
+	if res.status_code != 200 || !strings.contains(res.body.string(), "const API = '/api/v1'") {
+		t.error("expected embedded app.js at /_/app.js")
+	}
+
+	// SPA fallback on unknown subroute serves index.html
+	req, _ = httptest.new_request("GET", "/_/collections/posts", nil)
+	rec = httptest.new_recorder()
+	app.handler().serve_http(rec, req)
+	res = rec.result()
+	if res.status_code != 200 || !strings.contains(res.body.string(), "BafBase Admin") {
+		t.error("expected SPA fallback index.html")
+	}
+}

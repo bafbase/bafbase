@@ -1,0 +1,104 @@
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+const max_batch_requests i64 = 100
+
+pub type BatchRequest struct {
+	pub method     str
+	pub collection str
+	@json.omit_empty()
+	pub id str
+	@json.omit_empty()
+	pub body map[str]json.Value
+}
+
+pub type BatchResponse struct {
+	pub status i64
+	@json.omit_empty()
+	pub body Record
+}
+
+pub type BatchPayload struct {
+	pub requests []BatchRequest
+}
+
+pub type BatchResult struct {
+	pub responses []BatchResponse
+}
+
+// Executes a batch of create/update/delete requests inside a single atomic emsql write transaction.
+pub fn (a *App) execute_batch(reqs []BatchRequest, auth AuthContext) (BatchResult, error) {
+	if len(reqs) == 0 {
+		return BatchResult{}, bad_request("empty_batch", "batch must contain at least one request")
+	}
+	if len(reqs) > max_batch_requests {
+		return BatchResult{}, bad_request("batch_too_large", "batch exceeds maximum of " + strconv.itoa(max_batch_requests) + " requests")
+	}
+
+	responses := make([]BatchResponse, 0, len(reqs))
+	pending_events := make([]*RecordEvent, 0, len(reqs))
+
+	err := a.db.write(tx => {
+		for i, req := range reqs {
+			m := strings.to_upper(strings.trim_space(req.method))
+			switch m {
+			case "POST", "CREATE":
+				rec, ev, rerr := a.create_record_tx(tx, req.collection, req.body, auth)
+				if rerr != nil {
+					return wrap_batch_error(i, rerr)
+				}
+				responses = append(responses, BatchResponse{status: 201, body: rec})
+				if ev != nil {
+					pending_events = append(pending_events, ev)
+				}
+			case "PATCH", "UPDATE":
+				if req.id == "" {
+					return wrap_batch_error(i, bad_request("missing_id", "update requires record id"))
+				}
+				rec, ev, rerr := a.update_record_tx(tx, req.collection, req.id, req.body, auth)
+				if rerr != nil {
+					return wrap_batch_error(i, rerr)
+				}
+				responses = append(responses, BatchResponse{status: 200, body: rec})
+				if ev != nil {
+					pending_events = append(pending_events, ev)
+				}
+			case "DELETE":
+				if req.id == "" {
+					return wrap_batch_error(i, bad_request("missing_id", "delete requires record id"))
+				}
+				ev, rerr := a.delete_record_tx(tx, req.collection, req.id, auth)
+				if rerr != nil {
+					return wrap_batch_error(i, rerr)
+				}
+				responses = append(responses, BatchResponse{status: 204})
+				if ev != nil {
+					pending_events = append(pending_events, ev)
+				}
+			default:
+				return wrap_batch_error(i, bad_request("invalid_batch_method", "unsupported batch method: " + req.method))
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return BatchResult{}, translate_db_error(err)
+	}
+	for _, ev := range pending_events {
+		a.emit_after_event(ev)
+	}
+	return BatchResult{responses: responses}, nil
+}
+
+fn wrap_batch_error(index i64, err error) error {
+	api_err := as_api_error(translate_db_error(err))
+	return &ApiError{
+		status: api_err.status,
+		code: api_err.code,
+		message: "batch[" + strconv.itoa(index) + "]: " + api_err.message,
+		fields: api_err.fields,
+	}
+}

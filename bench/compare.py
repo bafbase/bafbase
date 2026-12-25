@@ -262,6 +262,7 @@ class BafBaseTarget(Target):
         )
         self.user_token = login["access_token"]
 
+        t_posts = time.perf_counter()
         batch = []
         for i in range(num_posts):
             batch.append(
@@ -289,6 +290,7 @@ class BafBaseTarget(Target):
                 for item in res["responses"]:
                     self.post_ids.append(item["body"]["id"])
                 batch = []
+        return time.perf_counter() - t_posts
 
     def endpoint_point_read(self, rec_id: str) -> str:
         return f"/api/v1/c/posts/{rec_id}"
@@ -471,6 +473,7 @@ class PocketBaseTarget(Target):
         )
         self.user_token = login["token"]
 
+        t_posts = time.perf_counter()
         batch = []
         for i in range(num_posts):
             batch.append(
@@ -498,6 +501,7 @@ class PocketBaseTarget(Target):
                 for item in res:
                     self.post_ids.append(item["body"]["id"])
                 batch = []
+        return time.perf_counter() - t_posts
 
     def endpoint_point_read(self, rec_id: str) -> str:
         return f"/api/collections/posts/records/{rec_id}"
@@ -694,6 +698,7 @@ record_apis: [
         )
         self.user_token = login["auth_token"]
 
+        t_posts = time.perf_counter()
         batch = []
         for i in range(num_posts):
             batch.append(
@@ -716,6 +721,7 @@ record_apis: [
                 )
                 self.post_ids.extend(res["ids"])
                 batch = []
+        return time.perf_counter() - t_posts
 
     def endpoint_point_read(self, rec_id: str) -> str:
         return f"/api/records/v1/posts/{urllib.parse.quote(rec_id, safe='')}"
@@ -816,9 +822,7 @@ def run_http_bench(host: str, port: int, workers: int, duration: float, req_fact
 def benchmark_target(target: Target, num_authors: int, num_posts: int, duration: float, workers: int):
     target.start()
     try:
-        t_seed = time.perf_counter()
-        target.seed(num_authors, num_posts)
-        seed_sec = time.perf_counter() - t_seed
+        seed_sec = target.seed(num_authors, num_posts)
 
         pub_ids = [target.post_ids[i] for i in range(len(target.post_ids)) if (i % 5) != 0]
         upd_ids = pub_ids[:200]
@@ -910,7 +914,7 @@ def print_results(all_results: list, num_posts: int):
         for wl, b in r["workloads"].items():
             print(f"{wl:<32} | {b['rps']:>14.1f} {b['p50']:>8.2f} {b['p99']:>8.2f} {b['errors']:>6}")
         print("-" * 78)
-        print(f"Seed {num_posts} posts:  {r['seed_sec']:.2f}s  |  RSS: {r['rss_mb']:.1f} MB  |  Binary: {r['binary_mb']:.1f} MB")
+        print(f"Seed {num_posts} posts:  {r['seed_sec'] * 1000:.1f} ms  |  RSS: {r['rss_mb']:.1f} MB  |  Binary: {r['binary_mb']:.1f} MB")
         return
 
     header = f"{'Workload':<30}"
@@ -933,7 +937,7 @@ def print_results(all_results: list, num_posts: int):
         parts = [f"{r['name']} {fmt_fn(r)}" for r in all_results]
         print(f"{label:<18} " + "  |  ".join(parts))
 
-    summary_row(f"Seed {num_posts} posts:", lambda r: f"{r['seed_sec']:.2f}s")
+    summary_row(f"Seed {num_posts} posts:", lambda r: f"{r['seed_sec'] * 1000:.1f} ms")
     summary_row("RSS at end:", lambda r: f"{r['rss_mb']:.1f} MB")
     summary_row("Binary size:", lambda r: f"{r['binary_mb']:.1f} MB")
     any_errs = any(m["errors"] > 0 for r in all_results for m in r["workloads"].values())

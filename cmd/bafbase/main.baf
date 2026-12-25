@@ -1,4 +1,5 @@
 import (
+	"errors"
 	"fmt"
 	"github.com/bafbase/bafbase"
 	"github.com/bafbase/bafbase/admin"
@@ -9,16 +10,53 @@ import (
 	"task"
 )
 
+fn file_exists(path str) bool {
+	info, err := os.stat(path)
+	return err == nil && !info.is_dir
+}
+
+fn dir_exists(path str) bool {
+	info, err := os.stat(path)
+	return err == nil && info.is_dir
+}
+
+fn run_admin_cmd(args []str) error {
+	if len(args) < 4 || args[1] != "upsert" {
+		return errors.new("usage: bafbase admin upsert <email> <password> [--dir <dir>]")
+	}
+	email := args[2]
+	password := args[3]
+	dir := "./bb_data"
+	for i := 4; i < len(args); i++ {
+		if args[i] == "--dir" && i + 1 < len(args) {
+			i++
+			dir = args[i]
+		}
+	}
+	app := try bafbase.open(dir)
+	defer app.close()
+	adm := try app.upsert_admin(email, password)
+	fmt.printf("Admin upserted: %s (id: %s)\n", adm.email, adm.id)
+	return nil
+}
+
 fn main() error {
+	args := os.args()
+	if len(args) > 1 && args[1] == "admin" {
+		return run_admin_cmd(args[1:])
+	}
+
 	addr := "127.0.0.1:8090"
 	dir := "./bb_data"
 	dev_ui := ""
 	public_dir := ""
+	public_set := false
+	schema_path := ""
+	schema_set := false
 	tls_hosts := ""
 	tls_email := ""
 	no_ratelimit := false
 
-	args := os.args()
 	for i := 1; i < len(args); i++ {
 		switch args[i] {
 		case "serve":
@@ -39,9 +77,16 @@ fn main() error {
 				dev_ui = args[i]
 			}
 		case "--public":
+			public_set = true
 			if i + 1 < len(args) {
 				i++
 				public_dir = args[i]
+			}
+		case "--schema":
+			schema_set = true
+			if i + 1 < len(args) {
+				i++
+				schema_path = args[i]
 			}
 		case "--tls-hosts":
 			if i + 1 < len(args) {
@@ -59,11 +104,28 @@ fn main() error {
 		}
 	}
 
+	// Auto-detect default ./schema.json and ./public when flags are omitted
+	if !schema_set && file_exists("./schema.json") {
+		schema_path = "./schema.json"
+	}
+	if !public_set && dir_exists("./public") {
+		public_dir = "./public"
+	}
+
 	app := try bafbase.open_with(bafbase.Options{
 		data_dir: dir,
 		disable_ratelimit: no_ratelimit,
 	})
 	defer app.close()
+
+	if schema_path != "" {
+		created := try app.apply_schema_file(schema_path)
+		if created > 0 {
+			fmt.printf("Applied schema %s (%d new collection(s) created)\n", schema_path, created)
+		} else {
+			fmt.printf("Schema %s up to date\n", schema_path)
+		}
+	}
 
 	if dev_ui != "" {
 		try admin.mount_dir(app, "/_/", dev_ui)
@@ -86,11 +148,24 @@ fn main() error {
 		return task.scope(s => {
 			app.start_background(s)
 			fmt.printf("bafbase listening with Auto-TLS on :443 for %s (data: %s)\n", tls_hosts, dir)
+			if public_dir != "" {
+				fmt.printf("App UI:   https://%s/ (serving %s)\n", hosts[0], public_dir)
+			}
 			fmt.printf("Admin UI: https://%s/_/\n", hosts[0])
+			if app.setup_token != "" {
+				fmt.printf("\nFirst-run Admin Setup (one-time link):\n  https://%s/_/?setup_token=%s\n\n", hosts[0], app.setup_token)
+			}
 			return app.serve_auto_tls(hosts, tls_email, ":80", ":443")
 		})
 	}
+
 	fmt.printf("bafbase listening on http://%s (data: %s)\n", addr, dir)
+	if public_dir != "" {
+		fmt.printf("App UI:   http://%s/ (serving %s)\n", addr, public_dir)
+	}
 	fmt.printf("Admin UI: http://%s/_/\n", addr)
+	if app.setup_token != "" {
+		fmt.printf("\nFirst-run Admin Setup (one-time link):\n  http://%s/_/?setup_token=%s\n\n", addr, app.setup_token)
+	}
 	return app.serve_graceful(addr)
 }

@@ -13,11 +13,29 @@ A single-binary, pure-Baf Backend-as-a-Service built on [`emsql`](https://github
 ## Quick Start (Standalone Binary)
 
 ```sh
-baf build ./cmd/bafbase -o bafbase
-./bafbase serve --dir ./bb_data --addr 127.0.0.1:8090
+baf build ./cmd/bafbase -O -o bafbase
+./bafbase serve
 ```
 
-Open `http://127.0.0.1:8090/_/` to create your first admin account and start building collections.
+On first launch (when no admin exists yet), `bafbase` prints a **one-time setup link** to stdout:
+
+```
+First-run Admin Setup (one-time link): http://127.0.0.1:8090/_/?setup_token=...
+```
+
+Open that link (or paste the token at `http://127.0.0.1:8090/_/`) to create your first admin account. For headless/CI setups, provision an admin via CLI before starting the server:
+
+```sh
+./bafbase admin upsert admin@example.com supersecret123 --dir ./bb_data
+```
+
+### Zero-Flag Project Convention
+
+When run inside an app directory, `bafbase serve` automatically detects:
+- **`./schema.json`** — idempotently creates any missing collections on startup (override with `--schema <path>`).
+- **`./public/`** — serves your static SPA at `/` with SPA fallback (override with `--public <dir>`).
+
+See [`example/`](example/) for a complete zero-backend-code example app (**BafRecipes**) using this convention.
 
 ### Flags
 
@@ -25,11 +43,17 @@ Open `http://127.0.0.1:8090/_/` to create your first admin account and start bui
 |---|---|---|
 | `--addr` | `127.0.0.1:8090` | HTTP listen address |
 | `--dir` | `./bb_data` | Data directory (`data.emsql`, `logs.emsql`, `storage/`, `backups/`, `certs/`) |
+| `--schema` | `./schema.json` *(if present)* | Schema JSON file to apply idempotently on startup |
+| `--public` | `./public` *(if present)* | Serve static frontend files from a directory at `/` |
 | `--dev-ui` | *(embedded)* | Serve Admin UI files directly from a directory on disk |
-| `--public` | *(none)* | Serve static frontend files from a directory at `/` |
 | `--tls-hosts` | *(none)* | Comma-separated hostnames to enable automatic Let's Encrypt TLS on `:80`/`:443` |
 | `--tls-email` | *(none)* | Contact email for Let's Encrypt ACME registration |
 | `--no-ratelimit` | `false` | Disable built-in rate limiting (useful for benchmarking) |
+
+### Subcommands
+
+- `bafbase serve [flags]` — start the HTTP/WebSocket server (default command)
+- `bafbase admin upsert <email> <password> [--dir <dir>]` — create or reset an admin account locally without a setup token
 
 ## Library Usage (Custom Hooks, Routes & Cron)
 

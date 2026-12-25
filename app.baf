@@ -26,6 +26,7 @@ pub type Options struct {
 	pub api_burst         i64
 	pub auth_rate_per_sec f64
 	pub auth_burst        i64
+	pub setup_token       str
 }
 
 // App is the core bafbase instance holding the database, schema registry, auth keys, and HTTP router.
@@ -48,6 +49,7 @@ pub type App struct {
 	pub storage         Storage
 	pub mailer          Mailer
 	pub settings        *SettingsStore
+	pub setup_token     str
 }
 
 // Opens a persistent bafbase instance in data_dir (creating it if needed).
@@ -177,6 +179,13 @@ pub fn open_with(opts Options) (*App, error) {
 		settings: sstore,
 	}
 	app.apply_mailer_settings(sstore.get().mailer)
+	if has_adm, herr := app.has_admin(); herr == nil && !has_adm {
+		if opts.setup_token != "" {
+			app.setup_token = opts.setup_token
+		} else {
+			app.setup_token = random_token(24)
+		}
+	}
 	_ = app.scheduler.add("_cleanup_sessions", "@hourly", () error => {
 		now := time.now()
 		return app.db.write(tx => {
@@ -271,6 +280,47 @@ pub fn (a *App) serve_graceful(addr str) error {
 }
 
 // --- Collection Management ---
+
+// Applies collections from a JSON array (idempotent: skips existing collections, resolves relation order).
+pub fn (a *App) apply_schema_json(data []u8) (i64, error) {
+	var defs []Collection
+	json.unmarshal(data, &defs) catch err {
+		return 0, bad_request("invalid_schema_json", err.error())
+	}
+	pending := make([]Collection, 0, len(defs))
+	for _, d := range defs {
+		if a.schemas.get(d.name) == nil {
+			pending = append(pending, d)
+		}
+	}
+	var created i64 = 0
+	for len(pending) > 0 {
+		next := make([]Collection, 0)
+		var last_err error
+		made_progress := false
+		for _, d := range pending {
+			_, cerr := a.create_collection(d)
+			if cerr != nil {
+				last_err = cerr
+				next = append(next, d)
+			} else {
+				created++
+				made_progress = true
+			}
+		}
+		if !made_progress {
+			return created, last_err
+		}
+		pending = next
+	}
+	return created, nil
+}
+
+// Loads and applies a schema.json file (idempotent).
+pub fn (a *App) apply_schema_file(path str) (i64, error) {
+	data := try os.read_file(path)
+	return a.apply_schema_json(data)
+}
 
 pub fn (a *App) list_collections() []*Collection {
 	return a.schemas.list()

@@ -131,6 +131,20 @@ class BafBaseTarget(Target):
         self.post_ids = []
 
     def start(self):
+        subprocess.run(
+            [
+                self.binary,
+                "admin",
+                "upsert",
+                "bench@example.com",
+                "benchpassword123",
+                "--dir",
+                self.tmpdir,
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         self.proc = subprocess.Popen(
             [
                 self.binary,
@@ -147,14 +161,14 @@ class BafBaseTarget(Target):
         wait_ready(self.host, self.port, "/api/v1/health")
 
     def seed(self, num_authors: int, num_posts: int):
-        setup = json_req(
+        login_adm = json_req(
             self.host,
             self.port,
             "POST",
-            "/api/v1/admin/setup",
+            "/api/v1/admin/login",
             {"email": "bench@example.com", "password": "benchpassword123"},
         )
-        self.admin_token = setup["access_token"]
+        self.admin_token = login_adm["access_token"]
 
         json_req(
             self.host,

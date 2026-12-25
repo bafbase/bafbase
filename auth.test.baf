@@ -21,16 +21,42 @@ fn test_admin_setup_login_and_cookies(t *testing.T) void {
 		t.error("expected has_admin=false initially")
 	}
 
-	// First-run setup succeeds
-	setup := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"boss@baf.dev","password":"strongpassword123"}`)
+	// Missing or wrong setup_token is rejected with 403
+	bad_setup := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"boss@baf.dev","password":"strongpassword123"}`)
+	if bad_setup.status_code != 403 {
+		t.error("expected 403 when setup_token is missing")
+	}
+	wrong_setup := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"boss@baf.dev","password":"strongpassword123","setup_token":"wrong"}`)
+	if wrong_setup.status_code != 403 {
+		t.error("expected 403 when setup_token is wrong")
+	}
+
+	// First-run setup with valid one-time setup_token succeeds
+	setup := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"boss@baf.dev","password":"strongpassword123","setup_token":"` + app.setup_token + `"}`)
 	if setup.status_code != 201 {
 		fail_now(t, "setup failed: " + setup.body.string())
 	}
+	if app.setup_token != "" {
+		t.error("expected setup_token to be cleared after first-run setup")
+	}
 
 	// Second setup is permanently blocked
-	setup2 := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"hacker@baf.dev","password":"strongpassword123"}`)
+	setup2 := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"hacker@baf.dev","password":"strongpassword123","setup_token":"anything"}`)
 	if setup2.status_code != 403 {
 		t.error("expected 403 on second admin setup")
+	}
+
+	// apply_schema_json resolves out-of-order relations and is idempotent
+	n_created, serr := app.apply_schema_json([]u8(`[
+		{"name":"child","fields":[{"name":"parent","type":"relation","target":"parent"}]},
+		{"name":"parent","fields":[{"name":"title","type":"text"}]}
+	]`))
+	if serr != nil || n_created != 2 {
+		t.error("expected apply_schema_json to create 2 collections out of order")
+	}
+	n_again, serr2 := app.apply_schema_json([]u8(`[{"name":"parent","fields":[{"name":"title","type":"text"}]}]`))
+	if serr2 != nil || n_again != 0 {
+		t.error("expected apply_schema_json to be idempotent")
 	}
 
 	// Wrong password fails

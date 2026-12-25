@@ -3,6 +3,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -259,12 +260,68 @@ pub fn (a *App) create_admin(email str, password str) (*AdminUser, error) {
 	if err != nil {
 		return nil, translate_db_error(err)
 	}
+	a.setup_token = ""
 	return &AdminUser{
 		id: id,
 		email: norm_email,
 		created_at: now_s,
 		updated_at: now_s,
 	}, nil
+}
+
+// Creates an admin or updates an existing admin's password by email (used by CLI `admin upsert`).
+pub fn (a *App) upsert_admin(email str, password str) (*AdminUser, error) {
+	norm_email := strings.to_lower(strings.trim_space(email))
+	if !is_valid_email(norm_email) {
+		return nil, validation_error("invalid admin input", map[str]str{"email": "must be a valid email address"})
+	}
+	pw_hash := try a.hash_password(password)
+	now := time.now()
+	now_s := time.format_rfc3339(now)
+	id := uuid.new_v7().string()
+
+	var out_id str = id
+	var out_created str = now_s
+	err := a.db.write(tx => {
+		existing_id := ""
+		var existing_ct time.Time
+		try for row := range tx.query("SELECT id, created_at FROM _admins WHERE email = $1 LIMIT 1", norm_email) {
+			existing_id = try row.get<str>("id")
+			existing_ct = try row.get<time.Time>("created_at")
+		}
+		if existing_id != "" {
+			_ = try tx.exec("UPDATE _admins SET password_hash = $1, updated_at = $2 WHERE id = $3", pw_hash, now, existing_id)
+			out_id = existing_id
+			out_created = time.format_rfc3339(existing_ct)
+		} else {
+			_ = try tx.exec(
+				"INSERT INTO _admins (id, email, password_hash, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+				id,
+				norm_email,
+				pw_hash,
+				now,
+				now,
+			)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	a.setup_token = ""
+	return &AdminUser{
+		id: out_id,
+		email: norm_email,
+		created_at: out_created,
+		updated_at: now_s,
+	}, nil
+}
+
+pub fn (a *App) verify_setup_token(provided str) bool {
+	if a.setup_token == "" {
+		return false
+	}
+	return subtle.constant_time_compare([]u8(a.setup_token), []u8(strings.trim_space(provided))) == 1
 }
 
 pub fn (a *App) login_admin(email str, password str, ua str, ip str) (AuthResult, error) {

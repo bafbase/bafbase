@@ -43,7 +43,7 @@ fn do_http(t *testing.T, app *App, method str, target str, body str) httptest.Re
 }
 
 fn setup_test_admin_token(t *testing.T, app *App) str {
-	resp := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"admin@example.com","password":"supersecretpassword"}`)
+	resp := do_http(t, app, "POST", "/api/v1/admin/setup", `{"email":"admin@example.com","password":"supersecretpassword","setup_token":"` + app.setup_token + `"}`)
 	if resp.status_code != 201 {
 		fail_now(t, "admin setup failed: " + resp.body.string())
 	}

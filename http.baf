@@ -130,6 +130,12 @@ type CredentialsPayload struct {
 	pub password str
 }
 
+type SetupPayload struct {
+	pub email       str
+	pub password    str
+	pub setup_token str
+}
+
 type RefreshPayload struct {
 	pub refresh_token str
 }
@@ -200,9 +206,13 @@ fn (a *App) register_routes() error {
 			write_error(w, forbidden("admin setup already completed"))
 			return
 		}
-		var payload CredentialsPayload
+		var payload SetupPayload
 		read_json_into(r, &payload) catch err {
 			write_error(w, err)
+			return
+		}
+		if !a.verify_setup_token(payload.setup_token) {
+			write_error(w, forbidden("invalid or missing setup token (see server startup output)"))
 			return
 		}
 		adm := a.create_admin(payload.email, payload.password) catch err {
@@ -263,13 +273,33 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		body := read_json_object(r) catch err {
-			write_error(w, err)
-			return
+		ct := strings.to_lower(r.header.get("Content-Type"))
+		var body map[str]json.Value
+		var uploads []UploadedFile
+		if strings.has_prefix(ct, "multipart/form-data") {
+			b, u, err := parse_multipart_record(r, col)
+			if err != nil {
+				write_error(w, err)
+				return
+			}
+			body = b
+			uploads = u
+		} else {
+			b := read_json_object(r) catch err {
+				write_error(w, err)
+				return
+			}
+			body = b
 		}
 		rec := a.create_record(col_name, body, auth) catch err {
 			write_error(w, err)
 			return
+		}
+		if len(uploads) > 0 {
+			a.store_uploaded_files(col_name, rec["id"].s, uploads) catch err {
+				write_error(w, internal_error(err.error()))
+				return
+			}
 		}
 		write_value(w, http.status_created, &rec)
 	})

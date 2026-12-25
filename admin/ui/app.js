@@ -4,6 +4,7 @@ const state = {
   ready: false,
   hasAdmin: true,
   admin: null,
+  setupToken: '',
   token: localStorage.getItem('bb_admin_token') || '',
   collections: [],
   view: 'collection', // collection | realtime | logs | sessions | apikeys | webhooks | backups | settings
@@ -59,6 +60,14 @@ async function api(path, opts = {}) {
 }
 
 async function boot() {
+  const qs = new URLSearchParams(location.search);
+  const urlToken = qs.get('setup_token');
+  if (urlToken) {
+    state.setupToken = urlToken.trim();
+    qs.delete('setup_token');
+    const nextUrl = location.pathname + (qs.toString() ? '?' + qs.toString() : '') + location.hash;
+    history.replaceState({}, '', nextUrl);
+  }
   try {
     const st = await api('/admin/status');
     state.hasAdmin = !!st.has_admin;
@@ -163,9 +172,14 @@ function renderAuthScreen() {
       <form class="auth-card" id="auth-form">
         <h1>BafBase</h1>
         <p>${isSetup ? 'Create your first administrator account.' : 'Sign in to the admin dashboard.'}</p>
+        ${isSetup ? (
+          state.setupToken
+            ? `<div style="margin-bottom:14px;"><span class="badge ok">One-time setup token loaded from link</span></div>`
+            : `<div class="form-row"><label>One-Time Setup Token (see server terminal)</label><input type="text" name="setup_token" required placeholder="Paste setup_token from startup logs" autofocus></div>`
+        ) : ''}
         <div class="form-row">
           <label>Email</label>
-          <input type="email" name="email" required placeholder="admin@example.com" autofocus>
+          <input type="email" name="email" required placeholder="admin@example.com" ${!isSetup || state.setupToken ? 'autofocus' : ''}>
         </div>
         <div class="form-row">
           <label>Password (min 8 characters)</label>
@@ -771,11 +785,16 @@ function render() {
     document.getElementById('auth-form').onsubmit = async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
-      const body = JSON.stringify({ email: fd.get('email'), password: fd.get('password') });
+      const payload = { email: fd.get('email'), password: fd.get('password') };
+      if (!state.hasAdmin) {
+        payload.setup_token = state.setupToken || String(fd.get('setup_token') || '').trim();
+      }
+      const body = JSON.stringify(payload);
       try {
         const endpoint = state.hasAdmin ? '/admin/login' : '/admin/setup';
         const res = await api(endpoint, { method: 'POST', body });
         state.token = res.access_token;
+        state.setupToken = '';
         localStorage.setItem('bb_admin_token', state.token);
         state.admin = res.admin;
         state.hasAdmin = true;

@@ -1,0 +1,114 @@
+[
+  {
+    "name": "users",
+    "kind": "auth",
+    "fields": [
+      { "name": "name", "type": "text", "required": true, "min": 1, "max": 80 },
+      { "name": "bio", "type": "text", "max": 300 },
+      { "name": "avatar", "type": "file", "mime_types": ["image/*"], "max_size": 5242880 }
+    ],
+    "rules": {
+      "list": "",
+      "view": "",
+      "create": "",
+      "update": "id = @auth.id",
+      "delete": null
+    }
+  },
+  {
+    "name": "recipes",
+    "kind": "base",
+    "fields": [
+      { "name": "title", "type": "text", "required": true, "min": 2, "max": 140 },
+      { "name": "summary", "type": "text", "max": 500 },
+      { "name": "photo", "type": "file", "mime_types": ["image/*"], "max_size": 10485760 },
+      {
+        "name": "cuisine",
+        "type": "select",
+        "values": ["American", "Italian", "Mexican", "Asian", "Mediterranean", "Indian", "French", "Other"]
+      },
+      {
+        "name": "category",
+        "type": "select",
+        "values": ["breakfast", "lunch", "dinner", "dessert", "appetizer", "soup_salad", "baking"]
+      },
+      {
+        "name": "difficulty",
+        "type": "select",
+        "values": ["easy", "medium", "hard"]
+      },
+      {
+        "name": "tags",
+        "type": "select",
+        "max_select": 8,
+        "values": ["quick", "vegetarian", "vegan", "gluten_free", "dairy_free", "spicy", "comfort", "healthy", "one_pot", "kid_friendly"]
+      },
+      { "name": "prep_mins", "type": "int", "min": 0 },
+      { "name": "cook_mins", "type": "int", "min": 0 },
+      { "name": "servings", "type": "int", "min": 1 },
+      { "name": "calories", "type": "int", "min": 0 },
+      { "name": "ingredients", "type": "json" },
+      { "name": "steps", "type": "json" },
+      { "name": "author", "type": "relation", "target": "users", "on_delete": "set_null" }
+    ],
+    "indexes": [
+      { "name": "category_idx", "columns": ["category"] },
+      { "name": "cuisine_idx", "columns": ["cuisine"] },
+      { "name": "difficulty_idx", "columns": ["difficulty"] }
+    ],
+    "rules": {
+      "list": "",
+      "view": "",
+      "create": "@auth.id != ''",
+      "update": "author = @auth.id",
+      "delete": "author = @auth.id"
+    }
+  },
+  {
+    "name": "reviews",
+    "kind": "base",
+    "fields": [
+      { "name": "recipe", "type": "relation", "target": "recipes", "required": true, "on_delete": "cascade" },
+      { "name": "author", "type": "relation", "target": "users", "required": true, "on_delete": "cascade" },
+      { "name": "rating", "type": "int", "required": true, "min": 1, "max": 5 },
+      { "name": "comment", "type": "text", "max": 1500 },
+      { "name": "made_it_photo", "type": "file", "mime_types": ["image/*"], "max_size": 10485760 },
+      { "name": "would_make_again", "type": "bool" }
+    ],
+    "indexes": [
+      { "name": "recipe_idx", "columns": ["recipe"] },
+      { "name": "unique_recipe_author", "columns": ["recipe", "author"], "unique": true }
+    ],
+    "rules": {
+      "list": "",
+      "view": "",
+      "create": "@auth.id != '' && author = @auth.id",
+      "update": "author = @auth.id",
+      "delete": "author = @auth.id"
+    }
+  },
+  {
+    "name": "saves",
+    "kind": "base",
+    "fields": [
+      { "name": "recipe", "type": "relation", "target": "recipes", "required": true, "on_delete": "cascade" },
+      { "name": "user", "type": "relation", "target": "users", "required": true, "on_delete": "cascade" },
+      {
+        "name": "folder",
+        "type": "select",
+        "values": ["Favorites", "Want to Try", "Weeknight", "Holiday"]
+      }
+    ],
+    "indexes": [
+      { "name": "user_idx", "columns": ["user"] },
+      { "name": "unique_recipe_user", "columns": ["recipe", "user"], "unique": true }
+    ],
+    "rules": {
+      "list": "user = @auth.id",
+      "view": "user = @auth.id",
+      "create": "@auth.id != '' && user = @auth.id",
+      "update": "user = @auth.id",
+      "delete": "user = @auth.id"
+    }
+  }
+]

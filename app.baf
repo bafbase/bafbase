@@ -588,13 +588,17 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 
 	if !bypass && col.rules.list != nil && *col.rules.list != "" {
 		cf := try compile_filter_expr(a.schemas, col, *col.rules.list, auth, nil, "t0", args, joins, join_map)
-		where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		if cf.where_sql != "TRUE" {
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		}
 		args = cf.args
 		joins = cf.joins
 	}
 	if strings.trim_space(opts.filter) != "" {
 		cf := try compile_filter_expr(a.schemas, col, opts.filter, auth, nil, "t0", args, joins, join_map)
-		where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		if cf.where_sql != "TRUE" {
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		}
 		args = cf.args
 		joins = cf.joins
 	}
@@ -623,7 +627,8 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		where_sql = " WHERE " + strings.join(where_parts, " AND ")
 	}
 
-	sel_cols := select_columns_for_collection(col)
+	sel_cols := visible_columns_for_collection(col, auth)
+	base_multi := visible_multi_field_names(col, auth)
 	sel_exprs := make([]str, 0, len(sel_cols) + 8)
 	for _, c := range sel_cols {
 		sel_exprs = append(sel_exprs, "t0." + c)
@@ -654,9 +659,9 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 
 	count_sql := "SELECT COUNT(*) AS cnt FROM " + col.name + " t0" + join_sql + count_where
 
-	items := make([]Record, 0)
+	items := make([]Record, 0, limit)
 	var total i64 = 0
-	need_multi := has_multi_fields(col)
+	need_multi := len(base_multi) > 0
 
 	err := a.db.read(tx => {
 		try for row := range tx.query(count_sql, ...count_args) {
@@ -664,11 +669,11 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		}
 		if len(exp_plan.joined) > 0 {
 			try for row := range tx.query(data_sql, ...args) {
-				items = append(items, row_to_record_with_expands(col, sel_cols, row, exp_plan.joined, auth))
+				items = append(items, row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth))
 			}
 		} else {
 			try for row := range tx.query(data_sql, ...args) {
-				items = append(items, row_to_record(col, row, auth))
+				items = append(items, slice_to_record(col, sel_cols, row.values, auth, base_multi))
 			}
 		}
 		if need_multi {
@@ -723,12 +728,15 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 
 	if !bypass && col.rules.view != nil && *col.rules.view != "" {
 		cf := try compile_filter_expr(a.schemas, col, *col.rules.view, auth, nil, "t0", args, joins, join_map)
-		where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		if cf.where_sql != "TRUE" {
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		}
 		args = cf.args
 		joins = cf.joins
 	}
 
-	sel_cols := select_columns_for_collection(col)
+	sel_cols := visible_columns_for_collection(col, auth)
+	base_multi := visible_multi_field_names(col, auth)
 	sel_exprs := make([]str, 0, len(sel_cols) + 8)
 	for _, c := range sel_cols {
 		sel_exprs = append(sel_exprs, "t0." + c)
@@ -751,17 +759,17 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 
 	var found Record
 	has_row := false
-	need_multi := has_multi_fields(col)
+	need_multi := len(base_multi) > 0
 
 	err := a.db.read(tx => {
 		if len(exp_plan.joined) > 0 {
 			try for row := range tx.query(q, ...args) {
-				found = row_to_record_with_expands(col, sel_cols, row, exp_plan.joined, auth)
+				found = row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth)
 				has_row = true
 			}
 		} else {
 			try for row := range tx.query(q, ...args) {
-				found = row_to_record(col, row, auth)
+				found = slice_to_record(col, sel_cols, row.values, auth, base_multi)
 				has_row = true
 			}
 		}
@@ -872,19 +880,10 @@ fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 		}
 	}
 
-	var created Record
-	var full_rec Record
-	sel_cols := select_columns_for_collection(col)
-	read_sql := "SELECT " + strings.join(sel_cols, ", ") + " FROM " + col.name + " WHERE id = $1"
-	try for row := range tx.query(read_sql, id) {
-		created = row_to_record(col, row, auth)
-		full_rec = row_to_record(col, row, admin_auth())
-	}
-	if created != nil {
-		try hydrate_multi_fields(tx, col, []Record{created}, auth)
-	}
-	if full_rec != nil {
-		try hydrate_multi_fields(tx, col, []Record{full_rec}, admin_auth())
+	full_rec := build_record_from_create(col, id, now, pw)
+	created := full_rec
+	if !auth.is_admin && has_hidden_fields(col) {
+		created = filter_hidden_record(col, full_rec)
 	}
 	after_ev := &RecordEvent{
 		collection: col.name,
@@ -948,22 +947,26 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 	if len(r_joins) > 0 {
 		j_sql = " " + strings.join(r_joins, " ")
 	}
+	need_multi := has_multi_fields(col)
 	sel_cols := select_columns_for_collection(col)
+	base_multi := visible_multi_field_names(col, admin_auth())
 	sel_exprs := make([]str, 0, len(sel_cols))
 	for _, c := range sel_cols {
 		sel_exprs = append(sel_exprs, "t0." + c)
 	}
 	check_sql := "SELECT " + strings.join(sel_exprs, ", ") + " FROM " + col.name + " t0" + j_sql + " WHERE " + strings.join(r_where, " AND ") + " LIMIT 1"
-	var old_rec Record
+	var existing_rec Record
 	exists := false
 	try for row := range tx.query(check_sql, ...r_args) {
-		old_rec = row_to_record(col, row, admin_auth())
+		existing_rec = slice_to_record(col, sel_cols, row.values, admin_auth(), base_multi)
 		exists = true
 	}
 	if !exists {
 		return nil, nil, not_found("record not found")
 	}
-	try hydrate_multi_fields(tx, col, []Record{old_rec}, admin_auth())
+	if need_multi {
+		try hydrate_multi_fields(tx, col, []Record{existing_rec}, admin_auth())
+	}
 
 	set_parts := []str{"updated_at = $1"}
 	vals := []any{now}
@@ -1002,18 +1005,16 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 		}
 	}
 
-	var updated Record
-	var full_rec Record
-	read_sql := "SELECT " + strings.join(sel_cols, ", ") + " FROM " + col.name + " WHERE id = $1"
-	try for row := range tx.query(read_sql, id) {
-		updated = row_to_record(col, row, auth)
-		full_rec = row_to_record(col, row, admin_auth())
+	var old_rec Record
+	full_rec := existing_rec
+	if has_file_fields(col) || a.hooks.has_after(a.hooks.after_update, col.name) {
+		old_rec = existing_rec
+		full_rec = clone_record_map(existing_rec)
 	}
-	if updated != nil {
-		try hydrate_multi_fields(tx, col, []Record{updated}, auth)
-	}
-	if full_rec != nil {
-		try hydrate_multi_fields(tx, col, []Record{full_rec}, admin_auth())
+	apply_write_to_record(col, full_rec, now, pw)
+	updated := full_rec
+	if !auth.is_admin && has_hidden_fields(col) {
+		updated = filter_hidden_record(col, full_rec)
 	}
 	after_ev := &RecordEvent{
 		collection: col.name,

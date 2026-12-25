@@ -469,6 +469,24 @@ fn has_multi_fields(col *Collection) bool {
 	return false
 }
 
+fn has_hidden_fields(col *Collection) bool {
+	for _, f := range col.fields {
+		if f.hidden {
+			return true
+		}
+	}
+	return false
+}
+
+fn has_file_fields(col *Collection) bool {
+	for _, f := range col.fields {
+		if f.kind == .file {
+			return true
+		}
+	}
+	return false
+}
+
 fn select_columns_for_collection(col *Collection) []str {
 	cols := []str{"id", "created_at", "updated_at"}
 	if col.kind == .auth {
@@ -480,6 +498,148 @@ fn select_columns_for_collection(col *Collection) []str {
 		}
 	}
 	return cols
+}
+
+fn visible_columns_for_collection(col *Collection, auth AuthContext) []str {
+	if auth.is_admin || !has_hidden_fields(col) {
+		return select_columns_for_collection(col)
+	}
+	cols := []str{"id", "created_at", "updated_at"}
+	if col.kind == .auth {
+		cols = append(cols, "email", "verified")
+	}
+	for _, f := range col.fields {
+		if !f.is_multi() && f.kind != .password && !f.hidden {
+			cols = append(cols, f.name)
+		}
+	}
+	return cols
+}
+
+fn sql_arg_to_json(v any) json.Value {
+	if v == nil {
+		return json.null_val()
+	}
+	switch type x := v {
+	case str:
+		return json.string_val(x)
+	case i64:
+		return json.number_val(f64(x))
+	case f64:
+		return json.number_val(x)
+	case bool:
+		return json.bool_val(x)
+	case time.Time:
+		return json.string_val(time.format_rfc3339(x))
+	default:
+		return json.null_val()
+	}
+}
+
+fn filter_hidden_record(col *Collection, full Record) Record {
+	out := make(Record, len(full))
+	for k, v := range full {
+		if f := col.find_field(k); f != nil && f.hidden {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+fn clone_record_map(src Record) Record {
+	out := make(Record, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+fn build_record_from_create(col *Collection, id str, now time.Time, pw PreparedWrite) Record {
+	now_s := time.format_rfc3339(now)
+	rec := make(Record, len(col.fields) + 6)
+	rec["id"] = json.string_val(id)
+	rec["created_at"] = json.string_val(now_s)
+	rec["updated_at"] = json.string_val(now_s)
+	if col.kind == .auth {
+		rec["email"] = json.null_val()
+		rec["verified"] = json.bool_val(false)
+	}
+	for _, f := range col.fields {
+		if f.kind == .password {
+			continue
+		}
+		if f.is_multi() {
+			rec[f.name] = json.array_val([]json.Value{})
+		} else {
+			rec[f.name] = json.null_val()
+		}
+	}
+	for i, cname := range pw.scalar_cols {
+		if cname == "password_hash" {
+			continue
+		}
+		if f := col.find_field(cname); f != nil {
+			if f.kind == .password {
+				continue
+			}
+			if f.kind == .json {
+				switch type s := pw.scalar_vals[i] {
+				case str:
+					parsed := json.parse([]u8(s)) catch {
+						rec[cname] = json.string_val(s)
+						continue
+					}
+					rec[cname] = parsed
+					continue
+				default:
+				}
+			}
+		}
+		rec[cname] = sql_arg_to_json(pw.scalar_vals[i])
+	}
+	for fname, items := range pw.multi_vals {
+		arr := make([]json.Value, 0, len(items))
+		for _, s := range items {
+			arr = append(arr, json.string_val(s))
+		}
+		rec[fname] = json.array_val(arr)
+	}
+	return rec
+}
+
+fn apply_write_to_record(col *Collection, rec Record, now time.Time, pw PreparedWrite) void {
+	rec["updated_at"] = json.string_val(time.format_rfc3339(now))
+	for i, cname := range pw.scalar_cols {
+		if cname == "password_hash" {
+			continue
+		}
+		if f := col.find_field(cname); f != nil {
+			if f.kind == .password {
+				continue
+			}
+			if f.kind == .json {
+				switch type s := pw.scalar_vals[i] {
+				case str:
+					parsed := json.parse([]u8(s)) catch {
+						rec[cname] = json.string_val(s)
+						continue
+					}
+					rec[cname] = parsed
+					continue
+				default:
+				}
+			}
+		}
+		rec[cname] = sql_arg_to_json(pw.scalar_vals[i])
+	}
+	for fname, items := range pw.multi_vals {
+		arr := make([]json.Value, 0, len(items))
+		for _, s := range items {
+			arr = append(arr, json.string_val(s))
+		}
+		rec[fname] = json.array_val(arr)
+	}
 }
 
 fn row_to_record(col *Collection, row emsql.Row, auth AuthContext) Record {
@@ -705,7 +865,7 @@ fn plan_inline_expands(
 		plan.args = next_args
 		plan.extra_joins = append(plan.extra_joins, "LEFT JOIN " + target_col.name + " " + alias + " ON " + on_cond)
 
-		tcols := select_columns_for_collection(target_col)
+		tcols := visible_columns_for_collection(target_col, auth)
 		for _, tc := range tcols {
 			plan.sel_exprs = append(plan.sel_exprs, alias + "." + tc + " AS __" + alias + "_" + tc)
 		}
@@ -724,39 +884,42 @@ fn plan_inline_expands(
 	return plan, nil
 }
 
-fn slice_to_record(col *Collection, col_names []str, vals []emsql.Value, auth AuthContext) Record {
-	rec := make(Record, len(col_names) + 2)
+fn slice_to_record(col *Collection, col_names []str, vals []emsql.Value, auth AuthContext, multi_fields []str) Record {
+	rec := make(Record, len(col_names) + len(multi_fields) + 1)
 	for i, name := range col_names {
-		if name == "password_hash" {
-			continue
-		}
-		if f := col.find_field(name); f != nil {
-			if f.kind == .password {
-				continue
-			}
-			if f.hidden && !auth.is_admin {
-				continue
-			}
-		}
 		rec[name] = emsql_val_to_json(vals[i])
 	}
+	for _, mf := range multi_fields {
+		rec[mf] = json.array_val([]json.Value{})
+	}
+	_ = col
+	_ = auth
+	return rec
+}
+
+fn visible_multi_field_names(col *Collection, auth AuthContext) []str {
+	if !has_multi_fields(col) {
+		return nil
+	}
+	out := make([]str, 0)
 	for _, f := range col.fields {
 		if f.is_multi() && (!f.hidden || auth.is_admin) {
-			rec[f.name] = json.array_val([]json.Value{})
+			out = append(out, f.name)
 		}
 	}
-	return rec
+	return out
 }
 
 fn row_to_record_with_expands(
 	col *Collection,
 	base_cols []str,
+	base_multi []str,
 	row emsql.Row,
 	joined []JoinedExpand,
 	auth AuthContext,
 ) Record {
 	base_n := len(base_cols)
-	rec := slice_to_record(col, base_cols, row.values[:base_n], auth)
+	rec := slice_to_record(col, base_cols, row.values[:base_n], auth, base_multi)
 	if len(joined) == 0 {
 		return rec
 	}
@@ -768,7 +931,7 @@ fn row_to_record_with_expands(
 		if is_emsql_null(row.values[je.col_start]) {
 			continue
 		}
-		trec := slice_to_record(je.target_col, je.col_names, row.values[je.col_start:je.col_start + je.col_count], auth)
+		trec := slice_to_record(je.target_col, je.col_names, row.values[je.col_start:je.col_start + je.col_count], auth, nil)
 		if exp_map == nil {
 			exp_map = make(map[str]json.Value, len(joined))
 		}

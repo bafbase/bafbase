@@ -447,7 +447,7 @@ fn (p *Parser) parse_atom() (*ExprNode, error) {
 
 type SqlCompileCtx struct {
 	col        *Collection
-	schemas    map[str]*Collection
+	store      *SchemaStore
 	auth       AuthContext
 	body       map[str]json.Value
 	base_alias str
@@ -569,8 +569,8 @@ fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
 		if f.is_multi() {
 			return ResolvedField{}, bad_request("invalid_filter", "dot traversal across multi-relation '" + seg + "' is not supported yet")
 		}
-		target_col, ok := c.schemas[f.target]
-		if !ok {
+		target_col := c.store.get(f.target)
+		if target_col == nil {
 			return ResolvedField{}, bad_request("invalid_filter", "relation target not found: " + f.target)
 		}
 		if join_key == "" {
@@ -640,14 +640,44 @@ fn (c *SqlCompileCtx) compile_node(n *ExprNode) (str, error) {
 	switch n.kind {
 	case .or_op:
 		l := try c.compile_node(n.left)
+		if l == "TRUE" {
+			return "TRUE", nil
+		}
 		r := try c.compile_node(n.right)
+		if r == "TRUE" {
+			return "TRUE", nil
+		}
+		if l == "FALSE" {
+			return r, nil
+		}
+		if r == "FALSE" {
+			return l, nil
+		}
 		return "(" + l + " OR " + r + ")", nil
 	case .and_op:
 		l := try c.compile_node(n.left)
+		if l == "FALSE" {
+			return "FALSE", nil
+		}
 		r := try c.compile_node(n.right)
+		if r == "FALSE" {
+			return "FALSE", nil
+		}
+		if l == "TRUE" {
+			return r, nil
+		}
+		if r == "TRUE" {
+			return l, nil
+		}
 		return "(" + l + " AND " + r + ")", nil
 	case .not_op:
 		inner := try c.compile_node(n.left)
+		if inner == "TRUE" {
+			return "FALSE", nil
+		}
+		if inner == "FALSE" {
+			return "TRUE", nil
+		}
 		return "(NOT (" + inner + "))", nil
 	case .literal:
 		if n.lit_val.kind == .bool {
@@ -698,7 +728,40 @@ fn (c *SqlCompileCtx) compile_scalar_operand(n *ExprNode, target_field *Field, t
 	}
 }
 
+fn (c *SqlCompileCtx) is_empty_string_const(n *ExprNode) bool {
+	switch n.kind {
+	case .literal:
+		return n.lit_val.kind == .string && n.lit_val.s == ""
+	case .ctx_ref:
+		v, ok := c.resolve_ctx(n.ident)
+		if !ok || v == nil {
+			return false
+		}
+		switch type s := v {
+		case str:
+			return s == ""
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+fn is_nonempty_id_column(col_name str, f *Field) bool {
+	return col_name == "id" || (f != nil && f.kind == .relation)
+}
+
 fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
+	// Constant-fold comparisons with no field_ref (e.g. @auth.id != '' or @auth.id = '')
+	if n.left.kind != .field_ref && n.right.kind != .field_ref && n.cmp_op != .in_op {
+		ok := try eval_expr_in_memory(n, nil, c.auth, c.body)
+		if ok {
+			return "TRUE", nil
+		}
+		return "FALSE", nil
+	}
+
 	// Case 1: 'value' in multi_field
 	if n.cmp_op == .in_op && n.right.kind == .field_ref {
 		rf := try c.resolve_field_path(n.right.ident)
@@ -808,6 +871,10 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		rf := try c.resolve_field_path(n.left.ident)
 		lf = rf.field
 		lcol = rf.col_name
+		// id and single-relation columns never store "" (empty relations are SQL NULL).
+		if n.cmp_op == .eq && is_nonempty_id_column(lcol, lf) && c.is_empty_string_const(n.right) {
+			return "FALSE", nil
+		}
 	}
 	var rf_field *Field
 	rcol := ""
@@ -815,6 +882,9 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		rf := try c.resolve_field_path(n.right.ident)
 		rf_field = rf.field
 		rcol = rf.col_name
+		if n.cmp_op == .eq && is_nonempty_id_column(rcol, rf_field) && c.is_empty_string_const(n.left) {
+			return "FALSE", nil
+		}
 	}
 
 	lhs, l_null, lerr := c.compile_scalar_operand(n.left, rf_field, rcol)
@@ -897,7 +967,7 @@ fn compile_filter_expr(
 	node := try store.parse_expr_cached(expr)
 	ctx := SqlCompileCtx{
 		col: col,
-		schemas: store.snapshot(),
+		store: store,
 		auth: auth,
 		body: body,
 		base_alias: base_alias,

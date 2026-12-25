@@ -73,6 +73,18 @@ fn (h *HookRegistry) run_before(m map[str][]BeforeHook, ev *RecordEvent) error {
 	return nil
 }
 
+fn (h *HookRegistry) has_after(m map[str][]AfterHook, col str) bool {
+	h.mu.lock()
+	defer h.mu.unlock()
+	if wild, ok := m["*"]; ok && len(wild) > 0 {
+		return true
+	}
+	if exact, ok := m[col]; ok && len(exact) > 0 {
+		return true
+	}
+	return false
+}
+
 fn (h *HookRegistry) run_after(m map[str][]AfterHook, ev *RecordEvent) void {
 	h.mu.lock()
 	var list []AfterHook

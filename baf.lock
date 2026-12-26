@@ -3,6 +3,6 @@ version = 1
 
 [[package]]
 name = "github.com/twharmon/emsql"
-revision = "v0.0.8"
-commit = "a0918cf4a3f9803512d738be35e2aae855542e0d"
+revision = "v0.0.9"
+commit = "48e7aa6090fb8923ca0b1ff37b7b62c6802e850a"
 direct = true

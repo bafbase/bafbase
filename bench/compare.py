@@ -727,13 +727,13 @@ record_apis: [
         return f"/api/records/v1/posts/{urllib.parse.quote(rec_id, safe='')}"
 
     def endpoint_list_filtered(self) -> str:
-        return "/api/records/v1/posts?limit=30&filter[published][$eq]=1&filter[views][$gte]=5000&order=-views"
+        return "/api/records/v1/posts?limit=30&count=true&filter[published][$eq]=1&filter[views][$gte]=5000&order=-views"
 
     def endpoint_list_expand(self) -> str:
-        return "/api/records/v1/posts?limit=30&filter[published][$eq]=1&order=-views&expand=author"
+        return "/api/records/v1/posts?limit=30&count=true&filter[published][$eq]=1&order=-views&expand=author"
 
     def endpoint_list_auth_rule(self) -> str:
-        return "/api/records/v1/posts?limit=30&order=-views"
+        return "/api/records/v1/posts?limit=30&count=true&order=-views"
 
     def endpoint_create(self) -> str:
         return "/api/records/v1/posts"

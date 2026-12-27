@@ -2,4 +2,4 @@ name = "github.com/bafbase/bafbase"
 baf = "0.0.26"
 
 [dependencies]
-"github.com/twharmon/emsql" = "v0.0.9"
+"github.com/twharmon/emsql" = "v0.0.11"

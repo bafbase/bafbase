@@ -57,11 +57,13 @@ bafbase admin upsert admin@example.com supersecret123 --dir ./bb_data
 When you run `bafbase serve` inside an app directory, it automatically checks for:
 
 - **`./schema.json`** — creates any missing collections idempotently on boot (resolving relation dependencies automatically).
+- **`./bb_migrations/`** — runs [migrations](../collections-and-rules/#migrations) that have not run yet, and gets a file for every schema change in the Admin UI.
 - **`./public/`** — serves your static SPA at `/` with SPA fallback.
 
 ```text
 my-app/
 ├── schema.json      # Auto-applied on startup
+├── bb_migrations/   # Optional: schema changes, to commit
 ├── public/          # Auto-served at /
 │   ├── index.html
 │   └── app.js
@@ -83,10 +85,13 @@ bafbase serve
 | --- | --- | --- |
 | `bafbase serve` | *(default)* | Start HTTP & WebSocket server |
 | `bafbase admin upsert <email> <pass>` | — | Create or update an admin account locally |
+| `bafbase migrate <command>` | — | Run, undo, list or write [migrations](../collections-and-rules/#migrations) |
 | `bafbase version` | — | Print BafBase version |
 | `--addr <host:port>` | `127.0.0.1:8090` | HTTP listen address |
 | `--dir <path>` | `./bb_data` | Data directory (`data.emsql`, `logs.emsql`, `storage/`, `backups/`, `certs/`) |
 | `--schema <path>` | `./schema.json` *(if present)* | Schema JSON file to apply on startup |
+| `--migrations <dir>` | `./bb_migrations` *(if present)* | Folder of migration files |
+| `--no-automigrate` | `false` | Do not write changes in the Admin UI to the migrations folder |
 | `--public <dir>` | `./public` *(if present)* | Static frontend directory served at `/` |
 | `--dev-ui <dir>` | *(embedded)* | Serve Admin UI files from disk instead of embedded bundle |
 | `--tls-hosts <h1,h2>` | *(none)* | Comma-separated hostnames for Let's Encrypt Auto-TLS (`:80`/`:443`) |

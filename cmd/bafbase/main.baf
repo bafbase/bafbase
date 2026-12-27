@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"task"
 )
@@ -40,18 +41,95 @@ fn run_admin_cmd(args []str) error {
 	return nil
 }
 
+fn run_migrate_cmd(args []str) error {
+	usage := "usage: bafbase migrate up | down [count] | status | create <name> | collections | history-sync  [--dir <dir>] [--migrations <dir>]"
+	dir := "./bb_data"
+	migrations := "./bb_migrations"
+	words := []str{}
+	for i := 1; i < len(args); i++ {
+		if args[i] == "--dir" && i + 1 < len(args) {
+			i++
+			dir = args[i]
+		} else if args[i] == "--migrations" && i + 1 < len(args) {
+			i++
+			migrations = args[i]
+		} else {
+			words = append(words, args[i])
+		}
+	}
+	if len(words) == 0 {
+		return errors.new(usage)
+	}
+	app := try bafbase.open_with(bafbase.Options{data_dir: dir, migrations_dir: migrations})
+	defer app.close()
+	switch words[0] {
+	case "up":
+		ran, err := app.migrate_up()
+		for _, name := range ran {
+			fmt.printf("applied %s\n", name)
+		}
+		if err == nil && len(ran) == 0 {
+			fmt.println("nothing to apply")
+		}
+		return err
+	case "down":
+		count := 1
+		if len(words) > 1 {
+			count = strconv.atoi(words[1]) catch {
+				return errors.new(usage)
+			}
+		}
+		undone, err := app.migrate_down(count)
+		for _, name := range undone {
+			fmt.printf("undid %s\n", name)
+		}
+		return err
+	case "status":
+		for _, m := range try app.migration_status() {
+			state := "pending"
+			if m.applied {
+				state = "applied " + m.applied_at
+			}
+			if m.missing {
+				state += " (file is gone)"
+			}
+			fmt.printf("%s  %s\n", m.name, state)
+		}
+		return nil
+	case "create":
+		if len(words) < 2 {
+			return errors.new(usage)
+		}
+		fmt.printf("created %s\n", try app.create_migration(strings.join(words[1:], "_")))
+		return nil
+	case "collections":
+		fmt.printf("created %s\n", try app.snapshot_migration())
+		return nil
+	case "history-sync":
+		for _, name := range try app.sync_migration_history() {
+			fmt.printf("forgot %s\n", name)
+		}
+		return nil
+	default:
+		return errors.new(usage)
+	}
+}
+
 fn print_usage() void {
 	fmt.print(`bafbase — single-binary Backend-as-a-Service written in Baf
 
 Usage:
   bafbase serve [flags]
   bafbase admin upsert <email> <password> [--dir <dir>]
+  bafbase migrate up | down [count] | status | create <name> | collections | history-sync
   bafbase version
 
 Serve flags:
   --addr <host:port>      HTTP listen address (default: 127.0.0.1:8090)
   --dir <path>            Data directory (default: ./bb_data)
   --schema <path>         Schema JSON file (default: ./schema.json if present)
+  --migrations <dir>      Folder of migration files (default: ./bb_migrations if present)
+  --no-automigrate        Do not write changes in the Admin UI to the migrations folder
   --public <dir>          Static frontend directory (default: ./public if present)
   --dev-ui <dir>          Serve Admin UI from disk instead of embedded assets
   --tls-hosts <h1,h2>     Enable automatic Let's Encrypt TLS on :80/:443
@@ -72,6 +150,8 @@ fn main() error {
 			return nil
 		case "admin":
 			return run_admin_cmd(args[1:])
+		case "migrate":
+			return run_migrate_cmd(args[1:])
 		default:
 		}
 	}
@@ -86,6 +166,8 @@ fn main() error {
 	tls_hosts := ""
 	tls_email := ""
 	no_ratelimit := false
+	migrations := "./bb_migrations"
+	no_automigrate := false
 
 	for i := 1; i < len(args); i++ {
 		switch args[i] {
@@ -128,6 +210,13 @@ fn main() error {
 				i++
 				tls_email = args[i]
 			}
+		case "--migrations":
+			if i + 1 < len(args) {
+				i++
+				migrations = args[i]
+			}
+		case "--no-automigrate":
+			no_automigrate = true
 		case "--no-ratelimit":
 			no_ratelimit = true
 		default:
@@ -145,8 +234,15 @@ fn main() error {
 	app := try bafbase.open_with(bafbase.Options{
 		data_dir: dir,
 		disable_ratelimit: no_ratelimit,
+		migrations_dir: migrations,
+		disable_automigrate: no_automigrate,
+		version: bafbase_version,
 	})
 	defer app.close()
+
+	for _, name := range try app.migrate_up() {
+		fmt.printf("Applied migration %s\n", name)
+	}
 
 	if schema_path != "" {
 		created := try app.apply_schema_file(schema_path)

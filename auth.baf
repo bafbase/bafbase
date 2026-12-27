@@ -34,7 +34,8 @@ pub type AdminUser struct {
 }
 
 pub type AuthResult struct {
-	pub access_token  str
+	pub access_token str
+	@json.omit_empty()
 	pub refresh_token str
 	pub expires_at    str
 	@json.omit_empty()
@@ -70,6 +71,9 @@ type JwtClaims struct {
 	pub sid str
 	pub iat i64
 	pub exp i64
+	// What the token is for, if not for signing in. "file" tokens only open files.
+	@json.omit_empty()
+	pub use str
 }
 
 fn sha256_hex(s str) str {
@@ -366,47 +370,25 @@ pub fn (a *App) login_admin(email str, password str, ua str, ip str) (AuthResult
 // --- Auth Collection Login / Register ---
 
 pub fn (a *App) login_auth_record(col_name str, email str, password str, ua str, ip str) (AuthResult, error) {
-	col := try a.get_collection(col_name)
-	if col.kind != .auth {
-		return AuthResult{}, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
-	}
-	norm_email := strings.to_lower(strings.trim_space(email))
-	sel_cols := select_columns_for_collection(col)
-	sel_cols = append(sel_cols, "password_hash")
+	return a.login_with_password(col_name, email, password, "", ua, ip)
+}
 
-	var found Record
-	var pw_hash str
-	has_row := false
-
-	err := a.db.read(tx => {
-		q := "SELECT " + strings.join(sel_cols, ", ") + " FROM " + col.name + " WHERE email = $1 LIMIT 1"
-		try for row := range tx.query(q, norm_email) {
+// Like login_auth_record. mfa_id is from an earlier sign-in with another method, or "".
+pub fn (a *App) login_with_password(col_name str, email str, password str, mfa_id str, ua str, ip str) (AuthResult, error) {
+	col := try a.get_auth_collection(col_name)
+	record_id := ""
+	pw_hash := ""
+	try translate_db_error(a.db.read(tx => {
+		try for row := range tx.query("SELECT id, password_hash FROM " + col.name + " WHERE email = $1 LIMIT 1", strings.to_lower(strings.trim_space(email))) {
+			record_id = try row.get<str>("id")
 			pw_hash = try row.get<str>("password_hash")
-			found = row_to_record(col, row, AuthContext{collection: col.name})
-			has_row = true
-		}
-		if has_row {
-			try hydrate_multi_fields(tx, col, []Record{found}, AuthContext{collection: col.name})
 		}
 		return nil
-	})
-	if err != nil {
-		return AuthResult{}, translate_db_error(err)
-	}
-	if !has_row || !verify_password_hash(pw_hash, password) {
+	}))
+	if record_id == "" || !verify_password_hash(pw_hash, password) {
 		return AuthResult{}, unauthorized("invalid email or password")
 	}
-	rid := found["id"].s
-	access_tok, refresh_tok, exp, err := a.issue_session_tokens(col.name, rid, false, ua, ip)
-	if err != nil {
-		return AuthResult{}, err
-	}
-	return AuthResult{
-		access_token: access_tok,
-		refresh_token: refresh_tok,
-		expires_at: time.format_rfc3339(exp),
-		record: found,
-	}, nil
+	return a.finish_sign_in(col, record_id, SignIn{method: "password", mfa_id: mfa_id, user_agent: ua, ip: ip})
 }
 
 // --- Session Refresh & Revocation ---
@@ -476,8 +458,9 @@ pub fn (a *App) refresh_session(refresh_token str, ua str, ip str) (AuthResult, 
 		adm := try a.get_admin_by_id(record_id)
 		res.admin = adm
 	} else {
+		// Not the view rule, but hidden fields stay hidden.
 		rec := try a.get_record(col_name, record_id, admin_auth(), nil, nil)
-		res.record = rec
+		res.record = filter_hidden_record(try a.get_collection(col_name), rec)
 	}
 	return res, nil
 }
@@ -674,8 +657,14 @@ pub fn (ctx AuthContext) allows_scope(col_name str, action str) bool {
 	return false
 }
 
-// Resolves AuthContext from Bearer token, X-API-Key header, or HttpOnly cookie.
 fn (a *App) resolve_auth_from_request(r *http.ServerRequest) (AuthContext, error) {
+	auth := try a.auth_from_credentials(r)
+	auth.ip = a.client_ip(r)
+	return auth, nil
+}
+
+// Resolves AuthContext from Bearer token, X-API-Key header, or HttpOnly cookie.
+fn (a *App) auth_from_credentials(r *http.ServerRequest) (AuthContext, error) {
 	// 1. Authorization: Bearer <token>
 	auth_hdr := strings.trim_space(r.header.get("Authorization"))
 	if len(auth_hdr) > 7 && strings.equal_fold(auth_hdr[:7], "Bearer ") {
@@ -724,12 +713,36 @@ fn verify_cookie_csrf(r *http.ServerRequest) error {
 }
 
 fn (a *App) auth_context_from_jwt(tok str) (AuthContext, error) {
+	return a.auth_context_from_token(tok, "")
+}
+
+// Accepts only tokens that were made for this use, so that a file token from a URL does not open
+// the rest of the API.
+fn (a *App) auth_context_from_token(tok str, use str) (AuthContext, error) {
 	claims := try a.verify_access_token(tok)
+	if claims.use != use {
+		return AuthContext{}, unauthorized("this token is not valid here")
+	}
+	// Signing out, a new password and revoking a session end its access tokens too.
+	alive := false
+	err := a.db.read(tx => {
+		try for _ := range tx.query("SELECT 1 AS ok FROM _sessions WHERE id = $1 AND collection = $2 AND record_id = $3", claims.sid, claims.col, claims.sub) {
+			alive = true
+		}
+		return nil
+	})
+	if err != nil {
+		return AuthContext{}, translate_db_error(err)
+	}
+	if !alive {
+		return AuthContext{}, unauthorized("session has ended")
+	}
 	if claims.adm {
 		return AuthContext{
 			is_admin: true,
 			collection: "_admins",
 			record_id: claims.sub,
+			session_id: claims.sid,
 		}, nil
 	}
 	// Load user record so @auth.<field> works in access rules
@@ -741,16 +754,22 @@ fn (a *App) auth_context_from_jwt(tok str) (AuthContext, error) {
 		collection: claims.col,
 		record_id: claims.sub,
 		record: rec,
+		session_id: claims.sid,
 	}, nil
 }
 
-fn set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult, access_ttl i64, refresh_ttl i64) void {
-	secure := r.header.get("X-Forwarded-Proto") == "https"
+fn (a *App) set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult) void {
+	if res.admin != nil {
+		note_actor(w, AuthContext{is_admin: true, collection: "_admins", record_id: res.admin.id})
+	} else if res.record != nil {
+		note_actor(w, AuthContext{collection: r.path_value("col"), record_id: res.record["id"].s})
+	}
+	secure := a.uses_tls || r.header.get("X-Forwarded-Proto") == "https"
 	_ = http.set_cookie(w, &http.Cookie{
 		name: access_cookie_name,
 		value: res.access_token,
 		path: "/",
-		max_age: access_ttl,
+		max_age: a.access_ttl_sec,
 		http_only: true,
 		secure: secure,
 		same_site: .lax,
@@ -759,7 +778,7 @@ fn set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult
 		name: refresh_cookie_name,
 		value: res.refresh_token,
 		path: "/api/v1/auth",
-		max_age: refresh_ttl,
+		max_age: a.refresh_ttl_sec,
 		http_only: true,
 		secure: secure,
 		same_site: .lax,
@@ -785,17 +804,40 @@ fn clear_auth_cookies(w http.ResponseWriter) void {
 	})
 }
 
-fn client_ip_from_request(r *http.ServerRequest) str {
-	if xff := strings.trim_space(r.header.get("X-Forwarded-For")); xff != "" {
-		first, _, _ := strings.cut(xff, ",")
-		return strings.trim_space(first)
+// The address without the port, for both IPv4 and IPv6.
+fn host_of_address(addr str) str {
+	if strings.has_prefix(addr, "[") {
+		host, _, _ := strings.cut(addr[1:], "]")
+		return host
+	}
+	if strings.index(addr, ":") == strings.last_index(addr, ":") {
+		host, _, _ := strings.cut(addr, ":")
+		return host
+	}
+	return addr
+}
+
+// Any client can send X-Forwarded-For, so headers only count if the settings name them. That is
+// right when a reverse proxy sets them.
+fn (a *App) client_ip(r *http.ServerRequest) str {
+	proxy := a.get_settings().trusted_proxy
+	for _, name := range proxy.headers {
+		value := strings.trim_space(r.header.get(name))
+		if value == "" {
+			continue
+		}
+		ips := strings.split(value, ",")
+		ip := ips[len(ips) - 1]
+		if proxy.use_leftmost_ip {
+			ip = ips[0]
+		}
+		ip = strings.trim_space(ip)
+		if ip != "" && len(ip) <= 64 {
+			return ip
+		}
 	}
 	if r.remote_addr != "" {
-		host, _, has_colon := strings.cut(r.remote_addr, ":")
-		if has_colon && host != "" {
-			return host
-		}
-		return r.remote_addr
+		return host_of_address(r.remote_addr)
 	}
 	return "127.0.0.1"
 }

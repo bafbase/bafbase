@@ -1,0 +1,366 @@
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/websocket"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+fn audit_actions(t *testing.T, app *App, f AuditFilter) str {
+	list := app.list_audit_logs(f) catch err {
+		fail_now(t, err.error())
+		return ""
+	}
+	out := []str{}
+	for _, e := range list {
+		out = append(out, e.actor_type + " " + e.action + " " + e.target)
+	}
+	return strings.join(out, "\n")
+}
+
+fn test_audit_log(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"users","kind":"auth","rules":{"list":"","view":"","create":"","update":"id = @auth.id"}}`, 201)
+	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"bad name"}`, 422)
+	made := call(t, app, admin, "POST", "/api/v1/c/users", `{"email":"a@b.co","password":"password1234"}`, 201)
+	id := made.obj["id"].s
+	_ = call(t, app, "", "POST", "/api/v1/auth/users/login", `{"email":"a@b.co","password":"wrong"}`, 401)
+	user := login(t, app, "users", "a@b.co", "password1234")
+	_ = call(t, app, user, "PATCH", "/api/v1/c/users/" + id, `{"password":"password5678","old_password":"password1234"}`, 200)
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"app_name":"Audited"}`, 200)
+
+	got := audit_actions(t, app, AuditFilter{})
+	for _, want := range []str{
+		"admin auth.setup",
+		"admin collections.create users",
+		"admin record.create " + id,
+		"guest auth.login_failed a@b.co",
+		"record auth.login a@b.co",
+		"admin settings.update",
+	} {
+		expect(t, strings.contains(got, want), "no entry '" + want + "' in:\n" + got)
+	}
+	expect(t, !strings.contains(got, "record record.update"), "changes by users are off by default")
+	expect(t, !strings.contains(got, "bad name"), "refused changes are no changes")
+
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"record_events":"all"}}`, 200)
+	expect(t, app.get_settings().app_name == "Audited" && app.get_settings().audit.enabled, "a PATCH changes only what it names")
+	user = login(t, app, "users", "a@b.co", "password5678")
+	_ = call(t, app, user, "PATCH", "/api/v1/c/users/" + id, `{"password":"password9999","old_password":"password5678"}`, 200)
+	raw := do_http_hdr(t, app, "GET", "/api/v1/admin/audit-logs?action=record.update&target=" + id, "", map[str]str{"Authorization": "Bearer " + admin})
+	expect(t, strings.contains(raw.body.string(), `"actor_type":"record"`) && strings.contains(raw.body.string(), `"password"`), "names of changed fields: " + raw.body.string())
+	expect(t, !strings.contains(raw.body.string(), "password9999"), "the audit log has a password")
+
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"exclude_collections":["users"]}}`, 200)
+	before := audit_actions(t, app, AuditFilter{collection: "users", action: "record"})
+	_ = call(t, app, admin, "PATCH", "/api/v1/c/users/" + id, `{"verified":true}`, 200)
+	expect(t, audit_actions(t, app, AuditFilter{collection: "users", action: "record"}) == before, "excluded collection")
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"enabled":false}}`, 200)
+	_ = call(t, app, admin, "DELETE", "/api/v1/admin/collections/users", "", 204)
+	expect(t, !strings.contains(audit_actions(t, app, AuditFilter{}), "collections.delete"), "turned off")
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"record_events":"some"}}`, 422)
+	_ = call(t, app, "", "GET", "/api/v1/admin/audit-logs", "", 401)
+}
+
+fn test_metrics(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	_ = call(t, app, "", "GET", "/api/v1/health", "", 200)
+	_ = call(t, app, "", "GET", "/api/v1/metrics", "", 403)
+	key := app.create_api_key("prometheus", []ApiKeyScope{{collection: "_metrics", actions: []str{"view"}}}, nil) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	text := do_http_hdr(t, app, "GET", "/api/v1/metrics", "", map[str]str{"X-API-Key": key.key}).body.string()
+	expect(t, strings.contains(text, `bafbase_http_requests_total{method="GET",status="200"} 1`), text)
+	expect(t, strings.contains(text, `bafbase_http_request_duration_seconds_bucket{le="+Inf"} 3`), text)
+	_ = call(t, app, admin, "GET", "/api/v1/metrics", "", 200)
+}
+
+fn test_webhook_delivery_log(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	_ = must_create(t, app, Collection{name: "notes", fields: []Field{{name: "text", kind: .text}}, rules: open_rules()})
+	err := task.scope(s => {
+		answer := 500
+		seen := 0
+		srv := try httptest.new_server(s, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			_ = r
+			seen++
+			w.write_header(answer)
+		}))
+		defer srv.close()
+		hook := try app.create_webhook(WebhookConfig{name: "n", url: srv.url, enabled: true})
+		_ = must_insert(t, app, "notes", `{"text":"x"}`)
+		failed := call(t, app, admin, "GET", "/api/v1/admin/webhook-deliveries?status=failed&webhook=" + hook.id, "", 200)
+		expect(t, len(failed.arr) == 1 && failed.arr[0].obj["attempts"].num == 3 && failed.arr[0].obj["response_status"].num == 500, "failed delivery is not in the log")
+		expect(t, seen == 3, "expected 3 attempts")
+
+		answer = 200
+		_ = call(t, app, admin, "POST", "/api/v1/admin/webhook-deliveries/" + failed.arr[0].obj["id"].s + "/redeliver", "", 202)
+		ok := call(t, app, admin, "GET", "/api/v1/admin/webhook-deliveries?status=ok", "", 200)
+		expect(t, len(ok.arr) == 1 && ok.arr[0].obj["payload"].s == failed.arr[0].obj["payload"].s, "redelivery")
+
+		// What was pending when the server stopped is sent when it starts.
+		app.webhooks.logs.write(tx => {
+			_ = try tx.exec("UPDATE _webhook_deliveries SET status = 'pending', finished_at = NULL")
+			return nil
+		}) catch err {
+			return err
+		}
+		app.webhooks.start(s)
+		for range 100 {
+			ok = call(t, app, admin, "GET", "/api/v1/admin/webhook-deliveries?status=ok", "", 200)
+			if len(ok.arr) == 2 {
+				break
+			}
+			try task.sleep(time.milliseconds(20))
+		}
+		expect(t, len(ok.arr) == 2, "pending deliveries were not sent")
+		s.cancel()
+		return nil
+	})
+	if err != nil && !strings.contains(err.error(), "cancel") {
+		fail_now(t, err.error())
+	}
+}
+
+fn test_scheduled_backups(t *testing.T) void {
+	app := open(t.temp_dir()) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	defer app.close()
+	s := app.get_settings()
+	s.backups = BackupSettings{cron: "not cron"}
+	_, bad := app.update_settings(s)
+	expect(t, bad != nil, "accepted a bad schedule")
+	s.backups = BackupSettings{cron: "0 3 * * *", max_keep: 2}
+	if _, err := app.update_settings(s); err != nil {
+		fail_now(t, err.error())
+	}
+	has_job := false
+	for _, job := range app.scheduler.list() {
+		has_job = has_job || (job.name == "_auto_backup" && job.schedule == "0 3 * * *")
+	}
+	expect(t, has_job, "no scheduled job")
+	if _, err := app.create_backup("mine"); err != nil {
+		fail_now(t, err.error())
+	}
+	for _, old := range []str{"auto_20200101T000000Z", "auto_20200102T000000Z"} {
+		if _, err := app.create_backup(old); err != nil {
+			fail_now(t, err.error())
+		}
+	}
+	app.scheduled_backup() catch err {
+		fail_now(t, err.error())
+	}
+	names := []str{}
+	for _, b := range app.list_backups() catch []BackupInfo{} {
+		names = append(names, b.name)
+	}
+	joined := strings.join(names, ",")
+	expect(t, len(names) == 3 && strings.contains(joined, "mine.zip") && !strings.contains(joined, "20200101"), "kept " + joined)
+
+	if _, err := app.create_admin("x@y.co", "password1234"); err != nil {
+		fail_now(t, err.error())
+	}
+	res := app.login_admin("x@y.co", "password1234", "", "") catch err {
+		fail_now(t, err.error())
+		return
+	}
+	part := do_http_hdr(t, app, "GET", "/api/v1/admin/backups/mine.zip", "", map[str]str{"Authorization": "Bearer " + res.access_token, "Range": "bytes=0-1"})
+	expect(t, part.status_code == 206 && part.body.string() == "PK", "range of a backup")
+}
+
+// --- Realtime ---
+
+type WsTest struct {
+	t    *testing.T
+	conn *websocket.Conn
+}
+
+fn (w WsTest) send(src str) void {
+	w.conn.write_text(src) catch err {
+		fail_now(w.t, err.error())
+	}
+}
+
+// Reads the next frame, which has to be of this kind.
+fn (w WsTest) next(kind str) WsServerFrame {
+	frame := read_ws_frame(w.t, w.conn)
+	if frame.kind != kind {
+		fail_now(w.t, "expected a " + kind + " frame, got " + frame.kind + " " + frame.code + " " + frame.message)
+	}
+	return frame
+}
+
+fn with_sockets(t *testing.T, app *App, body fn(fn() WsTest) void) void {
+	err := task.scope(s => {
+		srv := try httptest.new_server(s, app.handler())
+		defer srv.close()
+		body(() => {
+			conn := websocket.dial("ws" + srv.url[4:] + "/api/v1/ws") catch err {
+				fail_now(t, err.error())
+				return WsTest{}
+			}
+			return WsTest{t: t, conn: conn}
+		})
+		app.realtime.close_all()
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+}
+
+fn test_realtime_rules_use_the_database(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "people", fields: []Field{{name: "banned", kind: .bool}}, rules: open_rules()})
+	_ = must_create(t, app, Collection{
+		name: "posts",
+		fields: []Field{{name: "title", kind: .text}, {name: "author", kind: .relation, target: "people"}, {name: "secret", kind: .text, hidden: true}},
+		rules: Rules{list: rule("author.banned != true"), view: rule("author.banned != true")},
+	})
+	good := must_insert(t, app, "people", `{"banned":false}`)
+	banned := must_insert(t, app, "people", `{"banned":true}`)
+	with_sockets(t, app, dial => {
+		ws := dial()
+		ws.send(`{"type":"subscribe","id":"bad","collection":"posts","filter":"secret = 'x'"}`)
+		expect(t, ws.next("error").code == "invalid_filter", "a filter on a hidden field")
+		ws.send(`{"type":"subscribe","id":"s","collection":"posts","filter":"title != 'skip'"}`)
+		_ = ws.next("subscribed")
+		hidden := must_insert(t, app, "posts", `{"title":"hidden","author":"` + banned + `"}`)
+		_ = must_insert(t, app, "posts", `{"title":"skip","author":"` + good + `"}`)
+		id := must_insert(t, app, "posts", `{"title":"shown","author":"` + good + `","secret":"hunter2"}`)
+		ev := ws.next("event")
+		_, has_secret := ev.record["secret"]
+		expect(t, ev.record["title"].s == "shown" && !has_secret, "got " + ev.record["title"].s)
+		app.delete_record("posts", hidden, admin_auth()) catch err {
+			fail_now(t, err.error())
+		}
+		app.delete_record("posts", id, admin_auth()) catch err {
+			fail_now(t, err.error())
+		}
+		ev = ws.next("event")
+		expect(t, ev.action == "delete" && ev.record["id"].s == id, "deletes follow the rules too")
+	})
+}
+
+fn test_realtime_replay(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "open", fields: []Field{{name: "n", kind: .int}}, rules: open_rules()})
+	_ = must_create(t, app, Collection{name: "ruled", fields: []Field{{name: "n", kind: .int}}, rules: Rules{list: rule("n > 0"), view: rule("n > 0")}})
+	with_sockets(t, app, dial => {
+		ws := dial()
+		ws.send(`{"type":"subscribe","id":"s","collection":"open"}`)
+		since := ws.next("subscribed").cursor
+		ws.conn.close(websocket.status_normal_closure, "") catch {}
+		a := must_insert(t, app, "open", `{"n":1}`)
+		_ = call(t, app, "", "PATCH", "/api/v1/c/open/" + a, `{"n":2}`, 200)
+		b := must_insert(t, app, "open", `{"n":3}`)
+		_ = call(t, app, "", "DELETE", "/api/v1/c/open/" + b, "", 204)
+
+		ws = dial()
+		ws.send(`{"type":"subscribe","id":"s","collection":"open","since":"` + since + `"}`)
+		ev := ws.next("event")
+		expect(t, ev.action == "create" && ev.record["n"].num == 2, "one event for a record, with its last state")
+		cursor := ws.next("subscribed").cursor
+		_ = call(t, app, "", "DELETE", "/api/v1/c/open/" + a, "", 204)
+		live := ws.next("event")
+		expect(t, live.action == "delete" && live.cursor != cursor, "live events go on")
+		ws.send(`{"type":"subscribe","id":"s2","collection":"open","since":"` + cursor + `"}`)
+		expect(t, ws.next("event").action == "delete", "deletes are replayed if everyone can see the records")
+		_ = ws.next("subscribed")
+
+		// Old servers and unknown cursors need a reload.
+		for _, bad := range []str{"nonsense", "abcd1234-1", since + "9999"} {
+			ws.send(`{"type":"subscribe","id":"s3","collection":"open","since":"` + bad + `"}`)
+			_ = ws.next("resync")
+			_ = ws.next("subscribed")
+		}
+
+		// The rules cannot say who may know of a deleted record.
+		c := must_insert(t, app, "ruled", `{"n":1}`)
+		ws.send(`{"type":"subscribe","id":"s4","collection":"ruled"}`)
+		cursor = ws.next("subscribed").cursor
+		app.delete_record("ruled", c, admin_auth()) catch err {
+			fail_now(t, err.error())
+		}
+		_ = ws.next("event")
+		_ = must_insert(t, app, "ruled", `{"n":-1}`)
+		ws.send(`{"type":"subscribe","id":"s5","collection":"ruled","since":"` + cursor + `"}`)
+		_ = ws.next("resync")
+	})
+}
+
+fn test_channels_and_presence(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "users", kind: .auth, rules: open_rules()})
+	id := must_insert(t, app, "users", `{"email":"a@b.co","password":"password1234"}`)
+	token := login(t, app, "users", "a@b.co", "password1234")
+	with_sockets(t, app, dial => {
+		ann := dial()
+		ann.send(`{"type":"join","id":"1","channel":"room"}`)
+		expect(t, ann.next("error").code == "forbidden", "channels are closed by default")
+		s := app.get_settings()
+		s.channels = []ChannelRule{
+			{pattern: "user/*", join: rule("@channel = @auth.id"), publish: rule("")},
+			{pattern: "news", join: rule("")},
+			{pattern: "room*", join: rule(""), publish: rule("@auth.id != ''")},
+		}
+		if _, err := app.update_settings(s); err != nil {
+			fail_now(t, err.error())
+		}
+		ann.send(`{"type":"auth","token":"` + token + `"}`)
+		_ = ann.next("authenticated")
+		ann.send(`{"type":"join","id":"1","channel":"room1","presence":{"name":"Ann"}}`)
+		expect(t, len(ann.next("joined").members) == 1, "members")
+
+		bob := dial()
+		bob.send(`{"type":"broadcast","id":"b","channel":"room1","event":"hi","payload":1}`)
+		expect(t, bob.next("error").code == "forbidden", "only members can send")
+		bob.send(`{"type":"join","channel":"room1"}`)
+		members := bob.next("joined").members
+		expect(t, len(members) == 2, "Bob sees Ann")
+		came := ann.next("presence")
+		expect(t, came.action == "join" && came.member.record_id == "", "Ann sees a guest come")
+		bob.send(`{"type":"broadcast","id":"b","channel":"room1","event":"hi","payload":1}`)
+		expect(t, bob.next("error").code == "forbidden", "guests cannot send here")
+
+		ann.send(`{"type":"broadcast","id":"m","channel":"room1","event":"hi","payload":{"x":1}}`)
+		_ = ann.next("sent")
+		got := bob.next("broadcast")
+		expect(t, got.event == "hi" && got.payload.obj["x"].num == 1 && got.member.record_id == id, "message says who sent it")
+		app.broadcast("room1", "server", json.string_val("hello"))
+		expect(t, bob.next("broadcast").event == "server" && ann.next("broadcast").event == "server", "messages from the server")
+
+		ann.send(`{"type":"join","channel":"news"}`)
+		_ = ann.next("joined")
+		ann.send(`{"type":"broadcast","channel":"news","event":"x"}`)
+		expect(t, ann.next("error").code == "forbidden", "no publish rule means admins only")
+
+		bob.conn.close(websocket.status_normal_closure, "") catch {}
+		expect(t, ann.next("presence").action == "leave", "Ann sees Bob go")
+		// Signing out takes Ann out of channels for users.
+		s.channels = []ChannelRule{{pattern: "room*", join: rule("@auth.id != ''"), publish: rule("")}}
+		if _, err := app.update_settings(s); err != nil {
+			fail_now(t, err.error())
+		}
+		ann.send(`{"type":"auth","token":""}`)
+	})
+	s := app.get_settings()
+	s.channels = []ChannelRule{{pattern: "x", join: rule("title = 'x'")}}
+	_, err := app.update_settings(s)
+	expect(t, err != nil, "channel rules have no record")
+}

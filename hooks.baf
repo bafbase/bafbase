@@ -12,6 +12,8 @@ pub type RecordEvent struct {
 	pub record     Record
 	pub old_record Record
 	pub auth       AuthContext
+	// Realtime subscriptions by client, for deletes.
+	live_targets   map[str][]str
 }
 
 pub type BeforeHook = fn(*RecordEvent) error
@@ -145,6 +147,7 @@ fn (a *App) emit_after_event(ev *RecordEvent) void {
 		a.hooks.run_after(a.hooks.after_delete, ev)
 	default:
 	}
+	a.audit_record_event(ev)
 	if a.webhooks != nil {
 		a.webhooks.enqueue(ev)
 	}

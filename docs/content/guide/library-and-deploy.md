@@ -41,8 +41,10 @@ fn main() error {
 ### Lifecycle Hooks & Cron
 
 - Record hooks: `on_before_create`, `on_after_create`, `on_before_update`, `on_after_update`, `on_before_delete`, `on_after_delete`
-- Auth hooks: `on_before_auth`, `on_after_auth`
-- Cron jobs: `app.cron().add("0 3 * * *", fn() { ... })`
+- Cron jobs: `app.cron("cleanup", "0 3 * * *", () error => { ... })`, in UTC
+- Migrations: `app.migration("1767225600_add_slug", up, down)`, where both are functions that take a `*bafbase.SchemaTx`; run them with `app.migrate_up()`
+- Realtime: `app.broadcast(channel, event, payload)`
+- Audit log: `app.audit(ev.auth, bafbase.AuditLog{action: "order.refund", target: id})`
 
 ## Deploying to a Linux VPS
 
@@ -56,6 +58,17 @@ bafbase serve \
   --tls-hosts myapp.example.com \
   --tls-email ops@example.com
 ```
+
+### Behind a Reverse Proxy
+
+If you do use a proxy, tell BafBase which header has the address of the client. Otherwise all clients share the address of the proxy, and its rate limit. The header is only used if you set it, because clients could send it themselves:
+
+```json
+PATCH /api/v1/admin/settings
+{ "trusted_proxy": { "headers": ["X-Forwarded-For"] } }
+```
+
+Set `app_url` to the public address too. Emails, OAuth callbacks and passkeys depend on it. Have the proxy send `X-Forwarded-Proto`, so that cookies are `Secure`.
 
 ### Hardened `systemd` Unit
 
@@ -99,4 +112,48 @@ BafBase handles `SIGTERM` gracefully (draining HTTP connections and flushing `em
 
 ### Online Backups & Restore
 
-Create consistent online `.zip` snapshots (containing `data.emsql` via `emsql.backup()` plus `storage/`) from the Admin UI or `POST /api/v1/admin/backups`, and restore from a backup archive anytime without manual file copying.
+Create consistent online `.zip` snapshots (containing `data.emsql` via `emsql.backup()` plus `storage/`) from the Admin UI or `POST /api/v1/admin/backups`, and restore from a backup archive anytime without manual file copying. Downloads support `Range`, so a broken one can go on where it stopped.
+
+To make them on a schedule, set a cron expression (UTC) and how many to keep. Backups made by hand are never deleted:
+
+```json
+PATCH /api/v1/admin/settings
+{ "backups": { "cron": "0 3 * * *", "max_keep": 7 } }
+```
+
+They are in `backups/` of the data directory, on the same disk as the data. Copy them elsewhere, for example with `rsync`, since there is no upload to S3 yet.
+
+## Audit Log
+
+BafBase logs who changed collections, settings, API keys and the like, who signed in or failed to, and changes to records by admins, API keys and the server itself. Entries have the names of changed fields, but not their values. They are in `logs.emsql`, in the Admin UI, and at `/api/v1/admin/audit-logs`.
+
+```json
+PATCH /api/v1/admin/settings
+{
+  "audit": {
+    "enabled": true,
+    "record_events": "all",
+    "auth_events": true,
+    "exclude_collections": ["page_views"],
+    "retention_days": 90
+  }
+}
+```
+
+`record_events` is `none`, `admin` (default) or `all`, which includes changes by users.
+
+## Webhook Deliveries
+
+Every delivery is logged for as long as request logs, with its status and the answer. A delivery that fails is tried 3 times. After that you can send it again from the Admin UI. Those still waiting when the server stops are sent after the next start. A receiver can get one twice, so check the `X-BafBase-Delivery` header if that matters.
+
+## Metrics
+
+`GET /api/v1/metrics` has request counts and times, realtime connections, webhook results, backups and database sizes for Prometheus. Create an API key with the scope `_metrics` and the action `view`:
+
+```yaml
+scrape_configs:
+  - job_name: bafbase
+    metrics_path: /api/v1/metrics
+    authorization: { credentials: bb_... }
+    static_configs: [{ targets: ["127.0.0.1:8090"] }]
+```

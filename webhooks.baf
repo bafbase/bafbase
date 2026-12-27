@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"github.com/twharmon/emsql"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"task"
@@ -27,9 +28,27 @@ pub type WebhookConfig struct {
 }
 
 type WebhookDelivery struct {
+	id      str
 	webhook WebhookConfig
 	payload []u8
 	event   str
+}
+
+// WebhookDeliveryLog says how the delivery of an event went. Pending ones survive a restart.
+pub type WebhookDeliveryLog struct {
+	pub id         str
+	pub webhook_id str
+	pub event      str
+	pub payload    str
+	pub status     str // "pending", "ok" or "failed"
+	pub attempts   i64
+	@json.omit_empty()
+	pub response_status i64
+	@json.omit_empty()
+	pub error      str
+	pub created_at str
+	@json.omit_empty()
+	pub finished_at str
 }
 
 type WebhookBody struct {
@@ -47,6 +66,10 @@ pub type WebhookDispatcher struct {
 	client      http.Client
 	async_on    bool
 	max_retries i64
+	logs        *emsql.DB
+	metrics     *Metrics
+	// Deliveries that are in the queue or being sent.
+	in_flight   map[str]bool
 }
 
 fn new_webhook_dispatcher() *WebhookDispatcher {
@@ -55,6 +78,7 @@ fn new_webhook_dispatcher() *WebhookDispatcher {
 		queue: task.channel<WebhookDelivery>(256),
 		client: http.Client{timeout: time.seconds(10)},
 		max_retries: 3,
+		in_flight: map[str]bool{},
 	}
 }
 
@@ -91,6 +115,7 @@ fn (d *WebhookDispatcher) start(s task.Scope) void {
 	d.mu.lock()
 	d.async_on = true
 	d.mu.unlock()
+	d.queue_pending()
 
 	s.spawn(() error => {
 		for !task.canceled() {
@@ -151,13 +176,103 @@ fn (d *WebhookDispatcher) enqueue(ev *RecordEvent) void {
 	event_name := ev.collection + "." + ev.action
 
 	for _, w := range matching {
-		deliv := WebhookDelivery{webhook: w, payload: payload, event: event_name}
-		if is_async {
-			_, _ = d.queue.try_send(deliv)
-		} else {
-			d.deliver_with_retries(deliv)
-		}
+		d.dispatch(WebhookDelivery{id: uuid.new_v7().string(), webhook: w, payload: payload, event: event_name}, is_async)
 	}
+}
+
+// Logs a delivery as pending, and then sends it, or queues it if there is a worker.
+fn (d *WebhookDispatcher) dispatch(deliv WebhookDelivery, is_async bool) void {
+	d.logs.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _webhook_deliveries (id, webhook_id, event, payload, status, attempts, response_status, error, created_at) VALUES ($1, $2, $3, $4, 'pending', 0, 0, '', $5)",
+			deliv.id,
+			deliv.webhook.id,
+			deliv.event,
+			str(deliv.payload),
+			time.now(),
+		)
+		return nil
+	}) catch err {
+		log_problem("cannot log a webhook delivery", err)
+	}
+	if is_async {
+		d.queue_delivery(deliv)
+	} else {
+		d.deliver_with_retries(deliv)
+	}
+}
+
+// If the queue is full, the delivery stays pending, and queue_pending finds it later.
+fn (d *WebhookDispatcher) queue_delivery(deliv WebhookDelivery) void {
+	d.mu.lock()
+	if d.in_flight[deliv.id] or false {
+		d.mu.unlock()
+		return
+	}
+	d.in_flight[deliv.id] = true
+	d.mu.unlock()
+	sent, err := d.queue.try_send(deliv)
+	if !sent || err != nil {
+		d.mu.lock()
+		delete(d.in_flight, deliv.id)
+		d.mu.unlock()
+	}
+}
+
+// Queues what is pending from before a restart, or from when the queue was full.
+fn (d *WebhookDispatcher) queue_pending() void {
+	d.mu.lock()
+	hooks := map[str]WebhookConfig{}
+	for _, w := range d.hooks {
+		hooks[w.id] = w
+	}
+	is_async := d.async_on
+	d.mu.unlock()
+	if !is_async {
+		return
+	}
+	waiting := []WebhookDelivery{}
+	orphans := []str{}
+	d.logs.read(tx => {
+		try for row := range tx.query("SELECT id, webhook_id, event, payload FROM _webhook_deliveries WHERE status = 'pending' ORDER BY created_at LIMIT 200") {
+			id := try row.get<str>("id")
+			w, ok := hooks[try row.get<str>("webhook_id")]
+			if !ok {
+				orphans = append(orphans, id)
+				continue
+			}
+			payload := try row.get<str>("payload")
+			waiting = append(waiting, WebhookDelivery{id: id, webhook: w, event: try row.get<str>("event"), payload: []u8(payload)})
+		}
+		return nil
+	}) catch {
+		return
+	}
+	for _, id := range orphans {
+		d.finish_delivery(id, "failed", 0, 0, "the webhook was deleted")
+	}
+	for _, deliv := range waiting {
+		d.queue_delivery(deliv)
+	}
+}
+
+fn (d *WebhookDispatcher) finish_delivery(id str, status str, attempts i64, response_status i64, message str) void {
+	_ = d.logs.write(tx => {
+		_ = try tx.exec(
+			"UPDATE _webhook_deliveries SET status = $1, attempts = attempts + $2, response_status = $3, error = $4, finished_at = $5 WHERE id = $6",
+			status,
+			attempts,
+			response_status,
+			message,
+			time.now(),
+			id,
+		)
+		return nil
+	})
+	d.metrics.add_webhook(status)
+	d.mu.lock()
+	delete(d.in_flight, id)
+	d.mu.unlock()
 }
 
 fn (d *WebhookDispatcher) deliver_with_retries(deliv WebhookDelivery) void {
@@ -165,28 +280,114 @@ fn (d *WebhookDispatcher) deliver_with_retries(deliv WebhookDelivery) void {
 	if retries < 1 {
 		retries = 1
 	}
+	response_status := i64(0)
+	message := ""
 	for attempt := 0; attempt < retries; attempt++ {
 		if attempt > 0 {
 			backoff_ms := i64(250) << i64(attempt - 1)
-			_ = task.sleep(time.milliseconds(backoff_ms))
+			task.sleep(time.milliseconds(backoff_ms)) catch {
+				// The server stops. This stays pending for the next start.
+				return
+			}
 		}
-		req := http.new_request(http.method_post, deliv.webhook.url, bytes.new_buffer(deliv.payload)) catch {
+		response_status, message = d.send_once(deliv)
+		if message == "" {
+			d.finish_delivery(deliv.id, "ok", attempt + 1, response_status, "")
 			return
 		}
-		req.header.set("Content-Type", "application/json")
-		req.header.set("X-BafBase-Event", deliv.event)
-		if deliv.webhook.secret != "" {
-			req.header.set("X-BafBase-Signature", sign_webhook_payload(deliv.webhook.secret, deliv.payload))
-		}
-		resp, err := d.client.do(req)
-		if err != nil {
-			continue
-		}
-		_, _ = resp.read_all(4096)
-		if resp.status_code >= 200 && resp.status_code < 300 {
+		if task.canceled() {
 			return
 		}
 	}
+	d.finish_delivery(deliv.id, "failed", retries, response_status, message)
+}
+
+// Returns the status of the response, and what went wrong, or "".
+fn (d *WebhookDispatcher) send_once(deliv WebhookDelivery) (i64, str) {
+	req := http.new_request(http.method_post, deliv.webhook.url, bytes.new_buffer(deliv.payload)) catch err {
+		return 0, err.error()
+	}
+	req.header.set("Content-Type", "application/json")
+	req.header.set("X-BafBase-Event", deliv.event)
+	req.header.set("X-BafBase-Delivery", deliv.id)
+	if deliv.webhook.secret != "" {
+		req.header.set("X-BafBase-Signature", sign_webhook_payload(deliv.webhook.secret, deliv.payload))
+	}
+	resp := d.client.do(req) catch err {
+		return 0, err.error()
+	}
+	_, _ = resp.read_all(4096)
+	if resp.status_code >= 200 && resp.status_code < 300 {
+		return resp.status_code, ""
+	}
+	return resp.status_code, "the receiver answered with status " + strconv.itoa(resp.status_code)
+}
+
+// Returns the last deliveries. webhook_id and status can be empty.
+pub fn (a *App) list_webhook_deliveries(webhook_id str, status str, limit i64) ([]WebhookDeliveryLog, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	conds := []str{"TRUE"}
+	args := []any{}
+	for column, value := range map[str]str{"webhook_id": webhook_id, "status": status} {
+		if value != "" {
+			args = append(args, value)
+			conds = append(conds, column + " = $" + strconv.itoa(len(args)))
+		}
+	}
+	out := []WebhookDeliveryLog{}
+	err := a.logs_db.read(tx => {
+		try for row := range tx.query("SELECT * FROM _webhook_deliveries WHERE " + strings.join(conds, " AND ") + " ORDER BY id DESC LIMIT " + strconv.itoa(limit), ...args) {
+			at := try row.get<time.Time>("created_at")
+			finished := try row.get<*time.Time>("finished_at")
+			item := WebhookDeliveryLog{
+				id: try row.get<str>("id"),
+				webhook_id: try row.get<str>("webhook_id"),
+				event: try row.get<str>("event"),
+				payload: try row.get<str>("payload"),
+				status: try row.get<str>("status"),
+				attempts: try row.get<i64>("attempts"),
+				response_status: try row.get<i64>("response_status"),
+				error: try row.get<str>("error"),
+				created_at: time.format_rfc3339(at),
+			}
+			if finished != nil {
+				item.finished_at = time.format_rfc3339(*finished)
+			}
+			out = append(out, item)
+		}
+		return nil
+	})
+	return out, translate_db_error(err)
+}
+
+// Sends the event of an earlier delivery again, as a new delivery.
+pub fn (a *App) redeliver_webhook(delivery_id str) error {
+	webhook_id := ""
+	var deliv WebhookDelivery
+	try translate_db_error(a.logs_db.read(tx => {
+		try for row := range tx.query("SELECT webhook_id, event, payload FROM _webhook_deliveries WHERE id = $1", delivery_id) {
+			webhook_id = try row.get<str>("webhook_id")
+			payload := try row.get<str>("payload")
+			deliv = WebhookDelivery{id: uuid.new_v7().string(), event: try row.get<str>("event"), payload: []u8(payload)}
+		}
+		return nil
+	}))
+	if webhook_id == "" {
+		return not_found("delivery not found")
+	}
+	for _, w := range a.list_webhooks() {
+		if w.id == webhook_id {
+			deliv.webhook = w
+			a.webhooks.mu.lock()
+			is_async := a.webhooks.async_on
+			a.webhooks.mu.unlock()
+			a.webhooks.dispatch(deliv, is_async)
+			return nil
+		}
+	}
+	return not_found("the webhook of this delivery was deleted")
 }
 
 // --- App CRUD for Webhooks ---

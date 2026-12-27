@@ -22,6 +22,8 @@ pub type ListOptions struct {
 	pub cursor   str
 	pub expand   []str
 	pub fields   []str
+	// Words to look for in the searchable fields.
+	pub search   str
 }
 
 pub type ListResult struct {
@@ -182,6 +184,13 @@ fn validate_and_prepare_write(col *Collection, input map[str]json.Value, is_crea
 
 	for _, f := range col.fields {
 		val, present := input[f.name]
+		if !present && is_create && f.default_value != nil {
+			val = *f.default_value
+			present = true
+			if f.kind == .datetime && val.kind == .string && val.s == "@now" {
+				val = json.string_val(time.format_rfc3339(time.now()))
+			}
+		}
 		if !present {
 			if is_create && f.required {
 				errs[f.name] = "is required"
@@ -487,11 +496,20 @@ fn has_file_fields(col *Collection) bool {
 	return false
 }
 
-fn select_columns_for_collection(col *Collection) []str {
+// The columns that every record of this kind of collection has.
+fn system_columns(col *Collection) []str {
+	if col.kind == .view {
+		return []str{"id"}
+	}
 	cols := []str{"id", "created_at", "updated_at"}
 	if col.kind == .auth {
 		cols = append(cols, "email", "verified")
 	}
+	return cols
+}
+
+fn select_columns_for_collection(col *Collection) []str {
+	cols := system_columns(col)
 	for _, f := range col.fields {
 		if !f.is_multi() && f.kind != .password {
 			cols = append(cols, f.name)
@@ -504,10 +522,7 @@ fn visible_columns_for_collection(col *Collection, auth AuthContext) []str {
 	if auth.is_admin || !has_hidden_fields(col) {
 		return select_columns_for_collection(col)
 	}
-	cols := []str{"id", "created_at", "updated_at"}
-	if col.kind == .auth {
-		cols = append(cols, "email", "verified")
-	}
+	cols := system_columns(col)
 	for _, f := range col.fields {
 		if !f.is_multi() && f.kind != .password && !f.hidden {
 			cols = append(cols, f.name)
@@ -709,35 +724,6 @@ fn hydrate_multi_fields(tx *emsql.Tx, col *Collection, records []Record, auth Au
 	return nil
 }
 
-fn build_order_by(col *Collection, sort_expr str, alias str) (str, error) {
-	if strings.trim_space(sort_expr) == "" {
-		return alias + ".id DESC", nil
-	}
-	parts := strings.split(sort_expr, ",")
-	clauses := make([]str, 0, len(parts))
-	for _, raw := range parts {
-		item := strings.trim_space(raw)
-		if item == "" {
-			continue
-		}
-		dir := "ASC"
-		if strings.has_prefix(item, "-") {
-			dir = "DESC"
-			item = item[1:]
-		} else if strings.has_prefix(item, "+") {
-			item = item[1:]
-		}
-		if !col.has_column(item) {
-			return "", bad_request("invalid_sort", "cannot sort by field '" + item + "'")
-		}
-		clauses = append(clauses, alias + "." + item + " " + dir)
-	}
-	if len(clauses) == 0 {
-		return alias + ".id DESC", nil
-	}
-	return strings.join(clauses, ", "), nil
-}
-
 fn project_fields(rec Record, fields []str) Record {
 	if len(fields) == 0 {
 		return rec
@@ -815,7 +801,17 @@ fn plan_inline_expands(
 
 	for _, fname := range top_fields {
 		f := col.find_field(fname)
-		if f == nil || f.kind != .relation {
+		if f == nil && store.find_back_relation(col, fname) != nil {
+			subs := sub_by_field[fname]
+			if len(subs) == 0 {
+				plan.fallback = append(plan.fallback, fname)
+			}
+			for _, sp := range subs {
+				plan.fallback = append(plan.fallback, fname + "." + sp)
+			}
+			continue
+		}
+		if f == nil || f.kind != .relation || (f.hidden && !auth.is_admin) {
 			continue
 		}
 		target_col := store.get(f.target)
@@ -863,7 +859,7 @@ fn plan_inline_expands(
 
 		alias_idx++
 		plan.args = next_args
-		plan.extra_joins = append(plan.extra_joins, "LEFT JOIN " + target_col.name + " " + alias + " ON " + on_cond)
+		plan.extra_joins = append(plan.extra_joins, "LEFT JOIN " + target_col.source_sql() + " " + alias + " ON " + on_cond)
 
 		tcols := visible_columns_for_collection(target_col, auth)
 		for _, tc := range tcols {
@@ -1008,7 +1004,13 @@ fn expand_records_depth(
 
 	for _, fname := range top_fields {
 		f := col.find_field(fname)
-		if f == nil || f.kind != .relation {
+		if f == nil {
+			if back := store.find_back_relation(col, fname); back != nil {
+				try expand_back_relation(tx, store, records, fname, back, sub_by_field[fname], auth, depth)
+			}
+			continue
+		}
+		if f.kind != .relation {
 			continue
 		}
 		target_col := store.get(f.target)
@@ -1067,7 +1069,7 @@ fn expand_records_depth(
 			joins = cf.joins
 		}
 
-		q := "SELECT " + strings.join(sel_exprs, ", ") + " FROM " + target_col.name + " t0"
+		q := "SELECT " + strings.join(sel_exprs, ", ") + " FROM " + target_col.source_sql() + " t0"
 		if len(joins) > 0 {
 			q += " " + strings.join(joins, " ")
 		}
@@ -1119,6 +1121,95 @@ fn expand_records_depth(
 				rec["expand"] = json.object_val(exp_map)
 			}
 		}
+	}
+	return nil
+}
+
+// How many records of a back-relation a single record can show, as in PocketBase.
+const max_back_relation_records i64 = 1000
+
+// Expands a path such as comments_via_post: for each record, the ones that refer to it. That is a
+// list, or a single record if the relation field is unique.
+fn expand_back_relation(
+	tx *emsql.Tx,
+	store *SchemaStore,
+	records []Record,
+	name str,
+	back *BackRelation,
+	subs []str,
+	auth AuthContext,
+	depth i64,
+) error {
+	source := back.col
+	if !auth.is_admin && (source.rules.view == nil || back.field.hidden) {
+		return nil
+	}
+	args := []any{}
+	phs := []str{}
+	for _, rec := range records {
+		args = append(args, rec["id"].s)
+		phs = append(phs, "$" + strconv.itoa(len(args)))
+	}
+	from_sql := source.source_sql() + " t0"
+	parent_sql := "t0." + back.field.name
+	if back.field.is_multi() {
+		from_sql = junction_table_name(source.name, back.field.name) + " b JOIN " + from_sql + " ON t0.id = b.record_id"
+		parent_sql = "b.value"
+	}
+	conds := []str{parent_sql + " IN (" + strings.join(phs, ", ") + ")"}
+	joins := []str{}
+	if !auth.is_admin && *source.rules.view != "" {
+		cf := try compile_filter_expr(store, source, *source.rules.view, auth, nil, "t0", args, joins, map[str]str{})
+		conds = append(conds, "(" + cf.where_sql + ")")
+		args = cf.args
+		joins = cf.joins
+	}
+	sel_cols := visible_columns_for_collection(source, auth)
+	sel_exprs := []str{}
+	for _, c := range sel_cols {
+		sel_exprs = append(sel_exprs, "t0." + c)
+	}
+	sel_exprs = append(sel_exprs, parent_sql)
+
+	fetched := []Record{}
+	of_parent := map[str][]Record{}
+	multi := visible_multi_field_names(source, auth)
+	try for row := range tx.query("SELECT " + strings.join(sel_exprs, ", ") + " FROM " + from_sql + joins_sql(joins) + " WHERE " + strings.join(conds, " AND ") + " ORDER BY t0.id", ...args) {
+		parent := emsql_val_to_json(row.values[len(sel_cols)]).s
+		siblings := of_parent[parent] or []Record{}
+		if len(siblings) >= max_back_relation_records {
+			continue
+		}
+		rec := slice_to_record(source, sel_cols, row.values, auth, multi)
+		of_parent[parent] = append(siblings, rec)
+		fetched = append(fetched, rec)
+	}
+	if len(multi) > 0 {
+		try hydrate_multi_fields(tx, source, fetched, auth)
+	}
+	if len(subs) > 0 {
+		try expand_records_depth(tx, store, source, fetched, subs, auth, depth + 1)
+	}
+
+	for _, rec := range records {
+		found := of_parent[rec["id"].s] or []Record{}
+		if len(found) == 0 {
+			continue
+		}
+		exp_map := map[str]json.Value{}
+		if existing, ok := rec["expand"]; ok && existing.kind == .object {
+			exp_map = existing.obj
+		}
+		if back.field.unique {
+			exp_map[name] = json.object_val(found[0])
+		} else {
+			arr := []json.Value{}
+			for _, r := range found {
+				arr = append(arr, json.object_val(r))
+			}
+			exp_map[name] = json.array_val(arr)
+		}
+		rec["expand"] = json.object_val(exp_map)
 	}
 	return nil
 }

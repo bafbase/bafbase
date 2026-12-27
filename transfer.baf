@@ -1,0 +1,286 @@
+import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const max_import_bytes i64 = 32 * 1024 * 1024
+const max_import_errors i64 = 100
+const export_batch i64 = 500
+
+pub type ImportOptions struct {
+	// "csv" or "json".
+	pub format str
+	// Whether records whose id exists are updated. Otherwise they are errors.
+	pub upsert bool
+}
+
+pub type ImportResult struct {
+	pub created i64
+	pub updated i64
+}
+
+fn export_columns(col *Collection) []str {
+	out := system_columns(col)
+	for _, f := range col.fields {
+		if f.kind != .password {
+			out = append(out, f.name)
+		}
+	}
+	return out
+}
+
+fn cell_of(v json.Value) str {
+	switch v.kind {
+	case .null:
+		return ""
+	case .string:
+		return v.s
+	default:
+		b := json.marshal(&v) catch {
+			return ""
+		}
+		return str(b)
+	}
+}
+
+// Writes all records of a collection as CSV, or as a JSON array. Hidden fields are included, and
+// passwords are not. Multi-value and json fields are JSON in CSV cells.
+pub fn (a *App) export_records(col_name str, format str, w io.Writer) error {
+	col := try a.get_collection(col_name)
+	if format != "csv" && format != "json" {
+		return bad_request("invalid_format", "format must be csv or json")
+	}
+	columns := export_columns(col)
+	cw := csv.new_writer(w)
+	if format == "csv" {
+		try cw.write(columns)
+	} else {
+		_ = try w.write([]u8("["))
+	}
+	last := ""
+	is_first := true
+	// One transaction, so that the export is a single point in time.
+	try a.db.read(tx => {
+		for {
+			batch := []Record{}
+			try for row := range tx.query("SELECT " + strings.join(select_columns_for_collection(col), ", ") + " FROM " + col.source_sql() + " t0 WHERE id > $1 ORDER BY id LIMIT " + strconv.itoa(export_batch), last) {
+				batch = append(batch, row_to_record(col, row, admin_auth()))
+			}
+			try hydrate_multi_fields(tx, col, batch, admin_auth())
+			for _, rec := range batch {
+				last = rec["id"].s
+				if format == "csv" {
+					cells := []str{}
+					for _, c := range columns {
+						cells = append(cells, cell_of(rec[c] or json.null_val()))
+					}
+					try cw.write(cells)
+					continue
+				}
+				if !is_first {
+					_ = try w.write([]u8(",\n"))
+				}
+				is_first = false
+				_ = try w.write(try json.marshal(&rec))
+			}
+			if len(batch) < export_batch {
+				return nil
+			}
+		}
+		return nil
+	})
+	if format == "csv" {
+		return cw.flush()
+	}
+	_ = try w.write([]u8("]\n"))
+	return nil
+}
+
+// Reads a CSV cell as the type of its column.
+fn value_of_cell(col *Collection, name str, cell str) json.Value {
+	f := col.find_field(name)
+	if f == nil {
+		if name == "verified" && col.kind == .auth {
+			return json.bool_val(cell == "true" || cell == "1")
+		}
+		return json.string_val(cell)
+	}
+	if f.is_multi() {
+		if v, err := json.parse([]u8(cell)); err == nil && v.kind == .array {
+			return v
+		}
+		return json.array_val([]json.Value{json.string_val(cell)})
+	}
+	return text_to_field_value(f, cell)
+}
+
+// Reads text from a form or a CSV cell as the type of a field. Returns the text itself if it does
+// not fit, so that validation reports it.
+fn text_to_field_value(f *Field, text str) json.Value {
+	switch f.kind {
+	case .int:
+		n := strconv.atoi(text) catch {
+			return json.string_val(text)
+		}
+		return json.number_val(f64(n))
+	case .float:
+		n := strconv.parse_f64(text) catch {
+			return json.string_val(text)
+		}
+		return json.number_val(n)
+	case .bool:
+		return json.bool_val(text == "true" || text == "1")
+	case .json:
+		v := json.parse([]u8(text)) catch {
+			return json.string_val(text)
+		}
+		return v
+	default:
+		return json.string_val(text)
+	}
+}
+
+fn read_import_rows(col *Collection, format str, data []u8) ([]map[str]json.Value, error) {
+	rows := []map[str]json.Value{}
+	if format == "json" {
+		v := json.parse(data) catch err {
+			return nil, bad_request("invalid_json", err.error())
+		}
+		if v.kind != .array {
+			return nil, bad_request("invalid_json", "expected an array of records")
+		}
+		for i, item := range v.arr {
+			if item.kind != .object {
+				return nil, bad_request("invalid_json", "row " + strconv.itoa(i + 1) + " is not an object")
+			}
+			rows = append(rows, item.obj)
+		}
+		return rows, nil
+	}
+	if format != "csv" {
+		return nil, bad_request("invalid_format", "format must be csv or json")
+	}
+	// Spreadsheets start CSV files with a byte order mark.
+	if len(data) >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		data = data[3:]
+	}
+	r := csv.new_reader(bytes.new_buffer(data))
+	records := r.read_all() catch err {
+		return nil, bad_request("invalid_csv", err.error())
+	}
+	if len(records) == 0 {
+		return nil, bad_request("invalid_csv", "the first line has to name the fields")
+	}
+	names := records[0]
+	for _, cells := range records[1:] {
+		row := map[str]json.Value{}
+		for i, cell := range cells {
+			if cell != "" {
+				row[strings.trim_space(names[i])] = value_of_cell(col, strings.trim_space(names[i]), cell)
+			}
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+// Imports records from CSV or JSON, such as an export. It is all or nothing. Hooks run and events
+// are sent as for other records. Auth records without a password get a random one.
+pub fn (a *App) import_records(col_name str, data []u8, opts ImportOptions, auth AuthContext) (ImportResult, error) {
+	if !auth.is_admin {
+		return ImportResult{}, forbidden("only admins can import records")
+	}
+	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return ImportResult{}, read_only_error(col)
+	}
+	rows := try read_import_rows(col, opts.format, data)
+	known := map[str]bool{"password": col.kind == .auth, "password_hash": col.kind == .auth, "expand": true}
+	for _, c := range export_columns(col) {
+		known[c] = true
+	}
+	for _, f := range col.fields {
+		known[f.name] = true
+	}
+
+	result := ImportResult{}
+	events := []*RecordEvent{}
+	errs := map[str]str{}
+	err := a.db.write(tx => {
+		for i, row := range rows {
+			where := "row " + strconv.itoa(i + 1)
+			row_err := (() error => {
+				for name := range row {
+					if !(known[name] or false) {
+						return bad_request("unknown_field", "unknown field '" + name + "'")
+					}
+				}
+				id := ""
+				if v, ok := row["id"]; ok && v.kind == .string {
+					id = v.s
+				}
+				exists := false
+				if id != "" {
+					try for _ := range tx.query("SELECT 1 AS ok FROM " + col.name + " WHERE id = $1", id) {
+						exists = true
+					}
+				}
+				if exists && !opts.upsert {
+					return conflict("record_exists", "a record with id '" + id + "' exists")
+				}
+				_, has_password := row["password"]
+				_, has_hash := row["password_hash"]
+				if col.kind == .auth && !exists && !has_password && !has_hash {
+					row["password"] = json.string_val(random_token(24))
+				}
+				if exists {
+					_, ev, uerr := a.update_record_tx(tx, col.name, id, row, auth)
+					if uerr != nil {
+						return uerr
+					}
+					events = append(events, ev)
+					result.updated++
+				} else {
+					_, ev, cerr := a.create_record_tx(tx, col.name, row, auth)
+					if cerr != nil {
+						return cerr
+					}
+					id = ev.record_id
+					events = append(events, ev)
+					result.created++
+				}
+				for _, name := range []str{"created_at", "updated_at"} {
+					if v, ok := row[name]; ok && v.kind == .string {
+						at := time.parse_rfc3339(v.s) catch {
+							return bad_request("invalid_time", name + " is not an RFC3339 timestamp")
+						}
+						_ = try tx.exec("UPDATE " + col.name + " SET " + name + " = $1 WHERE id = $2", at, id)
+					}
+				}
+				return nil
+			})()
+			if row_err != nil {
+				errs[where] = error_text(row_err)
+				if len(errs) >= max_import_errors {
+					break
+				}
+			}
+		}
+		if len(errs) > 0 {
+			return validation_error("nothing was imported", errs)
+		}
+		return nil
+	})
+	if err != nil {
+		return ImportResult{}, translate_db_error(err)
+	}
+	for _, ev := range events {
+		a.emit_after_event(ev)
+	}
+	return result, nil
+}

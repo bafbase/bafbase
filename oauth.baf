@@ -126,6 +126,11 @@ fn pkce_challenge_s256(verifier str) str {
 }
 
 pub fn (a *App) start_oauth(col_name str, provider_name str, callback_url str, redirect_url str) (OAuthStartResult, error) {
+	return a.start_oauth_with(col_name, provider_name, callback_url, redirect_url, "")
+}
+
+// mfa_id is from an earlier sign-in with another method.
+fn (a *App) start_oauth_with(col_name str, provider_name str, callback_url str, redirect_url str, mfa_id str) (OAuthStartResult, error) {
 	col := try a.get_collection(col_name)
 	if col.kind != .auth {
 		return OAuthStartResult{}, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection")
@@ -139,13 +144,14 @@ pub fn (a *App) start_oauth(col_name str, provider_name str, callback_url str, r
 
 	err := a.db.write(tx => {
 		_ = try tx.exec(
-			"INSERT INTO _oauth_states (state, collection, provider, code_verifier, redirect_url, expires_at) VALUES ($1, $2, $3, $4, $5, $6)",
+			"INSERT INTO _oauth_states (state, collection, provider, code_verifier, redirect_url, expires_at, mfa_id) VALUES ($1, $2, $3, $4, $5, $6, $7)",
 			state,
 			col.name,
 			provider_name,
 			verifier,
 			redirect_url,
 			exp,
+			mfa_id,
 		)
 		return nil
 	})
@@ -174,6 +180,7 @@ pub fn (a *App) start_oauth(col_name str, provider_name str, callback_url str, r
 
 type OAuthUserInfo struct {
 	provider_user_id str
+	// Empty unless the provider says that it belongs to the user.
 	email            str
 	name             str
 }
@@ -242,6 +249,15 @@ fn fetch_oauth_userinfo(client *http.Client, p OAuthProviderConfig, access_token
 	if em, ok := v.obj["email"]; ok && em.kind == .string {
 		email = strings.to_lower(strings.trim_space(em.s))
 	}
+	provider := strings.to_lower(p.name)
+	if provider == "github" {
+		// The public email of a GitHub profile is always verified, but can be missing.
+		if email == "" {
+			email = fetch_github_email(client, p, access_token) catch ""
+		}
+	} else if !claims_verified_email(v.obj) {
+		email = ""
+	}
 	name := ""
 	if nm, ok := v.obj["name"]; ok && nm.kind == .string {
 		name = nm.s
@@ -254,6 +270,40 @@ fn fetch_oauth_userinfo(client *http.Client, p OAuthProviderConfig, access_token
 		email: email,
 		name: name,
 	}, nil
+}
+
+// OpenID Connect providers say email_verified, and Discord says verified.
+fn claims_verified_email(info map[str]json.Value) bool {
+	for _, key := range []str{"email_verified", "verified"} {
+		if v, ok := info[key]; ok {
+			return (v.kind == .bool && v.b) || (v.kind == .string && v.s == "true")
+		}
+	}
+	return false
+}
+
+fn fetch_github_email(client *http.Client, p OAuthProviderConfig, access_token str) (str, error) {
+	req := try http.new_request(http.method_get, strings.trim_suffix(p.userinfo_url, "/") + "/emails", nil)
+	req.header.set("Authorization", "Bearer " + access_token)
+	req.header.set("Accept", "application/json")
+	req.header.set("User-Agent", "bafbase-oauth")
+	resp := try client.do(req)
+	body := try resp.read_all(256 * 1024)
+	if resp.status_code != http.status_ok {
+		return "", nil
+	}
+	v := try json.parse(body)
+	if v.kind != .array {
+		return "", nil
+	}
+	for _, item := range v.arr {
+		if item.kind == .object && is_true(item.obj["primary"] or json.null_val()) && is_true(item.obj["verified"] or json.null_val()) {
+			if em, ok := item.obj["email"]; ok && em.kind == .string {
+				return strings.to_lower(strings.trim_space(em.s)), nil
+			}
+		}
+	}
+	return "", nil
 }
 
 fn json_num_id(n f64) str {
@@ -286,17 +336,19 @@ pub fn (a *App) complete_oauth(
 	now := time.now()
 	var verifier str
 	var redirect_url str
+	mfa_id := ""
 	state_ok := false
 	err := a.db.write(tx => {
 		var exp time.Time
 		try for row := range tx.query(
-			"SELECT code_verifier, redirect_url, expires_at FROM _oauth_states WHERE state = $1 AND collection = $2 AND provider = $3 LIMIT 1",
+			"SELECT code_verifier, redirect_url, expires_at, mfa_id FROM _oauth_states WHERE state = $1 AND collection = $2 AND provider = $3 LIMIT 1",
 			state,
 			col.name,
 			provider_name,
 		) {
 			verifier = try row.get<str>("code_verifier")
 			redirect_url = try row.get<str>("redirect_url")
+			mfa_id = try row.get<str>("mfa_id")
 			exp = try row.get<time.Time>("expires_at")
 			state_ok = true
 		}
@@ -346,11 +398,12 @@ pub fn (a *App) complete_oauth(
 		if has_email {
 			rec_id = existing_id
 			found = true
+			try a.claim_unverified_record(col, rec_id)
 		}
 	}
 
 	if !found {
-		// 3. Create new verified auth user
+		// 3. Create a new auth user, who is verified if the provider vouches for the email
 		email := uinfo.email
 		if email == "" {
 			email = uinfo.provider_user_id + "@" + provider_name + ".oauth.local"
@@ -358,7 +411,7 @@ pub fn (a *App) complete_oauth(
 		input := map[str]json.Value{
 			"email": json.string_val(email),
 			"password": json.string_val(random_token(32)),
-			"verified": json.bool_val(true),
+			"verified": json.bool_val(uinfo.email != ""),
 		}
 		if uinfo.name != "" {
 			if col.find_field("name") != nil {
@@ -376,7 +429,7 @@ pub fn (a *App) complete_oauth(
 	link_id := uuid.new_v7().string()
 	err = a.db.write(tx => {
 		_ = try tx.exec(
-			"INSERT INTO _oauth_links (id, provider, provider_user_id, collection, record_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (provider, provider_user_id) DO NOTHING",
+			"INSERT INTO _oauth_links (id, provider, provider_user_id, collection, record_id, created_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (provider, provider_user_id, collection) DO NOTHING",
 			link_id,
 			provider_name,
 			uinfo.provider_user_id,
@@ -390,19 +443,49 @@ pub fn (a *App) complete_oauth(
 		return OAuthCompleteResult{}, translate_db_error(err)
 	}
 
-	rec := try a.get_record(col.name, rec_id, admin_auth(), nil, nil)
-	access_tok, refresh_tok, exp, err := a.issue_session_tokens(col.name, rec_id, false, ua, ip)
-	if err != nil {
-		return OAuthCompleteResult{}, err
+	auth, serr := a.finish_sign_in(col, rec_id, SignIn{method: "oauth", mfa_id: mfa_id, user_agent: ua, ip: ip})
+	return OAuthCompleteResult{auth: auth, redirect_url: redirect_url, is_new_user: is_new}, serr
+}
+
+// Whether a page may get the mfa_id of a sign-in in its URL.
+fn (a *App) is_own_url(target str) bool {
+	if strings.has_prefix(target, "/") {
+		return !strings.has_prefix(target, "//") && !strings.has_prefix(target, "/\\")
 	}
-	return OAuthCompleteResult{
-		auth: AuthResult{
-			access_token: access_tok,
-			refresh_token: refresh_tok,
-			expires_at: time.format_rfc3339(exp),
-			record: rec,
-		},
-		redirect_url: redirect_url,
-		is_new_user: is_new,
-	}, nil
+	s := a.get_settings()
+	origin := origin_of(target)
+	if origin == "" {
+		return false
+	}
+	if origin == origin_of(s.app_url) {
+		return true
+	}
+	for _, allowed := range s.cors_origins {
+		if origin == origin_of(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+// Anyone could have registered with an email that they do not own, and know the password. So when
+// the owner of the email turns up, that password and its sessions stop working.
+fn (a *App) claim_unverified_record(col *Collection, id str) error {
+	pw_hash := try a.hash_password(random_token(32))
+	now := time.now()
+	err := a.db.write(tx => {
+		res := try tx.exec(
+			"UPDATE " + col.name + " SET verified = TRUE, password_hash = $1, updated_at = $2 WHERE id = $3 AND verified = FALSE",
+			pw_hash,
+			now,
+			id,
+		)
+		if res.rows_affected > 0 {
+			_ = try tx.exec("DELETE FROM _sessions WHERE collection = $1 AND record_id = $2", col.name, id)
+			_ = try tx.exec("DELETE FROM _oauth_links WHERE collection = $1 AND record_id = $2", col.name, id)
+			_ = try tx.exec("DELETE FROM _passkeys WHERE collection = $1 AND record_id = $2", col.name, id)
+		}
+		return nil
+	})
+	return translate_db_error(err)
 }

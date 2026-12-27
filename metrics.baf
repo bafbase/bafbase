@@ -1,0 +1,146 @@
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Counters for Prometheus. Reading them needs an admin, or an API key with the scope "_metrics".
+
+const metrics_scope str = "_metrics"
+
+// Upper bounds of the request duration histogram, in milliseconds.
+const duration_buckets [10]i64 = [10]i64{5, 10, 25, 50, 100, 250, 500, 1000, 2500, 10000}
+
+type Metrics struct {
+	mu           sync.Mutex
+	started      time.Time
+	requests     map[str]i64
+	buckets      [10]i64
+	duration_ms  i64
+	count        i64
+	webhooks     map[str]i64
+	last_backup  i64
+	backup_fails i64
+}
+
+fn new_metrics() *Metrics {
+	return &Metrics{started: time.now(), requests: map[str]i64{}, webhooks: map[str]i64{}}
+}
+
+fn (m *Metrics) add_request(method str, status i64, duration_ms i64) void {
+	if !is_in_list(method, []str{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}) {
+		// Anything can be sent as a method, and each one would take up memory.
+		method = "other"
+	}
+	m.mu.lock()
+	defer m.mu.unlock()
+	key := "method=\"" + method + "\",status=\"" + strconv.itoa(status) + "\""
+	m.requests[key] = (m.requests[key] or 0) + 1
+	m.duration_ms += duration_ms
+	m.count++
+	for i := 0; i < len(duration_buckets); i++ {
+		if duration_ms <= duration_buckets[i] {
+			m.buckets[i]++
+		}
+	}
+}
+
+fn (m *Metrics) add_webhook(result str) void {
+	m.mu.lock()
+	defer m.mu.unlock()
+	m.webhooks[result] = (m.webhooks[result] or 0) + 1
+}
+
+fn (m *Metrics) add_backup(is_ok bool) void {
+	m.mu.lock()
+	defer m.mu.unlock()
+	if is_ok {
+		m.last_backup = time.now().unix()
+	} else {
+		m.backup_fails++
+	}
+}
+
+fn seconds_text(ms i64) str {
+	rest := strconv.itoa(ms % 1000)
+	for len(rest) < 3 {
+		rest = "0" + rest
+	}
+	return strconv.itoa(ms / 1000) + "." + rest
+}
+
+fn sorted_keys(m map[str]i64) []str {
+	out := []str{}
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.sort(out)
+	return out
+}
+
+// Returns the metrics in the text format of Prometheus.
+pub fn (a *App) metrics_text() str {
+	var b strings.Builder
+	head := (name str, kind str, help str) => {
+		b.write_string("# HELP bafbase_" + name + " " + help + "\n# TYPE bafbase_" + name + " " + kind + "\n")
+	}
+	single := (name str, kind str, help str, value str) => {
+		head(name, kind, help)
+		b.write_string("bafbase_" + name + " " + value + "\n")
+	}
+	m := a.metrics
+	m.mu.lock()
+	head("info", "gauge", "The running version.")
+	b.write_string("bafbase_info{version=\"" + a.options.version + "\"} 1\n")
+	single("start_time_seconds", "gauge", "When the server started.", strconv.itoa(m.started.unix()))
+	head("http_requests_total", "counter", "API requests.")
+	for _, key := range sorted_keys(m.requests) {
+		b.write_string("bafbase_http_requests_total{" + key + "} " + strconv.itoa(m.requests[key] or 0) + "\n")
+	}
+	head("http_request_duration_seconds", "histogram", "Time that API requests took.")
+	for i := 0; i < len(duration_buckets); i++ {
+		b.write_string("bafbase_http_request_duration_seconds_bucket{le=\"" + seconds_text(duration_buckets[i]) + "\"} " + strconv.itoa(m.buckets[i]) + "\n")
+	}
+	b.write_string("bafbase_http_request_duration_seconds_bucket{le=\"+Inf\"} " + strconv.itoa(m.count) + "\n")
+	b.write_string("bafbase_http_request_duration_seconds_sum " + seconds_text(m.duration_ms) + "\n")
+	b.write_string("bafbase_http_request_duration_seconds_count " + strconv.itoa(m.count) + "\n")
+	head("webhook_deliveries_total", "counter", "Webhook deliveries that ended, by result.")
+	for _, key := range sorted_keys(m.webhooks) {
+		b.write_string("bafbase_webhook_deliveries_total{result=\"" + key + "\"} " + strconv.itoa(m.webhooks[key] or 0) + "\n")
+	}
+	single("backup_last_success_seconds", "gauge", "When the last backup succeeded, or 0.", strconv.itoa(m.last_backup))
+	single("backup_failures_total", "counter", "Backups that failed.", strconv.itoa(m.backup_fails))
+	m.mu.unlock()
+
+	h := a.realtime
+	subs := 0
+	for _, c := range h.client_list() {
+		c.mu.lock()
+		subs += len(c.subs)
+		c.mu.unlock()
+	}
+	h.mu.lock()
+	clients := len(h.clients)
+	channels := len(h.channels)
+	events := h.seq
+	h.mu.unlock()
+	single("realtime_clients", "gauge", "Open WebSocket connections.", strconv.itoa(clients))
+	single("realtime_subscriptions", "gauge", "Subscriptions to records.", strconv.itoa(subs))
+	single("realtime_channels", "gauge", "Channels with someone in them.", strconv.itoa(channels))
+	single("record_events_total", "counter", "Records created, updated and deleted.", strconv.itoa(events))
+	single("collections", "gauge", "Collections.", strconv.itoa(len(a.schemas.list())))
+
+	if !a.options.in_memory {
+		head("database_bytes", "gauge", "Size of the database files.")
+		for _, name := range []str{"data.emsql", "logs.emsql"} {
+			if info, err := os.stat(filepath.join(a.options.data_dir, name)); err == nil {
+				b.write_string("bafbase_database_bytes{file=\"" + name + "\"} " + strconv.itoa(info.size) + "\n")
+			}
+		}
+	}
+	return b.string()
+}

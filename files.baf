@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"io/fs"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -67,6 +68,23 @@ pub fn (s *LocalStorage) get(key str) ([]u8, error) {
 	clean := try clean_storage_key(key)
 	full := filepath.join(s.root_dir, clean)
 	return os.read_file(full)
+}
+
+// Returns up to n bytes from the start of a file.
+fn (s *LocalStorage) head(key str, n i64) []u8 {
+	clean := clean_storage_key(key) catch {
+		return nil
+	}
+	f := os.open(filepath.join(s.root_dir, clean)) catch {
+		return nil
+	}
+	defer f.close()
+	buf := make([]u8, n)
+	got, _ := f.read(buf)
+	if got <= 0 {
+		return nil
+	}
+	return buf[:got]
 }
 
 pub fn (s *LocalStorage) delete(key str) error {
@@ -139,7 +157,7 @@ pub fn (s *MemoryStorage) delete_prefix(prefix str) error {
 	defer s.mu.unlock()
 	to_del := make([]str, 0)
 	for k := range s.files {
-		if k == clean || strings.has_prefix(k, clean + "/") || strings.has_prefix(k, clean) {
+		if k == clean || strings.has_prefix(k, clean + "/") {
 			to_del = append(to_del, k)
 		}
 	}
@@ -273,7 +291,11 @@ fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.
 
 	try for part := range mr.parts() {
 		if part.is_file {
-			fdef := col.find_field(part.name)
+			field_name := part.name
+			if m, ok := parse_modifier(part.name); ok {
+				field_name = m.field
+			}
+			fdef := col.find_field(field_name)
 			if fdef == nil || fdef.kind != .file {
 				errs[part.name] = "not a file field"
 				continue
@@ -325,34 +347,28 @@ fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.
 				continue
 			}
 			// Coerce scalar form field string according to target field type
-			fdef := col.find_field(part.name)
-			if fdef != nil {
-				switch fdef.kind {
-				case .int:
-					if iv, err := strconv.atoi(text); err == nil {
-						fields[part.name] = json.number_val(f64(iv))
-					} else {
-						fields[part.name] = json.string_val(text)
-					}
-				case .float:
-					if fv, err := strconv.parse_f64(text); err == nil {
-						fields[part.name] = json.number_val(fv)
-					} else {
-						fields[part.name] = json.string_val(text)
-					}
-				case .bool:
-					fields[part.name] = json.bool_val(text == "true" || text == "1")
-				case .json:
-					if jv, err := json.parse(raw); err == nil {
-						fields[part.name] = jv
-					} else {
-						fields[part.name] = json.string_val(text)
-					}
-				default:
-					fields[part.name] = json.string_val(text)
-				}
-			} else {
+			name := part.name
+			if m, ok := parse_modifier(part.name); ok {
+				name = m.field
+			}
+			fdef := col.find_field(name)
+			if fdef == nil {
 				fields[part.name] = json.string_val(text)
+			} else if fdef.is_multi() {
+				// Either a JSON array or the field repeated.
+				items := []json.Value{json.string_val(text)}
+				if v, err := json.parse(raw); err == nil && v.kind == .array {
+					items = v.arr
+				}
+				if text == "" {
+					items = []json.Value{}
+				}
+				if existing, ok := fields[part.name]; ok && existing.kind == .array {
+					items = append(existing.arr, ...items)
+				}
+				fields[part.name] = json.array_val(items)
+			} else {
+				fields[part.name] = text_to_field_value(fdef, text)
 			}
 		}
 	}
@@ -364,8 +380,9 @@ fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.
 }
 
 fn (a *App) store_uploaded_files(col_name str, record_id str, uploads []UploadedFile) error {
+	prefix := (try a.get_collection(col_name)).files_prefix()
 	for _, u := range uploads {
-		key := col_name + "/" + record_id + "/" + u.filename
+		key := prefix + "/" + record_id + "/" + u.filename
 		try a.storage.put(key, u.data)
 	}
 	return nil
@@ -467,7 +484,8 @@ pub fn (a *App) create_file_token(auth AuthContext) (FileTokenResult, error) {
 		sub: auth.record_id,
 		col: auth.collection,
 		adm: auth.is_admin,
-		sid: "file",
+		sid: auth.session_id,
+		use: "file",
 		iat: now.unix(),
 		exp: exp.unix(),
 	})
@@ -504,10 +522,11 @@ fn collect_record_filenames(col *Collection, rec Record) map[str]bool {
 }
 
 fn (a *App) cleanup_deleted_record_files(col_name str, rec_id str) void {
-	if a.storage == nil {
+	col := a.schemas.get(col_name)
+	if a.storage == nil || col == nil {
 		return
 	}
-	_ = a.storage.delete_prefix(col_name + "/" + rec_id)
+	_ = a.storage.delete_prefix(col.files_prefix() + "/" + rec_id)
 }
 
 fn (a *App) cleanup_replaced_record_files(col *Collection, rec_id str, old_rec Record, new_rec Record) void {
@@ -521,9 +540,9 @@ fn (a *App) cleanup_replaced_record_files(col *Collection, rec_id str, old_rec R
 	new_files := collect_record_filenames(col, new_rec)
 	for fname := range old_files {
 		if !new_files[fname] {
-			_ = a.storage.delete(col.name + "/" + rec_id + "/" + fname)
+			_ = a.storage.delete(col.files_prefix() + "/" + rec_id + "/" + fname)
 			// Also clear cached thumbnails for this record if any exist
-			_ = a.storage.delete_prefix(col.name + "/" + rec_id + "/.thumbs")
+			_ = a.storage.delete_prefix(col.files_prefix() + "/" + rec_id + "/.thumbs")
 		}
 	}
 }
@@ -540,78 +559,95 @@ fn (a *App) serve_record_file(w http.ResponseWriter, r *http.ServerRequest) void
 
 	q, _ := r.url.query()
 	var auth AuthContext
+	var err error
 	if ftok := strings.trim_space(q.get("token")); ftok != "" {
-		a_ctx, err := a.auth_context_from_jwt(ftok)
-		if err != nil {
-			write_error(w, err)
-			return
-		}
-		auth = a_ctx
+		auth, err = a.auth_context_from_token(ftok, "file")
 	} else {
-		a_ctx := a.resolve_auth_from_request(r) catch err {
-			write_error(w, err)
-			return
-		}
-		auth = a_ctx
+		auth, err = a.resolve_auth_from_request(r)
 	}
-	// Enforce collection view rule on the owning record
-	_ = a.get_record(col_name, record_id, auth, nil, nil) catch err {
+	if err != nil {
 		write_error(w, err)
 		return
 	}
+	auth.ip = a.client_ip(r)
+	// Enforce collection view rule on the owning record
+	rec := a.get_record(col_name, record_id, auth, nil, nil) catch err {
+		write_error(w, err)
+		return
+	}
+	col := a.get_collection(col_name) catch err {
+		write_error(w, err)
+		return
+	}
+	// The record has to list the file, in a field that the caller can see.
+	if !collect_record_filenames(col, rec)[filename] {
+		write_error(w, not_found("file not found"))
+		return
+	}
 
-	key := col_name + "/" + record_id + "/" + filename
-	thumb_raw := strings.trim_space(q.get("thumb"))
+	key := col.files_prefix() + "/" + record_id + "/" + filename
+	h := w.header()
+	if col.rules.view != nil && *col.rules.view == "" {
+		h.set("Cache-Control", "public, max-age=3600")
+	} else {
+		// Shared caches do not know the rules.
+		h.set("Cache-Control", "private, max-age=3600")
+	}
+	// Uploads come from users, so they must not run as pages of this site.
+	h.set("X-Content-Type-Options", "nosniff")
+	h.set("Content-Security-Policy", "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
+	if d := q.get("download"); d == "1" || d == "true" {
+		h.set("Content-Disposition", "attachment; filename=\"" + filename + "\"")
+	}
 
-	var data []u8
-	var ct str
-
-	if thumb_raw != "" {
+	if thumb_raw := strings.trim_space(q.get("thumb")); thumb_raw != "" {
 		spec := parse_thumb_spec(thumb_raw) catch err {
 			write_error(w, err)
 			return
 		}
-		thumb_key := col_name + "/" + record_id + "/.thumbs/" + spec.clean + "_" + filename
-		cached, cerr := a.storage.get(thumb_key)
-		if cerr == nil {
-			data = cached
-			ct = detect_content_type(filename, data, "")
-		} else {
-			orig := a.storage.get(key) catch {
-				write_error(w, not_found("file not found"))
-				return
-			}
-			gen, gen_ct, gerr := generate_thumbnail(orig, spec)
-			if gerr != nil {
-				// Fall back to serving original bytes if not a resizable image
-				data = orig
-				ct = detect_content_type(filename, data, "")
-			} else {
-				_ = a.storage.put(thumb_key, gen)
-				data = gen
-				ct = gen_ct
-			}
+		thumb_key := col.files_prefix() + "/" + record_id + "/.thumbs/" + spec.clean + "_" + filename
+		if cached, cerr := a.storage.get(thumb_key); cerr == nil {
+			serve_bytes(w, r, filename, cached)
+			return
 		}
-	} else {
 		orig := a.storage.get(key) catch {
 			write_error(w, not_found("file not found"))
 			return
 		}
-		data = orig
-		ct = detect_content_type(filename, data, "")
+		if gen, _, gerr := generate_thumbnail(orig, spec); gerr == nil {
+			_ = a.storage.put(thumb_key, gen)
+			serve_bytes(w, r, filename, gen)
+			return
+		}
+		// Fall back to serving original bytes if not a resizable image
 	}
 
-	sum := sha256.sum256(data)
-	etag := "\"" + hex.encode_to_string(sum[:8]) + "\""
-	w.header().set("ETag", etag)
-	w.header().set("Cache-Control", "public, max-age=3600")
-	if r.header.get("If-None-Match") == etag {
-		w.write_header(http.status_not_modified)
+	if local, ok := unbox<*LocalStorage>(a.storage); ok {
+		// From disk, so that a range of a large file does not load all of it.
+		if !local.exists(key) {
+			write_error(w, not_found("file not found"))
+			return
+		}
+		h.set("Content-Type", detect_content_type(filename, local.head(key, 512), ""))
+		h.set("ETag", "\"" + sha256_hex(key)[:16] + "\"")
+		http.serve_file(w, r, fs.dir_fs(local.root_dir), key)
 		return
 	}
+	data := a.storage.get(key) catch {
+		write_error(w, not_found("file not found"))
+		return
+	}
+	serve_bytes(w, r, filename, data)
+}
 
-	w.header().set("Content-Type", ct)
-	w.header().set("Content-Length", strconv.itoa(len(data)))
-	w.write_header(http.status_ok)
-	_, _ = w.write(data)
+// Serves bytes in memory, with support for ranges and conditional requests.
+fn serve_bytes(w http.ResponseWriter, r *http.ServerRequest, name str, data []u8) void {
+	sum := sha256.sum256(data)
+	w.header().set("ETag", "\"" + hex.encode_to_string(sum[:8]) + "\"")
+	w.header().set("Content-Type", detect_content_type(name, data, ""))
+	files := fs.new_mem_fs(map[str]fs.MemEntry{"file": fs.MemEntry{data: data}}) catch err {
+		write_error(w, internal_error(err.error()))
+		return
+	}
+	http.serve_file(w, r, files, "file")
 }

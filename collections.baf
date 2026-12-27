@@ -1,0 +1,808 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+)
+
+// SchemaTx changes collections inside one write transaction. All of its changes take effect
+// together, or not at all. Migrations get one, and so does every change through the admin API.
+pub type SchemaTx struct {
+	app        *App
+	pub tx     *emsql.Tx
+	cols       map[str]*Collection
+	// Migrations may convert columns to another type.
+	convert    bool
+	// Folders of files to delete after the commit.
+	drop_files []str
+	refs_moved bool
+	// Collections that changed, by name.
+	touched    map[str]bool
+	reindex    bool
+}
+
+// Runs f in a write transaction, and makes its schema changes visible if it succeeds.
+fn (a *App) change_schema(convert bool, f fn(*SchemaTx) error) error {
+	a.schema_mu.lock()
+	defer a.schema_mu.unlock()
+	var st *SchemaTx
+	err := a.db.write(tx => {
+		st = &SchemaTx{app: a, tx: tx, cols: a.schemas.snapshot(), convert: convert, touched: map[str]bool{}}
+		try f(st)
+		try st.check_views()
+		if st.reindex {
+			for _, c := range st.cols {
+				try rebuild_search_index(tx, c)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return translate_db_error(err)
+	}
+	a.schemas.replace_all(st.cols)
+	if a.storage != nil {
+		for _, prefix := range st.drop_files {
+			_ = a.storage.delete_prefix(prefix)
+		}
+	}
+	if st.refs_moved {
+		try a.webhooks.load(a.db)
+	}
+	return nil
+}
+
+pub fn (a *App) create_collection(def Collection) (*Collection, error) {
+	var out *Collection
+	try a.change_schema(false, st => {
+		out = try st.create_collection(def)
+		return st.check_rules(out)
+	})
+	return out, nil
+}
+
+pub fn (a *App) update_collection(name str, updated Collection) (*Collection, error) {
+	var out *Collection
+	try a.change_schema(false, st => {
+		out = try st.update_collection(name, updated)
+		return st.check_rules(out)
+	})
+	return out, nil
+}
+
+pub fn (a *App) delete_collection(name str) error {
+	return a.change_schema(false, st => st.delete_collection(name))
+}
+
+// Returns the collection as the transaction sees it, or nil.
+pub fn (st *SchemaTx) get(name str) *Collection {
+	col, ok := st.cols[name]
+	if !ok {
+		return nil
+	}
+	return col
+}
+
+fn (st *SchemaTx) find_by_id(id str) *Collection {
+	if id == "" {
+		return nil
+	}
+	for _, c := range st.cols {
+		if c.id == id {
+			return c
+		}
+	}
+	return nil
+}
+
+fn (st *SchemaTx) must_get(name str) (*Collection, error) {
+	col := st.get(name)
+	if col == nil {
+		return nil, not_found("collection not found: " + name)
+	}
+	return col, nil
+}
+
+// Runs one SQL statement, such as an UPDATE that moves data.
+pub fn (st *SchemaTx) exec(statement str, args ...any) error {
+	_ = try st.tx.exec(statement, ...args)
+	st.reindex = true
+	return nil
+}
+
+pub fn (st *SchemaTx) create_collection(def Collection) (*Collection, error) {
+	if st.get(def.name) != nil {
+		return nil, conflict("collection_exists", "collection already exists: " + def.name)
+	}
+	fields := make([]Field, len(def.fields))
+	copy(fields, def.fields)
+	assign_field_ids(fields)
+	now := time.now()
+	now_s := time.format_rfc3339(now)
+	id := def.id
+	if id == "" || st.find_by_id(id) != nil {
+		id = uuid.new_v7().string()
+	}
+	col := &Collection{
+		id: id,
+		name: def.name,
+		kind: def.kind,
+		fields: fields,
+		indexes: def.indexes,
+		rules: def.rules,
+		view_query: def.view_query,
+		auth_options: def.auth_options,
+		revision: 1,
+		created_at: now_s,
+		updated_at: now_s,
+	}
+	if col.kind == .view {
+		try prepare_view(st, col)
+	} else {
+		col.view_query = ""
+		try validate_collection_def(col, st.cols)
+		try st.create_tables(col)
+		// A collection that was renamed may still use the folder with this name.
+		for _, c := range st.cols {
+			if c.files_prefix() == col.name {
+				col.storage_key = col.id
+			}
+		}
+	}
+	schema_json := try stored_schema_json(col)
+	_ = try st.tx.exec(
+		"INSERT INTO _collections (id, name, kind, schema_json, revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+		col.id,
+		col.name,
+		col.kind.name(),
+		schema_json,
+		col.revision,
+		now,
+		now,
+	)
+	st.cols[col.name] = col
+	st.touched[col.name] = true
+	return col, nil
+}
+
+fn stored_schema_json(col *Collection) (str, error) {
+	stored := StoredSchema{
+		fields: col.fields,
+		indexes: col.indexes,
+		rules: col.rules,
+		view_query: col.view_query,
+		auth_options: col.auth_options,
+		storage_key: col.storage_key,
+	}
+	return str(try json.marshal(&stored)), nil
+}
+
+fn (st *SchemaTx) create_tables(col *Collection) error {
+	cols := []str{
+		"id TEXT PRIMARY KEY",
+		"created_at TIMESTAMP NOT NULL",
+		"updated_at TIMESTAMP NOT NULL",
+	}
+	if col.kind == .auth {
+		cols = append(cols, "email TEXT NOT NULL UNIQUE", "password_hash TEXT NOT NULL", "verified BOOLEAN NOT NULL DEFAULT FALSE")
+	}
+	for _, f := range col.fields {
+		if !f.is_multi() {
+			cols = append(cols, build_column_def(f))
+		}
+	}
+	_ = try st.tx.exec("CREATE TABLE " + col.name + " (" + strings.join(cols, ", ") + ")")
+	for _, f := range col.fields {
+		if f.is_multi() {
+			try create_junction_table(st.tx, col.name, f)
+		}
+	}
+	for _, idx := range col.indexes {
+		try create_user_index(st.tx, col.name, idx)
+	}
+	return rebuild_search_index(st.tx, col)
+}
+
+// Changes a collection to what updated says. A field of updated is the same as an old one if they
+// have the same id, or the same name if it has no id. So a field with a new name is renamed, and
+// keeps its values. A new name renames the collection.
+pub fn (st *SchemaTx) update_collection(name str, updated Collection) (*Collection, error) {
+	return st.update_with(name, updated, map[str]str{})
+}
+
+// Like update_collection. using has SQL expressions that convert old values, by new field name.
+fn (st *SchemaTx) update_with(name str, updated Collection, using map[str]str) (*Collection, error) {
+	old := try st.must_get(name)
+	next := *old
+	if updated.name != "" {
+		next.name = updated.name
+	}
+	if next.name != old.name && st.get(next.name) != nil {
+		return nil, conflict("collection_exists", "collection already exists: " + next.name)
+	}
+	next.fields = make([]Field, len(updated.fields))
+	copy(next.fields, updated.fields)
+	next.rules = updated.rules
+	next.revision = old.revision + 1
+	now := time.now()
+	next.updated_at = time.format_rfc3339(now)
+
+	if old.kind == .view {
+		if updated.view_query != "" {
+			next.view_query = updated.view_query
+		}
+		delete(st.cols, old.name)
+		try prepare_view(st, &next)
+	} else {
+		if updated.auth_options != nil {
+			next.auth_options = updated.auth_options
+		}
+		if next.name != old.name && next.storage_key == "" {
+			next.storage_key = old.name
+		}
+		pairs := pair_fields(old, &next)
+		assign_field_ids(next.fields)
+		next.indexes = rename_index_columns(updated.indexes, old, &next, pairs)
+		others := map[str]*Collection{}
+		for k, c := range st.cols {
+			if k != old.name {
+				others[k] = c
+			}
+		}
+		// Fields that refer to the collection itself follow its new name.
+		if next.name != old.name {
+			for i := 0; i < len(next.fields); i++ {
+				if next.fields[i].kind == .relation && next.fields[i].target == old.name {
+					next.fields[i].target = next.name
+				}
+			}
+		}
+		try validate_collection_def(&next, others)
+		try st.alter_tables(old, &next, pairs, using)
+		delete(st.cols, old.name)
+	}
+	st.cols[next.name] = &next
+	st.touched[next.name] = true
+	try st.store_definition(&next, now)
+	if next.name != old.name {
+		try st.move_references(old.name, next.name, now)
+	}
+	return &next, nil
+}
+
+fn (st *SchemaTx) store_definition(col *Collection, now time.Time) error {
+	schema_json := try stored_schema_json(col)
+	_ = try st.tx.exec(
+		"UPDATE _collections SET name = $1, schema_json = $2, revision = $3, updated_at = $4 WHERE id = $5",
+		col.name,
+		schema_json,
+		col.revision,
+		now,
+		col.id,
+	)
+	return nil
+}
+
+// For each new field, returns the position of the old field that it was, or -1.
+fn pair_fields(old *Collection, next *Collection) []i64 {
+	out := make([]i64, len(next.fields))
+	used := map[i64]bool{}
+	for i, nf := range next.fields {
+		out[i] = -1
+		for j, of := range old.fields {
+			if nf.id != "" && nf.id == of.id {
+				out[i] = j
+				used[j] = true
+			}
+		}
+	}
+	for i, nf := range next.fields {
+		if out[i] >= 0 {
+			continue
+		}
+		for j, of := range old.fields {
+			if !used[j] && nf.name == of.name {
+				out[i] = j
+				used[j] = true
+				next.fields[i].id = of.id
+			}
+		}
+	}
+	return out
+}
+
+// Indexes that still name a renamed field get its new name.
+fn rename_index_columns(indexes []IndexDef, old *Collection, next *Collection, pairs []i64) []IndexDef {
+	renamed := map[str]str{}
+	for i, j := range pairs {
+		if j >= 0 && old.fields[j].name != next.fields[i].name {
+			renamed[old.fields[j].name] = next.fields[i].name
+		}
+	}
+	out := make([]IndexDef, 0, len(indexes))
+	for _, idx := range indexes {
+		cols := make([]str, 0, len(idx.columns))
+		for _, c := range idx.columns {
+			if !next.has_column(c) {
+				c = renamed[c] or c
+			}
+			cols = append(cols, c)
+		}
+		out = append(out, IndexDef{name: idx.name, columns: cols, unique: idx.unique})
+	}
+	return out
+}
+
+fn (st *SchemaTx) alter_tables(old *Collection, next *Collection, pairs []i64, using map[str]str) error {
+	tx := st.tx
+	for _, idx := range old.indexes {
+		_ = try tx.exec("DROP INDEX IF EXISTS idx_" + old.name + "_" + idx.name)
+	}
+	_ = try tx.exec("DROP TABLE IF EXISTS " + search_table_name(old.name))
+
+	kept := map[i64]bool{}
+	for _, j := range pairs {
+		if j >= 0 {
+			kept[j] = true
+		}
+	}
+	for j, of := range old.fields {
+		if !kept[j] {
+			try drop_field(tx, old.name, of)
+		}
+	}
+
+	table := next.name
+	if next.name != old.name {
+		_ = try tx.exec("ALTER TABLE " + old.name + " RENAME TO " + next.name)
+		for j, of := range old.fields {
+			if kept[j] && of.is_multi() {
+				try rename_junction(tx, junction_table_name(old.name, of.name), junction_table_name(next.name, of.name))
+			}
+		}
+	}
+
+	// Two steps, so that fields can swap names.
+	for step := range 2 {
+		for i, j := range pairs {
+			if j < 0 || old.fields[j].name == next.fields[i].name {
+				continue
+			}
+			from_name := old.fields[j].name
+			to_name := "tmp__" + strconv.itoa(i)
+			if step == 1 {
+				from_name = to_name
+				to_name = next.fields[i].name
+			}
+			if old.fields[j].is_multi() {
+				try rename_junction(tx, junction_table_name(table, from_name), junction_table_name(table, to_name))
+			} else {
+				_ = try tx.exec("ALTER TABLE " + table + " RENAME COLUMN " + from_name + " TO " + to_name)
+			}
+		}
+	}
+
+	for i, j := range pairs {
+		nf := next.fields[i]
+		if j < 0 {
+			try add_field(tx, table, nf)
+			continue
+		}
+		of := old.fields[j]
+		of.name = nf.name
+		if of.kind == .relation && of.target == old.name {
+			of.target = next.name
+		}
+		try st.change_field(table, of, nf, using[nf.name] or "")
+	}
+	for _, idx := range next.indexes {
+		try create_user_index(tx, table, idx)
+	}
+	return rebuild_search_index(tx, next)
+}
+
+fn rename_junction(tx *emsql.Tx, old_name str, new_name str) error {
+	_ = try tx.exec("DROP INDEX IF EXISTS idx_" + old_name + "_val")
+	_ = try tx.exec("ALTER TABLE " + old_name + " RENAME TO " + new_name)
+	_ = try tx.exec("CREATE INDEX idx_" + new_name + "_val ON " + new_name + " (value, record_id)")
+	return nil
+}
+
+fn add_field(tx *emsql.Tx, table str, f Field) error {
+	if f.is_multi() {
+		return create_junction_table(tx, table, f)
+	}
+	nullable := f
+	nullable.required = false
+	_ = try tx.exec("ALTER TABLE " + table + " ADD COLUMN " + build_column_def(nullable))
+	try fill_default(tx, table, f)
+	if f.required {
+		_ = try tx.exec("ALTER TABLE " + table + " ALTER COLUMN " + f.name + " SET NOT NULL")
+	}
+	return nil
+}
+
+// Gives records without a value the default.
+fn fill_default(tx *emsql.Tx, table str, f Field) error {
+	if f.default_value == nil || f.is_multi() {
+		return nil
+	}
+	value := default_sql_arg(f)
+	if value == nil {
+		return nil
+	}
+	_ = try tx.exec("UPDATE " + table + " SET " + f.name + " = $1 WHERE " + f.name + " IS NULL", value)
+	return nil
+}
+
+fn default_sql_arg(f Field) any {
+	if f.kind == .datetime && f.default_value.kind == .string && f.default_value.s == "@now" {
+		return time.now()
+	}
+	if f.kind == .json {
+		return *f.default_value
+	}
+	return coerce_arg_for_field(json_val_to_sql_arg(*f.default_value), &f, f.name)
+}
+
+fn drop_field(tx *emsql.Tx, table str, f Field) error {
+	if f.is_multi() {
+		_ = try tx.exec("DROP TABLE IF EXISTS " + junction_table_name(table, f.name))
+		return nil
+	}
+	try drop_constraints(tx, table, f.name, []str{"UNIQUE", "FOREIGN KEY"})
+	_ = try tx.exec("ALTER TABLE " + table + " DROP COLUMN " + f.name)
+	return nil
+}
+
+// Drops the constraints of these kinds that are on just this column. Their names say little, as
+// tables and columns can have been renamed, so this looks at what they are.
+fn drop_constraints(tx *emsql.Tx, table str, column str, kinds []str) error {
+	names := []str{}
+	try for row := range tx.query("SELECT sql FROM emsql_schema WHERE type = 'table' AND name = $1", table) {
+		for line := range strings.lines(try row.get<str>("sql")) {
+			rest := strings.trim_space(line)
+			if !strings.has_prefix(rest, "CONSTRAINT ") {
+				continue
+			}
+			name, what, _ := strings.cut(rest[11:], " ")
+			for _, kind := range kinds {
+				start := kind + " (" + column + ")"
+				if kind == "CHECK" {
+					start = kind + " (" + column + " IN ("
+				}
+				if strings.has_prefix(what, start) {
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	for _, name := range names {
+		_ = try tx.exec("ALTER TABLE " + table + " DROP CONSTRAINT " + name)
+	}
+	return nil
+}
+
+fn same_strings(a []str, b []str) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i, s := range a {
+		if s != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn (st *SchemaTx) change_field(table str, of Field, nf Field, using str) error {
+	tx := st.tx
+	junction := junction_table_name(table, nf.name)
+	type_changed := of.kind != nf.kind
+	if type_changed || using != "" {
+		if !st.convert {
+			return bad_request("incompatible_field_change", "changing the type of field '" + nf.name + "' requires a migration")
+		}
+		if of.kind == .password || nf.kind == .password || of.is_multi() != nf.is_multi() {
+			return bad_request("incompatible_field_change", "field '" + nf.name + "' cannot be converted from " + of.kind.name() + " to " + nf.kind.name())
+		}
+	}
+
+	if of.is_multi() && nf.is_multi() {
+		if of.kind == .relation && (type_changed || of.target != nf.target || of.on_delete != nf.on_delete) {
+			try drop_constraints(tx, junction, "value", []str{"FOREIGN KEY"})
+		}
+		if nf.kind == .relation && (type_changed || of.target != nf.target || of.on_delete != nf.on_delete) {
+			_ = try tx.exec("ALTER TABLE " + junction + " ADD FOREIGN KEY (value) " + junction_references_sql(nf))
+		}
+		return nil
+	}
+	if of.is_multi() {
+		// The last value stays, as in PocketBase.
+		nullable := nf
+		nullable.required = false
+		_ = try tx.exec("ALTER TABLE " + table + " ADD COLUMN " + build_column_def(nullable))
+		_ = try tx.exec("UPDATE " + table + " SET " + nf.name + " = (SELECT j.value FROM " + junction + " j WHERE j.record_id = " + table + ".id ORDER BY j.ord DESC LIMIT 1)")
+		_ = try tx.exec("DROP TABLE " + junction)
+		if nf.required {
+			_ = try tx.exec("ALTER TABLE " + table + " ALTER COLUMN " + nf.name + " SET NOT NULL")
+		}
+		return nil
+	}
+	if nf.is_multi() {
+		try create_junction_table(tx, table, nf)
+		_ = try tx.exec("INSERT INTO " + junction + " (record_id, value, ord) SELECT id, " + nf.name + ", 0 FROM " + table + " WHERE " + nf.name + " IS NOT NULL AND " + nf.name + " != ''")
+		return drop_field(tx, table, of)
+	}
+
+	values_changed := type_changed || !same_strings(of.values, nf.values)
+	relation_changed := type_changed || of.target != nf.target || of.on_delete != nf.on_delete
+	if of.kind == .select && values_changed {
+		try drop_constraints(tx, table, nf.name, []str{"CHECK"})
+	}
+	if of.kind == .relation && relation_changed {
+		try drop_constraints(tx, table, nf.name, []str{"FOREIGN KEY"})
+	}
+	if of.unique && !nf.unique {
+		try drop_constraints(tx, table, nf.name, []str{"UNIQUE"})
+	}
+	if type_changed || using != "" {
+		if of.sql_type() != nf.sql_type() || using != "" {
+			if using == "" {
+				using = "CAST(" + nf.name + " AS " + nf.sql_type() + ")"
+			}
+			_ = try tx.exec("ALTER TABLE " + table + " ALTER COLUMN " + nf.name + " TYPE " + nf.sql_type() + " USING " + using)
+		}
+		if nf.kind == .relation || nf.kind == .select {
+			_ = try tx.exec("UPDATE " + table + " SET " + nf.name + " = NULL WHERE " + nf.name + " = ''")
+		}
+	}
+	if nf.kind == .select && values_changed {
+		_ = try tx.exec("ALTER TABLE " + table + " ADD " + select_check_sql(nf))
+	}
+	if nf.kind == .relation && relation_changed {
+		_ = try tx.exec("ALTER TABLE " + table + " ADD FOREIGN KEY (" + nf.name + ") " + references_sql(nf))
+	}
+	if nf.unique && !of.unique {
+		_ = try tx.exec("ALTER TABLE " + table + " ADD UNIQUE (" + nf.name + ")")
+	}
+	if of.required != nf.required {
+		if nf.required {
+			try fill_default(tx, table, nf)
+			_ = try tx.exec("ALTER TABLE " + table + " ALTER COLUMN " + nf.name + " SET NOT NULL")
+		} else {
+			_ = try tx.exec("ALTER TABLE " + table + " ALTER COLUMN " + nf.name + " DROP NOT NULL")
+		}
+	}
+	return nil
+}
+
+// Changes everything else that names a collection after it was renamed.
+fn (st *SchemaTx) move_references(old_name str, new_name str, now time.Time) error {
+	changed := []*Collection{}
+	for _, c := range st.cols {
+		moved := false
+		copy_of := *c
+		copy_of.fields = make([]Field, len(c.fields))
+		copy(copy_of.fields, c.fields)
+		for i := 0; i < len(copy_of.fields); i++ {
+			if copy_of.fields[i].kind == .relation && copy_of.fields[i].target == old_name {
+				copy_of.fields[i].target = new_name
+				moved = true
+			}
+		}
+		if moved {
+			copy_of.revision++
+			changed = append(changed, &copy_of)
+		}
+	}
+	for _, c := range changed {
+		st.cols[c.name] = c
+		try st.store_definition(c, now)
+	}
+	for _, table := range []str{"_sessions", "_action_tokens", "_oauth_links", "_oauth_states", "_passkeys", "_webhooks"} {
+		_ = try st.tx.exec("UPDATE " + table + " SET collection = $1 WHERE collection = $2", new_name, old_name)
+	}
+	keys := map[str]str{}
+	try for row := range st.tx.query("SELECT id, scopes_json FROM _api_keys") {
+		var scopes []ApiKeyScope
+		raw := try row.get<str>("scopes_json")
+		try json.unmarshal([]u8(raw), &scopes)
+		moved := false
+		for i := 0; i < len(scopes); i++ {
+			if scopes[i].collection == old_name {
+				scopes[i].collection = new_name
+				moved = true
+			}
+		}
+		if moved {
+			keys[try row.get<str>("id")] = str(try json.marshal(&scopes))
+		}
+	}
+	for id, scopes_json := range keys {
+		_ = try st.tx.exec("UPDATE _api_keys SET scopes_json = $1 WHERE id = $2", scopes_json, id)
+	}
+	st.refs_moved = true
+	return nil
+}
+
+pub fn (st *SchemaTx) delete_collection(name str) error {
+	col := try st.must_get(name)
+	for _, c := range st.cols {
+		if c.name == name || c.kind == .view {
+			continue
+		}
+		for _, f := range c.fields {
+			if f.kind == .relation && f.target == name {
+				return conflict("collection_in_use", "field '" + f.name + "' of collection '" + c.name + "' refers to '" + name + "'; remove it first")
+			}
+		}
+	}
+	if col.kind != .view {
+		for _, f := range col.fields {
+			if f.is_multi() {
+				_ = try st.tx.exec("DROP TABLE IF EXISTS " + junction_table_name(col.name, f.name))
+			}
+		}
+		_ = try st.tx.exec("DROP TABLE IF EXISTS " + search_table_name(col.name))
+		_ = try st.tx.exec("DROP TABLE " + col.name)
+		st.drop_files = append(st.drop_files, col.files_prefix())
+	}
+	if col.kind == .auth {
+		for _, table := range []str{"_sessions", "_action_tokens", "_oauth_links", "_oauth_states", "_passkeys"} {
+			_ = try st.tx.exec("DELETE FROM " + table + " WHERE collection = $1", col.name)
+		}
+	}
+	_ = try st.tx.exec("DELETE FROM _collections WHERE id = $1", col.id)
+	delete(st.cols, name)
+	return nil
+}
+
+// Changes one field, or adds it if the collection has none with this name.
+pub fn (st *SchemaTx) put_field(collection str, field Field) error {
+	return st.put_field_using(collection, field.name, field, "")
+}
+
+fn (st *SchemaTx) put_field_using(collection str, name str, field Field, using str) error {
+	col := try st.must_get(collection)
+	next := *col
+	next.fields = make([]Field, len(col.fields))
+	copy(next.fields, col.fields)
+	at := -1
+	for i, f := range next.fields {
+		if f.name == name {
+			at = i
+		}
+	}
+	if field.name == "" {
+		field.name = name
+	}
+	if at >= 0 {
+		field.id = next.fields[at].id
+		next.fields[at] = field
+	} else {
+		next.fields = append(next.fields, field)
+	}
+	conversions := map[str]str{}
+	if using != "" {
+		conversions[field.name] = using
+	}
+	_ = try st.update_with(collection, next, conversions)
+	return nil
+}
+
+pub fn (st *SchemaTx) remove_field(collection str, name str) error {
+	col := try st.must_get(collection)
+	next := *col
+	next.fields = []Field{}
+	for _, f := range col.fields {
+		if f.name != name {
+			next.fields = append(next.fields, f)
+		}
+	}
+	if len(next.fields) == len(col.fields) {
+		return not_found("collection '" + collection + "' has no field '" + name + "'")
+	}
+	_ = try st.update_collection(collection, next)
+	return nil
+}
+
+// Renames a field. Rules that use it have to be changed too.
+pub fn (st *SchemaTx) rename_field(collection str, name str, to str) error {
+	col := try st.must_get(collection)
+	f := col.find_field(name)
+	if f == nil {
+		return not_found("collection '" + collection + "' has no field '" + name + "'")
+	}
+	renamed := *f
+	renamed.name = to
+	return st.put_field_using(collection, name, renamed, "")
+}
+
+pub fn (st *SchemaTx) rename_collection(name str, to str) error {
+	col := try st.must_get(name)
+	next := *col
+	next.name = to
+	_ = try st.update_collection(name, next)
+	return nil
+}
+
+pub fn (st *SchemaTx) set_rules(collection str, rules Rules) error {
+	col := try st.must_get(collection)
+	next := *col
+	next.rules = rules
+	_ = try st.update_collection(collection, next)
+	return nil
+}
+
+// Makes a collection what def says: changes the one with the same id or name, or creates it.
+pub fn (st *SchemaTx) save_collection(def Collection) error {
+	existing := st.find_by_id(def.id)
+	if existing == nil {
+		existing = st.get(def.name)
+	}
+	if existing == nil {
+		_ = try st.create_collection(def)
+		return nil
+	}
+	if def.auth_options == nil && existing.kind == .auth {
+		def.auth_options = &AuthOptions{}
+	}
+	_ = try st.update_collection(existing.name, def)
+	return nil
+}
+
+// Refuses rules that name fields which do not exist.
+fn (st *SchemaTx) check_rules(col *Collection) error {
+	store := new_schema_store()
+	store.replace_all(st.cols)
+	errs := map[str]str{}
+	for name, r := range rules_by_name(col.rules) {
+		if strings.trim_space(*r) == "" {
+			continue
+		}
+		_, err := compile_filter_expr(store, col, *r, guest_auth(), nil, "t0", []any{}, []str{}, map[str]str{})
+		if err != nil {
+			errs["rules." + name] = as_api_error(err).message
+		}
+	}
+	if len(errs) > 0 {
+		return validation_error("invalid collection rules", errs)
+	}
+	return nil
+}
+
+// Refuses changes that break the query of a view collection.
+fn (st *SchemaTx) check_views() error {
+	for _, c := range st.cols {
+		if c.kind != .view {
+			continue
+		}
+		_ = st.tx.columns("SELECT * FROM " + c.source_sql() + " t0") catch err {
+			return bad_request("view_broken", "this breaks view collection '" + c.name + "': " + err.error())
+		}
+	}
+	return nil
+}
+
+// Changes the parts of a collection that are in raw, and leaves the others.
+fn (st *SchemaTx) patch_collection(name str, raw map[str]json.Value) (*Collection, error) {
+	current := try st.must_get(name)
+	body := json.object_val(raw)
+	var def Collection
+	json.unmarshal(try json.marshal(&body), &def) catch err {
+		return nil, bad_request("invalid_json", err.error())
+	}
+	if _, ok := raw["fields"]; !ok {
+		def.fields = current.fields
+	}
+	if _, ok := raw["indexes"]; !ok {
+		def.indexes = current.indexes
+	}
+	if _, ok := raw["rules"]; !ok {
+		def.rules = current.rules
+	}
+	return st.update_collection(name, def)
+}

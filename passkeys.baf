@@ -1,0 +1,556 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/rsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"strings"
+	"time"
+	"uuid"
+)
+
+// Passkeys (WebAuthn level 2). The browser makes a key pair for this site, and signs in by signing
+// a challenge. Attestation is not asked for, so any authenticator will do, but it has to check the
+// user with a PIN, fingerprint or the like.
+
+const passkey_timeout_sec i64 = 300
+const max_passkeys i64 = 20
+
+pub type PasskeyInfo struct {
+	pub id         str
+	pub name       str
+	pub created_at str
+	@json.omit_empty()
+	pub last_used_at str
+}
+
+pub type PasskeyChallenge struct {
+	pub challenge_id str
+	// The argument of navigator.credentials.create or .get, in the JSON form of WebAuthn.
+	@json.rename("publicKey")
+	pub public_key json.Value
+}
+
+pub type PasskeyResponse struct {
+	@json.rename("clientDataJSON")
+	pub client_data str
+	@json.rename("attestationObject")
+	pub attestation_object str
+	@json.rename("authenticatorData")
+	pub authenticator_data str
+	pub signature          str
+}
+
+// PasskeyCredential is what the browser returns, with binary values in base64url.
+pub type PasskeyCredential struct {
+	pub id       str
+	pub response PasskeyResponse
+}
+
+type ClientData struct {
+	@json.rename("type")
+	pub kind      str
+	pub challenge str
+	pub origin    str
+}
+
+// Browsers bind passkeys to a domain, which is that of app_url.
+fn (a *App) passkey_domain() (str, error) {
+	u := url.parse(a.get_settings().app_url) catch {
+		return "", bad_request("passkeys_misconfigured", "app_url in the settings is not a URL")
+	}
+	host := u.hostname()
+	if host == "" {
+		return "", bad_request("passkeys_misconfigured", "passkeys need app_url in the settings")
+	}
+	return host, nil
+}
+
+fn origin_of(raw str) str {
+	u := url.parse(raw) catch {
+		return ""
+	}
+	if u.host == "" {
+		return ""
+	}
+	return strings.to_lower(u.scheme + "://" + u.host)
+}
+
+// app_url, and the CORS origins on the same domain.
+fn (a *App) is_passkey_origin(origin str, domain str) bool {
+	s := a.get_settings()
+	if strings.to_lower(origin) == origin_of(s.app_url) {
+		return true
+	}
+	for _, allowed := range s.cors_origins {
+		u := url.parse(allowed) catch {
+			continue
+		}
+		on_domain := u.hostname() == domain || strings.has_suffix(u.hostname(), "." + domain)
+		if on_domain && strings.to_lower(origin) == origin_of(allowed) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (a *App) get_passkey_collection(name str) (*Collection, error) {
+	col := try a.get_auth_collection(name)
+	if !col.auth_settings().passkey.enabled {
+		return nil, forbidden("passkeys are not enabled for '" + name + "'")
+	}
+	return col, nil
+}
+
+fn str_obj(pairs map[str]str) map[str]json.Value {
+	out := map[str]json.Value{}
+	for k, v := range pairs {
+		out[k] = json.string_val(v)
+	}
+	return out
+}
+
+// Remembers a challenge for a few minutes, and returns its id and the challenge.
+fn (a *App) new_passkey_challenge(purpose str, col *Collection, record_id str) (str, str, error) {
+	challenge := random_token(32)
+	id := try a.add_action_token(purpose, col.name, record_id, time.seconds(passkey_timeout_sec), challenge)
+	return id, challenge, nil
+}
+
+fn (a *App) use_passkey_challenge(purpose str, col *Collection, challenge_id str) (ActionToken, error) {
+	var found ActionToken
+	try translate_db_error(a.db.write(tx => {
+		found = try a.find_action_token(tx, purpose, col.name, challenge_id)
+		_ = try tx.exec("DELETE FROM _action_tokens WHERE id = $1", found.id)
+		return nil
+	}))
+	if !found.expires_at.after(time.now()) {
+		return found, bad_request("expired_token", "the challenge has expired")
+	}
+	return found, nil
+}
+
+fn check_owner(auth AuthContext, col *Collection) error {
+	if auth.is_admin || auth.collection != col.name || auth.record_id == "" {
+		return unauthorized("sign in as a record of '" + col.name + "' first")
+	}
+	return nil
+}
+
+pub fn (a *App) begin_passkey_registration(auth AuthContext, col_name str) (PasskeyChallenge, error) {
+	col := try a.get_passkey_collection(col_name)
+	try check_owner(auth, col)
+	domain := try a.passkey_domain()
+	id, challenge, err := a.new_passkey_challenge("passkey_register", col, auth.record_id)
+	if err != nil {
+		return PasskeyChallenge{}, err
+	}
+	params := []json.Value{}
+	for _, alg := range []i64{cose_es256, cose_eddsa, cose_rs256} {
+		params = append(params, json.object_val(map[str]json.Value{"type": json.string_val("public-key"), "alg": json.number_val(f64(alg))}))
+	}
+	exclude := []json.Value{}
+	try a.db.read(tx => {
+		try for row := range tx.query("SELECT credential_id FROM _passkeys WHERE collection = $1 AND record_id = $2", col.name, auth.record_id) {
+			exclude = append(exclude, json.object_val(str_obj(map[str]str{"type": "public-key", "id": try row.get<str>("credential_id")})))
+		}
+		return nil
+	})
+	// Not the record id itself, which the browser would show to anyone with the device.
+	handle := sha256.sum256([]u8(col.id + "/" + auth.record_id))
+	email := auth.record["email"].s
+	return PasskeyChallenge{
+		challenge_id: id,
+		public_key: json.object_val(map[str]json.Value{
+			"challenge": json.string_val(challenge),
+			"rp": json.object_val(str_obj(map[str]str{"id": domain, "name": a.get_settings().app_name})),
+			"user": json.object_val(str_obj(map[str]str{"id": base64.raw_url.encode_to_string(handle[:]), "name": email, "displayName": email})),
+			"pubKeyCredParams": json.array_val(params),
+			"excludeCredentials": json.array_val(exclude),
+			"authenticatorSelection": json.object_val(str_obj(map[str]str{"residentKey": "required", "userVerification": "required"})),
+			"attestation": json.string_val("none"),
+			"timeout": json.number_val(f64(passkey_timeout_sec * 1000)),
+		}),
+	}, nil
+}
+
+pub fn (a *App) finish_passkey_registration(auth AuthContext, col_name str, challenge_id str, name str, cred PasskeyCredential) (PasskeyInfo, error) {
+	col := try a.get_passkey_collection(col_name)
+	try check_owner(auth, col)
+	challenge := try a.use_passkey_challenge("passkey_register", col, challenge_id)
+	if challenge.record_id != auth.record_id {
+		return PasskeyInfo{}, unauthorized("the challenge is for another user")
+	}
+	_ = try a.check_client_data(cred, "webauthn.create", challenge.data)
+	object := try decode_b64(cred.response.attestation_object)
+	decoded, _, cerr := decode_cbor(object, 0)
+	if cerr != nil {
+		return PasskeyInfo{}, bad_passkey(cerr.error())
+	}
+	data := try a.check_authenticator_data(decoded.text["authData"].bytes)
+	if len(data.credential_id) == 0 {
+		return PasskeyInfo{}, bad_passkey("there is no key in the answer")
+	}
+	// Refuses keys that could not be used later.
+	_ = try parse_cose_key(data.public_key)
+
+	if strings.trim_space(name) == "" {
+		name = "Passkey"
+	}
+	if len(name) > 100 {
+		return PasskeyInfo{}, validation_error("invalid passkey", map[str]str{"name": "must be at most 100 bytes"})
+	}
+	now := time.now()
+	info := PasskeyInfo{id: uuid.new_v7().string(), name: strings.trim_space(name), created_at: time.format_rfc3339(now)}
+	try translate_db_error(a.db.write(tx => {
+		count := i64(0)
+		try for row := range tx.query("SELECT COUNT(*) AS n FROM _passkeys WHERE collection = $1 AND record_id = $2", col.name, auth.record_id) {
+			count = try row.get<i64>("n")
+		}
+		if count >= max_passkeys {
+			return bad_request("too_many_passkeys", "delete a passkey first")
+		}
+		_ = try tx.exec(
+			"INSERT INTO _passkeys (id, collection, record_id, name, credential_id, public_key, sign_count, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+			info.id,
+			col.name,
+			auth.record_id,
+			info.name,
+			base64.raw_url.encode_to_string(data.credential_id),
+			base64.raw_url.encode_to_string(data.public_key),
+			data.sign_count,
+			now,
+		)
+		return nil
+	}))
+	return info, nil
+}
+
+pub fn (a *App) begin_passkey_login(col_name str) (PasskeyChallenge, error) {
+	col := try a.get_passkey_collection(col_name)
+	domain := try a.passkey_domain()
+	id, challenge, err := a.new_passkey_challenge("passkey_login", col, "")
+	if err != nil {
+		return PasskeyChallenge{}, err
+	}
+	// Without a list of keys the browser offers all that it has for this domain, so nobody has to
+	// type an email, and nobody can ask which emails have an account.
+	return PasskeyChallenge{
+		challenge_id: id,
+		public_key: json.object_val(map[str]json.Value{
+			"challenge": json.string_val(challenge),
+			"rpId": json.string_val(domain),
+			"userVerification": json.string_val("required"),
+			"timeout": json.number_val(f64(passkey_timeout_sec * 1000)),
+		}),
+	}, nil
+}
+
+pub fn (a *App) finish_passkey_login(col_name str, challenge_id str, cred PasskeyCredential, ua str, ip str) (AuthResult, error) {
+	col := try a.get_passkey_collection(col_name)
+	challenge := try a.use_passkey_challenge("passkey_login", col, challenge_id)
+	client_data := try a.check_client_data(cred, "webauthn.get", challenge.data)
+	raw := try decode_b64(cred.response.authenticator_data)
+	data := try a.check_authenticator_data(raw)
+	signature := try decode_b64(cred.response.signature)
+
+	now := time.now()
+	record_id := ""
+	try translate_db_error(a.db.write(tx => {
+		id := ""
+		public_key := ""
+		sign_count := i64(0)
+		owner := ""
+		try for row := range tx.query("SELECT id, record_id, public_key, sign_count FROM _passkeys WHERE credential_id = $1 AND collection = $2", strings.trim_right(cred.id, "="), col.name) {
+			id = try row.get<str>("id")
+			owner = try row.get<str>("record_id")
+			public_key = try row.get<str>("public_key")
+			sign_count = try row.get<i64>("sign_count")
+		}
+		if id == "" {
+			return unauthorized("unknown passkey")
+		}
+		hash := sha256.sum256(client_data)
+		signed := append(append([]u8{}, ...raw), ...hash[:])
+		key := try parse_cose_key(try decode_b64(public_key))
+		if !key.verify(signed, signature) {
+			return unauthorized("the passkey signature is wrong")
+		}
+		// Synced passkeys always say 0. Otherwise the count only goes up, unless there is a copy.
+		if (sign_count > 0 || data.sign_count > 0) && data.sign_count <= sign_count {
+			return unauthorized("this passkey may have been copied")
+		}
+		_ = try tx.exec("UPDATE _passkeys SET sign_count = $1, last_used_at = $2 WHERE id = $3", data.sign_count, now, id)
+		record_id = owner
+		return nil
+	}))
+	return a.finish_sign_in(col, record_id, SignIn{method: "passkey", user_agent: ua, ip: ip})
+}
+
+pub fn (a *App) list_passkeys(auth AuthContext, col_name str) ([]PasskeyInfo, error) {
+	col := try a.get_auth_collection(col_name)
+	try check_owner(auth, col)
+	out := []PasskeyInfo{}
+	try translate_db_error(a.db.read(tx => {
+		try for row := range tx.query("SELECT id, name, created_at, last_used_at FROM _passkeys WHERE collection = $1 AND record_id = $2 ORDER BY created_at", col.name, auth.record_id) {
+			info := PasskeyInfo{id: try row.get<str>("id"), name: try row.get<str>("name"), created_at: time.format_rfc3339(try row.get<time.Time>("created_at"))}
+			if used := try row.get<*time.Time>("last_used_at"); used != nil {
+				info.last_used_at = time.format_rfc3339(*used)
+			}
+			out = append(out, info)
+		}
+		return nil
+	}))
+	return out, nil
+}
+
+pub fn (a *App) delete_passkey(auth AuthContext, col_name str, id str) error {
+	col := try a.get_auth_collection(col_name)
+	try check_owner(auth, col)
+	return translate_db_error(a.db.write(tx => {
+		res := try tx.exec("DELETE FROM _passkeys WHERE id = $1 AND collection = $2 AND record_id = $3", id, col.name, auth.record_id)
+		if res.rows_affected == 0 {
+			return not_found("passkey not found")
+		}
+		return nil
+	}))
+}
+
+// --- The WebAuthn formats ---
+
+fn bad_passkey(message str) *ApiError {
+	return bad_request("invalid_passkey", message)
+}
+
+fn decode_b64(s str) ([]u8, error) {
+	data := base64.raw_url.decode_string(strings.trim_right(s, "=")) catch {
+		return nil, bad_passkey("expected base64url")
+	}
+	return data, nil
+}
+
+fn (a *App) check_client_data(cred PasskeyCredential, kind str, challenge str) ([]u8, error) {
+	raw := try decode_b64(cred.response.client_data)
+	var data ClientData
+	json.unmarshal(raw, &data) catch {
+		return nil, bad_passkey("clientDataJSON is not JSON")
+	}
+	if data.kind != kind {
+		return nil, bad_passkey("expected " + kind + ", but got " + data.kind)
+	}
+	if strings.trim_right(data.challenge, "=") != challenge {
+		return nil, unauthorized("the passkey answers another challenge")
+	}
+	if !a.is_passkey_origin(data.origin, try a.passkey_domain()) {
+		return nil, unauthorized("passkeys are not accepted from " + data.origin)
+	}
+	return raw, nil
+}
+
+type AuthenticatorData struct {
+	sign_count    i64
+	credential_id []u8
+	public_key    []u8
+}
+
+fn (a *App) check_authenticator_data(raw []u8) (AuthenticatorData, error) {
+	var out AuthenticatorData
+	if len(raw) < 37 {
+		return out, bad_passkey("authenticator data is too short")
+	}
+	want := sha256.sum256([]u8(try a.passkey_domain()))
+	if !bytes.equal(raw[:32], want[:]) {
+		return out, unauthorized("the passkey is for another site")
+	}
+	flags := raw[32]
+	if flags & 0x01 == 0 || flags & 0x04 == 0 {
+		return out, unauthorized("the passkey did not check the user")
+	}
+	for _, b := range raw[33:37] {
+		out.sign_count = out.sign_count << 8 | i64(b)
+	}
+	if flags & 0x40 != 0 {
+		// 16 bytes for the model of the authenticator, then the length of the id.
+		if len(raw) < 55 {
+			return out, bad_passkey("authenticator data is too short")
+		}
+		n := i64(raw[53]) << 8 | i64(raw[54])
+		if n == 0 || n > 1023 || len(raw) < 55 + n {
+			return out, bad_passkey("bad credential id")
+		}
+		out.credential_id = raw[55:55 + n]
+		_, end, err := decode_cbor(raw, 55 + n)
+		if err != nil {
+			return out, bad_passkey(err.error())
+		}
+		out.public_key = raw[55 + n:end]
+	}
+	return out, nil
+}
+
+const cose_es256 i64 = -7
+const cose_eddsa i64 = -8
+const cose_rs256 i64 = -257
+
+type CoseKey struct {
+	ec  *ecdsa.PublicKey
+	ed  *ed25519.PublicKey
+	rsa *rsa.PublicKey
+}
+
+fn parse_cose_key(raw []u8) (CoseKey, error) {
+	v, _, err := decode_cbor(raw, 0)
+	if err != nil {
+		return CoseKey{}, bad_passkey(err.error())
+	}
+	get := (k i64) CborValue => v.numbered[k] or CborValue{}
+	switch get(3).number {
+	case cose_es256:
+		x := get(-2).bytes
+		y := get(-3).bytes
+		if get(1).number != 2 || get(-1).number != 1 || len(x) != 32 || len(y) != 32 {
+			return CoseKey{}, bad_passkey("bad ES256 key")
+		}
+		point := append(append([]u8{4}, ...x), ...y)
+		key := ecdsa.new_public_key(.p256, point) catch {
+			return CoseKey{}, bad_passkey("bad ES256 key")
+		}
+		return CoseKey{ec: key}, nil
+	case cose_eddsa:
+		if get(1).number != 1 || get(-1).number != 6 {
+			return CoseKey{}, bad_passkey("bad Ed25519 key")
+		}
+		key := ed25519.new_public_key(get(-2).bytes) catch {
+			return CoseKey{}, bad_passkey("bad Ed25519 key")
+		}
+		return CoseKey{ed: key}, nil
+	case cose_rs256:
+		e := i64(0)
+		if get(1).number != 3 || len(get(-2).bytes) > 4 {
+			return CoseKey{}, bad_passkey("bad RSA key")
+		}
+		for _, b := range get(-2).bytes {
+			e = e << 8 | i64(b)
+		}
+		key := rsa.new_public_key(get(-1).bytes, e) catch {
+			return CoseKey{}, bad_passkey("bad RSA key")
+		}
+		return CoseKey{rsa: key}, nil
+	default:
+		return CoseKey{}, bad_passkey("this kind of key is not supported")
+	}
+}
+
+fn (k CoseKey) verify(message []u8, signature []u8) bool {
+	digest := sha256.sum256(message)
+	if k.ec != nil {
+		return ecdsa.verify_asn1(k.ec, digest[:], signature)
+	}
+	if k.ed != nil {
+		return ed25519.verify(k.ed, message, signature)
+	}
+	if k.rsa != nil {
+		return rsa.verify_pkcs1v15(k.rsa, .sha256, digest[:], signature)
+	}
+	return false
+}
+
+// CborValue holds the parts of CBOR that WebAuthn uses: integers, bytes, text, and maps by text
+// or by number.
+type CborValue struct {
+	number   i64
+	bytes    []u8
+	str_val  str
+	text     map[str]CborValue
+	numbered map[i64]CborValue
+}
+
+// Reads the value at a position, and returns it with the position after it.
+fn decode_cbor(data []u8, at i64) (CborValue, i64, error) {
+	return decode_cbor_depth(data, at, 0)
+}
+
+fn decode_cbor_depth(data []u8, at i64, depth i64) (CborValue, i64, error) {
+	broken := errors.new("malformed CBOR")
+	var out CborValue
+	if at >= len(data) || depth > 8 {
+		return out, at, broken
+	}
+	major := data[at] >> 5
+	n := i64(data[at] & 31)
+	at++
+	if n >= 24 {
+		// 24 to 27 mean that the number is in the next 1, 2, 4 or 8 bytes.
+		if n > 27 {
+			return out, at, broken
+		}
+		size := i64(1) << (n - 24)
+		if at + size > len(data) {
+			return out, at, broken
+		}
+		n = 0
+		for _, b := range data[at:at + size] {
+			n = n << 8 | i64(b)
+		}
+		at += size
+	}
+	if n < 0 {
+		return out, at, broken
+	}
+	switch major {
+	case 0:
+		out.number = n
+	case 1:
+		out.number = -1 - n
+	case 2, 3:
+		if n > len(data) - at {
+			return out, at, broken
+		}
+		if major == 2 {
+			out.bytes = data[at:at + n]
+		} else {
+			out.str_val = str(data[at:at + n])
+		}
+		at += n
+	case 4:
+		for i := 0; i < n; i++ {
+			_, next, err := decode_cbor_depth(data, at, depth + 1)
+			if err != nil {
+				return out, at, err
+			}
+			at = next
+		}
+	case 5:
+		out.text = map[str]CborValue{}
+		out.numbered = map[i64]CborValue{}
+		for i := 0; i < n; i++ {
+			if at >= len(data) {
+				return out, at, broken
+			}
+			is_text := data[at] >> 5 == 3
+			key, after_key, kerr := decode_cbor_depth(data, at, depth + 1)
+			if kerr != nil {
+				return out, at, kerr
+			}
+			value, next, verr := decode_cbor_depth(data, after_key, depth + 1)
+			if verr != nil {
+				return out, at, verr
+			}
+			if is_text {
+				out.text[key.str_val] = value
+			} else {
+				out.numbered[key.number] = value
+			}
+			at = next
+		}
+	case 7:
+	// true, false, null and floats, which no key uses.
+	default:
+		return out, at, broken
+	}
+	return out, at, nil
+}

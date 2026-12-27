@@ -1,0 +1,133 @@
+import (
+	"github.com/twharmon/emsql"
+	"strconv"
+	"strings"
+)
+
+// Full-text search. emsql has none, so each collection with searchable fields gets a table that
+// says which record has which words. Record writes keep it up to date.
+
+const max_search_words i64 = 8
+const max_search_word_bytes i64 = 64
+// Sorts after every other character, so it ends the range of words with some prefix.
+const last_char str = "\xf4\x8f\xbf\xbf"
+
+fn search_table_name(collection str) str {
+	return "_search_" + collection
+}
+
+fn has_searchable_fields(col *Collection) bool {
+	for _, f := range col.fields {
+		if f.searchable {
+			return true
+		}
+	}
+	return false
+}
+
+// Splits text into lowercase words of letters and digits. Other characters outside ASCII count as
+// letters.
+fn search_words(text str) []str {
+	out := []str{}
+	lower := strings.to_lower(text)
+	start := -1
+	for i := 0; i <= len(lower); i++ {
+		is_word := false
+		if i < len(lower) {
+			c := lower[i]
+			is_word = (c >= 'a' && c <= 'z') || is_digit(c) || c >= 128
+		}
+		if is_word && start < 0 {
+			start = i
+		} else if !is_word && start >= 0 {
+			if i - start <= max_search_word_bytes {
+				out = append(out, lower[start:i])
+			}
+			start = -1
+		}
+	}
+	return out
+}
+
+fn index_record(tx *emsql.Tx, col *Collection, rec Record) error {
+	table := search_table_name(col.name)
+	id := rec["id"].s
+	_ = try tx.exec("DELETE FROM " + table + " WHERE record_id = $1", id)
+	counts := map[str]i64{}
+	for _, f := range col.fields {
+		if !f.searchable {
+			continue
+		}
+		if v, ok := rec[f.name]; ok && v.kind == .string {
+			for _, w := range search_words(v.s) {
+				counts[w] = (counts[w] or 0) + 1
+			}
+		}
+	}
+	for w, n := range counts {
+		_ = try tx.exec("INSERT INTO " + table + " (word, record_id, n) VALUES ($1, $2, $3)", w, id, n)
+	}
+	return nil
+}
+
+// Makes the search table of a collection from its records.
+fn rebuild_search_index(tx *emsql.Tx, col *Collection) error {
+	if col.kind == .view {
+		return nil
+	}
+	table := search_table_name(col.name)
+	_ = try tx.exec("DROP TABLE IF EXISTS " + table)
+	if !has_searchable_fields(col) {
+		return nil
+	}
+	_ = try tx.exec("CREATE TABLE " + table + " (word TEXT NOT NULL, record_id TEXT NOT NULL REFERENCES " + col.name + "(id) ON DELETE CASCADE, n INTEGER NOT NULL, PRIMARY KEY (word, record_id))")
+	_ = try tx.exec("CREATE INDEX idx_" + table + "_record ON " + table + " (record_id)")
+
+	names := []str{"id"}
+	for _, f := range col.fields {
+		if f.searchable {
+			names = append(names, f.name)
+		}
+	}
+	last := ""
+	for {
+		batch := []Record{}
+		try for row := range tx.query("SELECT " + strings.join(names, ", ") + " FROM " + col.name + " WHERE id > $1 ORDER BY id LIMIT 500", last) {
+			batch = append(batch, row_to_record(col, row, admin_auth()))
+		}
+		for _, rec := range batch {
+			try index_record(tx, col, rec)
+			last = rec["id"].s
+		}
+		if len(batch) < 500 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// Returns a condition for records that have a word starting with each word of the search, and an
+// expression that says how often they do.
+fn compile_search(col *Collection, search str, args []any) (str, str, []any, error) {
+	if !has_searchable_fields(col) {
+		return "", "", args, bad_request("invalid_search", "collection '" + col.name + "' has no searchable fields")
+	}
+	words := dedupe_strings(search_words(search))
+	if len(words) == 0 {
+		return "FALSE", "", args, nil
+	}
+	if len(words) > max_search_words {
+		words = words[:max_search_words]
+	}
+	table := search_table_name(col.name)
+	conds := []str{}
+	ranges := []str{}
+	for _, w := range words {
+		args = append(args, w, w + last_char)
+		in_range := "s.word >= $" + strconv.itoa(len(args) - 1) + " AND s.word < $" + strconv.itoa(len(args))
+		conds = append(conds, "t0.id IN (SELECT s.record_id FROM " + table + " s WHERE " + in_range + ")")
+		ranges = append(ranges, "(" + in_range + ")")
+	}
+	score := "(SELECT sum(s.n) FROM " + table + " s WHERE s.record_id = t0.id AND (" + strings.join(ranges, " OR ") + "))"
+	return strings.join(conds, " AND "), score, args, nil
+}

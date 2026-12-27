@@ -1,0 +1,161 @@
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+const max_aggregate_rows i64 = 1000
+
+pub type AggregateOptions struct {
+	// What to work out: "count", "count(f)", "sum(f)", "avg(f)", "min(f)" or "max(f)".
+	pub select   []str
+	pub group_by []str
+	pub filter   str
+	// Group fields or names of the results, such as "-count" or "sum_total".
+	pub sort     str
+	pub limit    i64
+}
+
+pub type AggregateResult struct {
+	// One for each group. Results are named count, sum_f and so on.
+	pub items []Record
+}
+
+type AggregateColumn struct {
+	name  str
+	sql   str
+	field *Field
+	kind  FieldType
+}
+
+// Returns a scalar column that the caller can see.
+fn visible_scalar(col *Collection, name str, auth AuthContext) (*Field, error) {
+	f := col.find_field(name)
+	if !col.has_column(name) || (f != nil && (f.kind == .password || (f.hidden && !auth.is_admin))) {
+		return nil, bad_request("invalid_aggregate", "unknown field '" + name + "'")
+	}
+	return f, nil
+}
+
+fn parse_aggregate(col *Collection, item str, auth AuthContext) (AggregateColumn, error) {
+	if item == "count" {
+		return AggregateColumn{name: "count", sql: "COUNT(*)", kind: .int}, nil
+	}
+	op, rest, has_arg := strings.cut(item, "(")
+	if !has_arg || !strings.has_suffix(rest, ")") {
+		return AggregateColumn{}, bad_request("invalid_aggregate", "expected count or a function of a field, such as sum(total), but got '" + item + "'")
+	}
+	name := strings.trim_space(rest[:len(rest) - 1])
+	f := try visible_scalar(col, name, auth)
+	out := AggregateColumn{name: op + "_" + name, sql: strings.to_upper(op) + "(t0." + name + ")", field: f, kind: .float}
+	is_number := f != nil && (f.kind == .int || f.kind == .float)
+	switch op {
+	case "count":
+		out.kind = .int
+	case "sum", "avg":
+		if !is_number {
+			return AggregateColumn{}, bad_request("invalid_aggregate", op + " needs a number field, which '" + name + "' is not")
+		}
+	case "min", "max":
+		if f != nil && (f.kind == .bool || f.kind == .json) {
+			return AggregateColumn{}, bad_request("invalid_aggregate", op + " does not work with field '" + name + "'")
+		}
+	default:
+		return AggregateColumn{}, bad_request("invalid_aggregate", "unknown function '" + op + "'")
+	}
+	return out, nil
+}
+
+// Counts and adds up the records that the caller can list.
+pub fn (a *App) aggregate_records(col_name str, auth AuthContext, opts AggregateOptions) (AggregateResult, error) {
+	col := try a.get_collection(col_name)
+	bypass := try check_collection_access(col, "list", col.rules.list, auth)
+
+	columns := []AggregateColumn{}
+	groups := []str{}
+	for _, name := range opts.group_by {
+		f := try visible_scalar(col, name, auth)
+		if f != nil && f.kind == .json {
+			return AggregateResult{}, bad_request("invalid_aggregate", "cannot group by field '" + name + "'")
+		}
+		columns = append(columns, AggregateColumn{name: name, sql: "t0." + name, field: f})
+		groups = append(groups, "t0." + name)
+	}
+	wanted := opts.select
+	if len(wanted) == 0 {
+		wanted = []str{"count"}
+	}
+	for _, item := range wanted {
+		columns = append(columns, try parse_aggregate(col, item, auth))
+	}
+	by_name := map[str]str{}
+	exprs := []str{}
+	for _, c := range columns {
+		if _, twice := by_name[c.name]; twice {
+			return AggregateResult{}, bad_request("invalid_aggregate", "'" + c.name + "' is there twice")
+		}
+		by_name[c.name] = c.sql
+		exprs = append(exprs, c.sql)
+	}
+
+	args := []any{}
+	joins := []str{}
+	join_map := map[str]str{}
+	conds := []str{}
+	if !bypass && *col.rules.list != "" {
+		cf := try compile_filter_expr(a.schemas, col, *col.rules.list, auth, nil, "t0", args, joins, join_map)
+		conds = append(conds, "(" + cf.where_sql + ")")
+		args = cf.args
+		joins = cf.joins
+	}
+	if strings.trim_space(opts.filter) != "" {
+		cf := try compile_client_filter(a.schemas, col, opts.filter, auth, "t0", args, joins, join_map)
+		conds = append(conds, "(" + cf.where_sql + ")")
+		args = cf.args
+		joins = cf.joins
+	}
+
+	order := []str{}
+	for _, item := range split_csv_param(opts.sort) {
+		dir := " ASC"
+		if strings.has_prefix(item, "-") {
+			dir = " DESC"
+			item = item[1:]
+		}
+		sql, ok := by_name[item]
+		if !ok {
+			return AggregateResult{}, bad_request("invalid_sort", "sort by a group field or a result, not '" + item + "'")
+		}
+		order = append(order, sql + dir)
+	}
+	order = append(order, ...groups)
+
+	limit := opts.limit
+	if limit <= 0 || limit > max_aggregate_rows {
+		limit = max_aggregate_rows
+	}
+	q := "SELECT " + strings.join(exprs, ", ") + " FROM " + col.source_sql() + " t0" + joins_sql(joins)
+	if len(conds) > 0 {
+		q += " WHERE " + strings.join(conds, " AND ")
+	}
+	if len(groups) > 0 {
+		q += " GROUP BY " + strings.join(groups, ", ") + " ORDER BY " + strings.join(order, ", ")
+	}
+	q += " LIMIT " + strconv.itoa(limit)
+
+	items := []Record{}
+	err := a.db.read(tx => {
+		try for row := range tx.query(q, ...args) {
+			rec := map[str]json.Value{}
+			for i, c := range columns {
+				rec[c.name] = emsql_val_to_json(row.values[i])
+			}
+			items = append(items, rec)
+		}
+		return nil
+	})
+	if err != nil {
+		return AggregateResult{}, translate_db_error(err)
+	}
+	return AggregateResult{items: items}, nil
+}

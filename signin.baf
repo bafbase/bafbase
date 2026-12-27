@@ -1,0 +1,366 @@
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"github.com/twharmon/emsql"
+	"html/template"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+)
+
+// Ways to sign in besides a password: one-time codes and links, a second factor, and
+// impersonation. Every way ends in finish_sign_in.
+
+const default_otp_length i64 = 8
+const default_otp_duration_sec i64 = 180
+const default_mfa_duration_sec i64 = 1800
+const max_otp_attempts i64 = 5
+const max_active_otps i64 = 5
+const max_impersonation_sec i64 = 365 * 24 * 3600
+
+pub type OtpRequestResult struct {
+	pub otp_id str
+}
+
+pub type AuthMethods struct {
+	pub password PasskeyOptions
+	pub otp      OtpOptions
+	pub mfa      MfaOptions
+	pub passkey  PasskeyOptions
+	pub oauth    []PublicOAuthProvider
+}
+
+fn (a *App) get_auth_collection(name str) (*Collection, error) {
+	col := try a.get_collection(name)
+	if col.kind != .auth {
+		return nil, bad_request("not_auth_collection", "collection '" + name + "' is not an auth collection")
+	}
+	return col, nil
+}
+
+// How the records of a collection can sign in, for sign-in pages.
+pub fn (a *App) auth_methods(col_name str) (AuthMethods, error) {
+	col := try a.get_auth_collection(col_name)
+	opts := col.auth_settings()
+	// The rule can say how records are judged.
+	opts.mfa.rule = ""
+	return AuthMethods{
+		password: PasskeyOptions{enabled: true},
+		otp: opts.otp,
+		mfa: opts.mfa,
+		passkey: opts.passkey,
+		oauth: a.list_enabled_oauth_providers(),
+	}, nil
+}
+
+// SignIn says how someone proved who they are.
+type SignIn struct {
+	method     str // "password", "otp", "oauth" or "passkey"
+	// From the answer to the first method, if this is the second.
+	mfa_id     str
+	user_agent str
+	ip         str
+}
+
+// Starts a session for a record. If the collection wants a second factor, the first method only
+// gives an mfa_id, in an error with code "mfa_required". A passkey counts for both, because it
+// needs the device and a fingerprint or PIN.
+fn (a *App) finish_sign_in(col *Collection, record_id str, how SignIn) (AuthResult, error) {
+	opts := col.auth_settings().mfa
+	now := time.now()
+	if opts.enabled && how.method != "passkey" {
+		needs_mfa := true
+		if opts.rule != "" {
+			rec := try a.get_record(col.name, record_id, admin_auth(), nil, nil)
+			self := AuthContext{collection: col.name, record_id: record_id, record: rec, ip: how.ip}
+			try translate_db_error(a.db.read(tx => {
+				needs_mfa = try record_matches_rule(tx, a.schemas, col, record_id, &opts.rule, self)
+				return nil
+			}))
+		}
+		if needs_mfa && how.mfa_id == "" {
+			duration := opts.duration_sec
+			if duration <= 0 {
+				duration = default_mfa_duration_sec
+			}
+			mfa_id := try a.create_action_token("mfa", col.name, record_id, time.seconds(duration), how.method)
+			return AuthResult{}, &ApiError{status: 401, code: "mfa_required", message: "sign in with a second method too, and send this mfa_id with it", mfa_id: mfa_id}
+		}
+		if needs_mfa {
+			try translate_db_error(a.db.write(tx => {
+				first := try a.find_action_token(tx, "mfa", col.name, how.mfa_id)
+				if first.record_id != record_id {
+					return unauthorized("the two methods are for different users")
+				}
+				if first.data == how.method {
+					return unauthorized("the second method has to be another one than " + how.method)
+				}
+				if !first.expires_at.after(now) {
+					return unauthorized("the first sign-in has expired; start again")
+				}
+				_ = try tx.exec("DELETE FROM _action_tokens WHERE id = $1", first.id)
+				return nil
+			}))
+		}
+	}
+
+	rec := try a.get_record(col.name, record_id, admin_auth(), nil, nil)
+	access_tok, refresh_tok, exp, err := a.issue_session_tokens(col.name, record_id, false, how.user_agent, how.ip)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	return AuthResult{
+		access_token: access_tok,
+		refresh_token: refresh_tok,
+		expires_at: time.format_rfc3339(exp),
+		record: filter_hidden_record(col, rec),
+	}, nil
+}
+
+// --- One-time codes ---
+
+fn random_digits(n i64) str {
+	out := make([]u8, 0, n)
+	buf := make([]u8, 1)
+	for len(out) < n {
+		rand.fill(buf)
+		// Bytes from 250 up would make some digits more likely.
+		if buf[0] < 250 {
+			out = append(out, '0' + buf[0] % 10)
+		}
+	}
+	return str(out)
+}
+
+// Mails a code, and a link with the code in it. The answer is the same whether or not someone has
+// this email.
+pub fn (a *App) request_otp(col_name str, email str) (OtpRequestResult, error) {
+	col := try a.get_auth_collection(col_name)
+	opts := col.auth_settings().otp
+	if !opts.enabled {
+		return OtpRequestResult{}, forbidden("one-time codes are not enabled for '" + col.name + "'")
+	}
+	otp_id := uuid.new_v4().string()
+	rec_id, found, err := a.find_auth_record_id_by_email(col.name, email)
+	if err != nil {
+		return OtpRequestResult{}, err
+	}
+	if !found {
+		return OtpRequestResult{otp_id: otp_id}, nil
+	}
+	length := opts.length
+	if length <= 0 {
+		length = default_otp_length
+	}
+	duration := opts.duration_sec
+	if duration <= 0 {
+		duration = default_otp_duration_sec
+	}
+	code := random_digits(length)
+	to := strings.to_lower(strings.trim_space(email))
+	now := time.now()
+	try translate_db_error(a.db.write(tx => {
+		// A few codes can be open at once, so that asking for one does not end those of others.
+		_ = try tx.exec(
+			"DELETE FROM _action_tokens WHERE purpose = 'otp' AND collection = $1 AND record_id = $2 AND id NOT IN (SELECT t.id FROM _action_tokens t WHERE t.purpose = 'otp' AND t.collection = $1 AND t.record_id = $2 ORDER BY t.created_at DESC LIMIT " + strconv.itoa(max_active_otps - 1) + ")",
+			col.name,
+			rec_id,
+		)
+		_ = try tx.exec(
+			"INSERT INTO _action_tokens (id, purpose, collection, record_id, token_hash, expires_at, created_at, data) VALUES ($1, 'otp', $2, $3, $4, $5, $6, $7)",
+			otp_id,
+			col.name,
+			rec_id,
+			sha256_hex(otp_id + "/" + code),
+			now.add(time.seconds(duration)),
+			now,
+			to,
+		)
+		return nil
+	}))
+	s := a.get_settings()
+	link := strings.trim_suffix(s.app_url, "/") + "/otp?collection=" + col.name + "&otp_id=" + otp_id + "&code=" + code
+	esc_link := template.escape_string(link)
+	try a.send_mail(MailMessage{
+		to: []str{to},
+		subject: "Your " + s.app_name + " sign-in code",
+		text: "Your sign-in code is " + code + "\n\nOr sign in using this link:\n\n" + link + "\n\nIf you did not ask for it, ignore this email.",
+		html: "<h2>Sign in to " + template.escape_string(s.app_name) + "</h2><p>Your code is <strong>" + code + "</strong></p><p>Or <a href=\"" + esc_link + "\">sign in with this link</a>.</p><p>If you did not ask for it, ignore this email.</p>",
+	})
+	return OtpRequestResult{otp_id: otp_id}, nil
+}
+
+// Checks a code, uses it up, and returns the id of its record.
+fn (a *App) use_otp(col *Collection, otp_id str, code str) (str, error) {
+	wrong := unauthorized("invalid or expired code")
+	now := time.now()
+	record_id := ""
+	is_ok := false
+	// A wrong code is no error of the transaction, because the attempt has to be counted.
+	try translate_db_error(a.db.write(tx => {
+		hash := ""
+		sent_to := ""
+		attempts := i64(0)
+		var expires_at time.Time
+		try for row := range tx.query("SELECT record_id, token_hash, expires_at, attempts, data FROM _action_tokens WHERE id = $1 AND purpose = 'otp' AND collection = $2", otp_id, col.name) {
+			record_id = try row.get<str>("record_id")
+			hash = try row.get<str>("token_hash")
+			expires_at = try row.get<time.Time>("expires_at")
+			attempts = try row.get<i64>("attempts")
+			sent_to = try row.get<str>("data")
+		}
+		if record_id == "" {
+			return nil
+		}
+		matches := subtle.constant_time_compare([]u8(hash), []u8(sha256_hex(otp_id + "/" + strings.trim_space(code)))) == 1
+		if !matches && attempts + 1 < max_otp_attempts && expires_at.after(now) {
+			_ = try tx.exec("UPDATE _action_tokens SET attempts = attempts + 1 WHERE id = $1", otp_id)
+			return nil
+		}
+		_ = try tx.exec("DELETE FROM _action_tokens WHERE id = $1", otp_id)
+		if !matches || !expires_at.after(now) {
+			return nil
+		}
+		is_ok = true
+		// Whoever has the code can read the mail of this address.
+		_ = try tx.exec("UPDATE " + col.name + " SET verified = TRUE WHERE id = $1 AND email = $2 AND verified = FALSE", record_id, sent_to)
+		return nil
+	}))
+	if !is_ok {
+		return "", wrong
+	}
+	return record_id, nil
+}
+
+pub fn (a *App) login_with_otp(col_name str, otp_id str, code str, mfa_id str, ua str, ip str) (AuthResult, error) {
+	col := try a.get_auth_collection(col_name)
+	if !col.auth_settings().otp.enabled {
+		return AuthResult{}, forbidden("one-time codes are not enabled for '" + col.name + "'")
+	}
+	record_id := try a.use_otp(col, otp_id, code)
+	return a.finish_sign_in(col, record_id, SignIn{method: "otp", mfa_id: mfa_id, user_agent: ua, ip: ip})
+}
+
+// --- Email change ---
+
+// Mails a link to the new address. The email changes when it is confirmed.
+pub fn (a *App) request_email_change(auth AuthContext, col_name str, new_email str) error {
+	col := try a.get_auth_collection(col_name)
+	if auth.is_admin || auth.collection != col.name || auth.record_id == "" {
+		return unauthorized("sign in as a record of '" + col.name + "' first")
+	}
+	to := strings.to_lower(strings.trim_space(new_email))
+	if !is_valid_email(to) {
+		return validation_error("invalid email", map[str]str{"new_email": "must be a valid email address"})
+	}
+	_, taken, err := a.find_auth_record_id_by_email(col.name, to)
+	if err != nil {
+		return err
+	}
+	if taken {
+		return validation_error("invalid email", map[str]str{"new_email": "is already in use"})
+	}
+	tok := try a.create_action_token("change_email", col.name, auth.record_id, time.minutes(30), to)
+	s := a.get_settings()
+	link := strings.trim_suffix(s.app_url, "/") + "/confirm-email-change?collection=" + col.name + "&token=" + tok
+	return a.send_mail(MailMessage{
+		to: []str{to},
+		subject: "Confirm your new " + s.app_name + " email",
+		text: "Confirm your new email address using this link:\n\n" + link + "\n\nToken: " + tok,
+		html: "<h2>Confirm your new " + template.escape_string(s.app_name) + " email</h2><p><a href=\"" + template.escape_string(link) + "\">Confirm Email</a></p><p>Or use token: <code>" + template.escape_string(tok) + "</code></p>",
+	})
+}
+
+// Changes the email, marks it as verified and ends all sessions. Needs the password too, so that
+// a mistyped address does not hand over the account.
+pub fn (a *App) confirm_email_change(col_name str, token str, password str) error {
+	col := try a.get_auth_collection(col_name)
+	now := time.now()
+	return translate_db_error(a.db.write(tx => {
+		found := try a.find_action_token(tx, "change_email", col.name, token)
+		if !found.expires_at.after(now) {
+			return bad_request("expired_token", "token has expired")
+		}
+		hash := ""
+		try for row := range tx.query("SELECT password_hash FROM " + col.name + " WHERE id = $1", found.record_id) {
+			hash = try row.get<str>("password_hash")
+		}
+		if !verify_password_hash(hash, password) {
+			return validation_error("wrong password", map[str]str{"password": "is not correct"})
+		}
+		_ = try tx.exec("UPDATE " + col.name + " SET email = $1, verified = TRUE, updated_at = $2 WHERE id = $3", found.data, now, found.record_id)
+		_ = try tx.exec("DELETE FROM _sessions WHERE collection = $1 AND record_id = $2", col.name, found.record_id)
+		_ = try tx.exec("DELETE FROM _action_tokens WHERE collection = $1 AND record_id = $2", col.name, found.record_id)
+		return nil
+	}))
+}
+
+// --- Impersonation ---
+
+// Gives an admin an access token of another user. It cannot be refreshed, and deleting its session
+// ends it.
+pub fn (a *App) impersonate(admin AuthContext, col_name str, record_id str, duration_sec i64) (AuthResult, error) {
+	if !admin.is_admin {
+		return AuthResult{}, forbidden("only admins can impersonate")
+	}
+	col := try a.get_auth_collection(col_name)
+	rec := try a.get_record(col.name, record_id, admin_auth(), nil, nil)
+	if duration_sec <= 0 {
+		duration_sec = a.access_ttl_sec
+	}
+	if duration_sec > max_impersonation_sec {
+		return AuthResult{}, validation_error("invalid duration", map[str]str{"duration_sec": "must be at most a year"})
+	}
+	now := time.now()
+	exp := now.add(time.seconds(duration_sec))
+	sid := uuid.new_v7().string()
+	try translate_db_error(a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _sessions (id, collection, record_id, token_hash, user_agent, ip, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+			sid,
+			col.name,
+			record_id,
+			// Nobody has the token of this hash, so there is no refresh.
+			sha256_hex(random_token(32)),
+			"impersonated by admin " + admin.record_id,
+			admin.ip,
+			exp,
+			now,
+		)
+		return nil
+	}))
+	token := try a.sign_access_token(JwtClaims{sub: record_id, col: col.name, sid: sid, iat: now.unix(), exp: exp.unix()})
+	return AuthResult{access_token: token, expires_at: time.format_rfc3339(exp), record: rec}, nil
+}
+
+// --- Action tokens ---
+
+type ActionToken struct {
+	id         str
+	record_id  str
+	data       str
+	expires_at time.Time
+}
+
+// Finds a token without using it up.
+fn (a *App) find_action_token(tx *emsql.Tx, purpose str, col_name str, raw_tok str) (ActionToken, error) {
+	var out ActionToken
+	try for row := range tx.query(
+		"SELECT id, record_id, data, expires_at FROM _action_tokens WHERE purpose = $1 AND collection = $2 AND token_hash = $3",
+		purpose,
+		col_name,
+		sha256_hex(raw_tok),
+	) {
+		out = ActionToken{
+			id: try row.get<str>("id"),
+			record_id: try row.get<str>("record_id"),
+			data: try row.get<str>("data"),
+			expires_at: try row.get<time.Time>("expires_at"),
+		}
+	}
+	if out.id == "" {
+		return out, bad_request("invalid_token", "invalid or already used token")
+	}
+	return out, nil
+}

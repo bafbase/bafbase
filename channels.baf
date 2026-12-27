@@ -1,0 +1,257 @@
+import (
+	"encoding/json"
+	"strings"
+)
+
+// Channels carry messages between clients, and tell who is there. Nothing about them is stored.
+
+const max_channels_per_client i64 = 50
+const max_channel_name_bytes i64 = 128
+const max_presence_bytes i64 = 4096
+
+// ChannelRule says who can use the channels that match a pattern: a name, or the start of one
+// followed by *. The first that matches counts. Like API rules, nil is for admins only and "" for
+// everyone. Expressions can use @auth.* and @channel.
+pub type ChannelRule struct {
+	pub pattern str
+	pub join    *str
+	pub publish *str
+}
+
+pub type ChannelMember struct {
+	pub client_id str
+	@json.omit_empty()
+	pub collection str
+	@json.omit_empty()
+	pub record_id str
+	@json.omit_empty()
+	pub presence *json.Value
+}
+
+fn (r ChannelRule) matches(channel str) bool {
+	if strings.has_suffix(r.pattern, "*") {
+		return strings.has_prefix(channel, r.pattern[:len(r.pattern) - 1])
+	}
+	return r.pattern == channel
+}
+
+fn check_channel_rules(rules []ChannelRule) error {
+	errs := map[str]str{}
+	for _, r := range rules {
+		if r.pattern == "" {
+			errs["channels"] = "every channel rule needs a pattern"
+			continue
+		}
+		for _, expr := range []*str{r.join, r.publish} {
+			if expr == nil || strings.trim_space(*expr) == "" {
+				continue
+			}
+			node, err := parse_filter(*expr)
+			if err != nil {
+				errs["channels"] = r.pattern + ": " + as_api_error(err).message
+			} else if uses_fields(node) {
+				errs["channels"] = r.pattern + ": channel rules can only use @auth.*, @channel and @now"
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return validation_error("invalid settings", errs)
+	}
+	return nil
+}
+
+fn uses_fields(n *ExprNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.kind == .field_ref {
+		return true
+	}
+	for _, item := range n.list_vals {
+		if uses_fields(item) {
+			return true
+		}
+	}
+	return uses_fields(n.left) || uses_fields(n.right)
+}
+
+fn (a *App) may_use_channel(channel str, publish bool, auth AuthContext) bool {
+	if auth.is_admin {
+		return true
+	}
+	for _, r := range a.get_settings().channels {
+		if !r.matches(channel) {
+			continue
+		}
+		expr := r.join
+		if publish {
+			expr = r.publish
+		}
+		if expr == nil {
+			return false
+		}
+		if strings.trim_space(*expr) == "" {
+			return true
+		}
+		node := a.schemas.parse_expr_cached(*expr) catch {
+			return false
+		}
+		return eval_expr_in_memory(node, nil, auth, map[str]json.Value{"channel": json.string_val(channel)}) catch false
+	}
+	return false
+}
+
+fn (a *App) handle_join(c *WsClient, frame WsClientFrame) void {
+	h := a.realtime
+	refuse := (code str, message str) => {
+		_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, channel: frame.channel, code: code, message: message})
+	}
+	if frame.channel == "" || len(frame.channel) > max_channel_name_bytes {
+		refuse("invalid_channel", "a channel name has 1 to 128 bytes")
+		return
+	}
+	auth := c.auth_now()
+	if !a.may_use_channel(frame.channel, false, auth) {
+		refuse("forbidden", "not allowed to join channel " + frame.channel)
+		return
+	}
+	member := ChannelMember{client_id: c.id, collection: auth.collection, record_id: auth.record_id}
+	if frame.presence.kind != .null {
+		raw := json.marshal(&frame.presence) catch []u8("")
+		if len(raw) > max_presence_bytes {
+			refuse("invalid_presence", "presence is limited to 4096 bytes")
+			return
+		}
+		presence := frame.presence
+		member.presence = &presence
+	}
+
+	h.mu.lock()
+	joined := 0
+	for _, members := range h.channels {
+		if _, in_it := members[c.id]; in_it {
+			joined++
+		}
+	}
+	members, exists := h.channels[frame.channel]
+	if !exists {
+		members = map[str]ChannelMember{}
+	}
+	_, was_there := members[c.id]
+	if !was_there && joined >= max_channels_per_client {
+		h.mu.unlock()
+		refuse("too_many_channels", "a connection can join 50 channels")
+		return
+	}
+	members[c.id] = member
+	h.channels[frame.channel] = members
+	list := make([]ChannelMember, 0, len(members))
+	for _, m := range members {
+		list = append(list, m)
+	}
+	h.mu.unlock()
+
+	_ = c.enqueue(WsServerFrame{kind: "joined", id: frame.id, channel: frame.channel, members: list})
+	action := "join"
+	if was_there {
+		action = "update"
+	}
+	h.send_to_channel(frame.channel, c.id, WsServerFrame{kind: "presence", action: action, channel: frame.channel, member: &member})
+}
+
+fn (a *App) handle_broadcast(c *WsClient, frame WsClientFrame) void {
+	h := a.realtime
+	h.mu.lock()
+	members, exists := h.channels[frame.channel]
+	var member ChannelMember
+	joined := false
+	if exists {
+		member, joined = members[c.id]
+	}
+	h.mu.unlock()
+	if !joined || !a.may_use_channel(frame.channel, true, c.auth_now()) {
+		_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, channel: frame.channel, code: "forbidden", message: "join the channel first, with permission to publish"})
+		return
+	}
+	if a.api_limiter != nil {
+		if allowed, _ := a.api_limiter.allow("ws:" + c.id); !allowed {
+			_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, channel: frame.channel, code: "rate_limited", message: "too many messages"})
+			return
+		}
+	}
+	payload := frame.payload
+	member.presence = nil
+	h.send_to_channel(frame.channel, c.id, WsServerFrame{kind: "broadcast", channel: frame.channel, event: frame.event, payload: &payload, member: &member})
+	if frame.id != "" {
+		_ = c.enqueue(WsServerFrame{kind: "sent", id: frame.id, channel: frame.channel})
+	}
+}
+
+// Sends a message from the server to everyone in a channel.
+pub fn (a *App) broadcast(channel str, event str, payload json.Value) void {
+	a.realtime.send_to_channel(channel, "", WsServerFrame{kind: "broadcast", channel: channel, event: event, payload: &payload})
+}
+
+fn (h *RealtimeHub) send_to_channel(channel str, except str, frame WsServerFrame) void {
+	receivers := []*WsClient{}
+	h.mu.lock()
+	if members, ok := h.channels[channel]; ok {
+		for id := range members {
+			if c, connected := h.clients[id]; connected && id != except {
+				receivers = append(receivers, c)
+			}
+		}
+	}
+	h.mu.unlock()
+	for _, c := range receivers {
+		if !c.enqueue(frame) {
+			h.drop(c)
+		}
+	}
+}
+
+fn (h *RealtimeHub) leave(c *WsClient, channel str) void {
+	h.mu.lock()
+	members, ok := h.channels[channel]
+	was_there := false
+	var member ChannelMember
+	if ok {
+		member, was_there = members[c.id]
+		delete(members, c.id)
+		if len(members) == 0 {
+			delete(h.channels, channel)
+		}
+	}
+	h.mu.unlock()
+	if was_there {
+		h.send_to_channel(channel, c.id, WsServerFrame{kind: "presence", action: "leave", channel: channel, member: &member})
+	}
+}
+
+fn (h *RealtimeHub) channels_of(c *WsClient) []str {
+	h.mu.lock()
+	defer h.mu.unlock()
+	out := []str{}
+	for name, members := range h.channels {
+		if _, ok := members[c.id]; ok {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+fn (h *RealtimeHub) leave_all(c *WsClient) void {
+	for _, name := range h.channels_of(c) {
+		h.leave(c, name)
+	}
+}
+
+// Takes a client out of the channels that it may no longer be in.
+fn (a *App) recheck_channels(c *WsClient) void {
+	for _, name := range a.realtime.channels_of(c) {
+		if !a.may_use_channel(name, false, c.auth_now()) {
+			a.realtime.leave(c, name)
+			_ = c.enqueue(WsServerFrame{kind: "left", channel: name})
+		}
+	}
+}

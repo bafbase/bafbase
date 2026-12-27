@@ -10,23 +10,29 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"task"
 	"time"
-	"uuid"
 )
 
 pub type Options struct {
-	pub data_dir          str
-	pub in_memory         bool
-	pub argon2_params     *argon2.Params
-	pub access_ttl_sec    i64
-	pub refresh_ttl_sec   i64
-	pub disable_ratelimit bool
-	pub api_rate_per_sec  f64
-	pub api_burst         i64
-	pub auth_rate_per_sec f64
-	pub auth_burst        i64
-	pub setup_token       str
+	pub data_dir            str
+	pub in_memory           bool
+	pub argon2_params       *argon2.Params
+	pub access_ttl_sec      i64
+	pub refresh_ttl_sec     i64
+	pub disable_ratelimit   bool
+	pub api_rate_per_sec    f64
+	pub api_burst           i64
+	pub auth_rate_per_sec   f64
+	pub auth_burst          i64
+	pub setup_token         str
+	// Folder of migration files. They run with migrate_up.
+	pub migrations_dir      str
+	// Do not write migration files for changes through the admin API.
+	pub disable_automigrate bool
+	// Shown in the metrics.
+	pub version             str
 }
 
 // App is the core bafbase instance holding the database, schema registry, auth keys, and HTTP router.
@@ -34,6 +40,10 @@ pub type App struct {
 	pub db              *emsql.DB
 	pub logs_db         *emsql.DB
 	pub schemas         *SchemaStore
+	schema_mu           sync.Mutex
+	metrics             *Metrics
+	backup_mu           sync.Mutex
+	migrations          []AppMigration
 	pub mux             *http.ServeMux
 	pub options         Options
 	pub signing_key     *ed25519.PrivateKey
@@ -51,6 +61,8 @@ pub type App struct {
 	pub settings        *SettingsStore
 	pub log_writer      *LogWriter
 	pub setup_token     str
+	// Whether this process does TLS itself.
+	uses_tls            bool
 }
 
 // Opens a persistent bafbase instance in data_dir (creating it if needed).
@@ -163,7 +175,12 @@ pub fn open_with(opts Options) (*App, error) {
 		return nil, err
 	}
 
+	metrics := new_metrics()
+	wh.logs = logs_db
+	wh.metrics = metrics
+
 	app := &App{
+		metrics: metrics,
 		db: db,
 		logs_db: logs_db,
 		schemas: store,
@@ -200,7 +217,16 @@ pub fn open_with(opts Options) (*App, error) {
 			return nil
 		})
 	})
-	_ = app.scheduler.add("_prune_logs", "@daily", () error => app.prune_logs(app.get_settings().log_retention_days))
+	_ = app.scheduler.add("_prune_logs", "@daily", () error => {
+		settings := app.get_settings()
+		try app.prune_audit_logs(settings.audit.retention_days)
+		return app.prune_logs(settings.log_retention_days)
+	})
+	_ = app.scheduler.add("_queue_webhooks", "* * * * *", () error => {
+		app.webhooks.queue_pending()
+		return nil
+	})
+	app.schedule_backups()
 	try app.register_routes()
 	return app, nil
 }
@@ -305,27 +331,20 @@ pub fn (a *App) apply_schema_json(data []u8) (i64, error) {
 			pending = append(pending, d)
 		}
 	}
-	var created i64 = 0
-	for len(pending) > 0 {
-		next := make([]Collection, 0)
-		var last_err error
-		made_progress := false
+	if len(pending) == 0 {
+		return 0, nil
+	}
+	try a.change_schema(false, st => {
+		try st.save_all(pending)
+		// Rules can use collections that come later in the file.
 		for _, d := range pending {
-			_, cerr := a.create_collection(d)
-			if cerr != nil {
-				last_err = cerr
-				next = append(next, d)
-			} else {
-				created++
-				made_progress = true
+			st.check_rules(st.get(d.name)) catch err {
+				return in_context("collection '" + d.name + "'", err)
 			}
 		}
-		if !made_progress {
-			return created, last_err
-		}
-		pending = next
-	}
-	return created, nil
+		return nil
+	})
+	return len(pending), nil
 }
 
 // Loads and applies a schema.json file (idempotent).
@@ -344,204 +363,6 @@ pub fn (a *App) get_collection(name str) (*Collection, error) {
 		return nil, not_found("collection not found: " + name)
 	}
 	return col, nil
-}
-
-pub fn (a *App) create_collection(def Collection) (*Collection, error) {
-	snap := a.schemas.snapshot()
-	if _, exists := snap[def.name]; exists {
-		return nil, conflict("collection_exists", "collection already exists: " + def.name)
-	}
-	try validate_collection_def(&def, snap)
-
-	now := time.now()
-	now_s := time.format_rfc3339(now)
-	id := def.id
-	if id == "" {
-		id = uuid.new_v7().string()
-	}
-	col := &Collection{
-		id: id,
-		name: def.name,
-		kind: def.kind,
-		fields: def.fields,
-		indexes: def.indexes,
-		rules: def.rules,
-		revision: 1,
-		created_at: now_s,
-		updated_at: now_s,
-	}
-	stored := StoredSchema{
-		fields: col.fields,
-		indexes: col.indexes,
-		rules: col.rules,
-	}
-	schema_bytes := try json.marshal(&stored)
-
-	err := a.db.write(tx => {
-		cols := []str{
-			"id TEXT PRIMARY KEY",
-			"created_at TIMESTAMP NOT NULL",
-			"updated_at TIMESTAMP NOT NULL",
-		}
-		if col.kind == .auth {
-			cols = append(cols, "email TEXT NOT NULL UNIQUE", "password_hash TEXT NOT NULL", "verified BOOLEAN NOT NULL DEFAULT FALSE")
-		}
-		for _, f := range col.fields {
-			if !f.is_multi() {
-				cols = append(cols, build_column_def(f))
-			}
-		}
-		create_sql := "CREATE TABLE " + col.name + " (" + strings.join(cols, ", ") + ")"
-		_ = try tx.exec(create_sql)
-
-		for _, f := range col.fields {
-			if f.is_multi() {
-				try create_junction_table(tx, col.name, f)
-			}
-		}
-		for _, idx := range col.indexes {
-			try create_user_index(tx, col.name, idx)
-		}
-		_ = try tx.exec(
-			"INSERT INTO _collections (id, name, kind, schema_json, revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-			col.id,
-			col.name,
-			col.kind.name(),
-			str(schema_bytes),
-			col.revision,
-			now,
-			now,
-		)
-		return nil
-	})
-	if err != nil {
-		return nil, translate_db_error(err)
-	}
-	a.schemas.put(col)
-	return col, nil
-}
-
-pub fn (a *App) update_collection(name str, updated Collection) (*Collection, error) {
-	old := a.schemas.get(name)
-	if old == nil {
-		return nil, not_found("collection not found: " + name)
-	}
-	if updated.name == "" {
-		updated.name = old.name
-	}
-	if updated.name != old.name {
-		return nil, bad_request("unsupported_rename", "renaming a collection is not supported in-place")
-	}
-	updated.kind = old.kind
-	snap := a.schemas.snapshot()
-	try validate_collection_def(&updated, snap)
-
-	old_fields := map[str]Field{}
-	for _, f := range old.fields {
-		old_fields[f.name] = f
-	}
-	new_fields := map[str]Field{}
-	for _, f := range updated.fields {
-		new_fields[f.name] = f
-	}
-
-	now := time.now()
-	now_s := time.format_rfc3339(now)
-	next_col := &Collection{
-		id: old.id,
-		name: old.name,
-		kind: old.kind,
-		fields: updated.fields,
-		indexes: updated.indexes,
-		rules: updated.rules,
-		revision: old.revision + 1,
-		created_at: old.created_at,
-		updated_at: now_s,
-	}
-	stored := StoredSchema{
-		fields: next_col.fields,
-		indexes: next_col.indexes,
-		rules: next_col.rules,
-	}
-	schema_bytes := try json.marshal(&stored)
-
-	err := a.db.write(tx => {
-		for _, idx := range old.indexes {
-			_ = try tx.exec("DROP INDEX IF EXISTS idx_" + old.name + "_" + idx.name)
-		}
-
-		for _, of := range old.fields {
-			if _, keep := new_fields[of.name]; !keep {
-				if of.is_multi() {
-					_ = try tx.exec("DROP TABLE IF EXISTS " + junction_table_name(old.name, of.name))
-				} else {
-					_ = try tx.exec("ALTER TABLE " + old.name + " DROP COLUMN " + of.name)
-				}
-			}
-		}
-
-		for _, nf := range updated.fields {
-			of, existed := old_fields[nf.name]
-			if !existed {
-				if nf.is_multi() {
-					try create_junction_table(tx, old.name, nf)
-				} else {
-					_ = try tx.exec("ALTER TABLE " + old.name + " ADD COLUMN " + build_column_def(nf))
-				}
-				continue
-			}
-			if of.is_multi() != nf.is_multi() || of.kind != nf.kind {
-				return bad_request("incompatible_field_change", "changing field '" + nf.name + "' type or cardinality requires a migration")
-			}
-			if !nf.is_multi() && of.required != nf.required {
-				if nf.required {
-					_ = try tx.exec("ALTER TABLE " + old.name + " ALTER COLUMN " + nf.name + " SET NOT NULL")
-				} else {
-					_ = try tx.exec("ALTER TABLE " + old.name + " ALTER COLUMN " + nf.name + " DROP NOT NULL")
-				}
-			}
-		}
-
-		for _, idx := range updated.indexes {
-			try create_user_index(tx, old.name, idx)
-		}
-
-		_ = try tx.exec(
-			"UPDATE _collections SET schema_json = $1, revision = $2, updated_at = $3 WHERE id = $4",
-			str(schema_bytes),
-			next_col.revision,
-			now,
-			old.id,
-		)
-		return nil
-	})
-	if err != nil {
-		return nil, translate_db_error(err)
-	}
-	a.schemas.put(next_col)
-	return next_col, nil
-}
-
-pub fn (a *App) delete_collection(name str) error {
-	col := a.schemas.get(name)
-	if col == nil {
-		return not_found("collection not found: " + name)
-	}
-	err := a.db.write(tx => {
-		for _, f := range col.fields {
-			if f.is_multi() {
-				_ = try tx.exec("DROP TABLE IF EXISTS " + junction_table_name(col.name, f.name))
-			}
-		}
-		_ = try tx.exec("DROP TABLE " + col.name)
-		_ = try tx.exec("DELETE FROM _collections WHERE id = $1", col.id)
-		return nil
-	})
-	if err != nil {
-		return translate_db_error(err)
-	}
-	a.schemas.remove(name)
-	return nil
 }
 
 // --- Rule / Scope Authorization Helpers ---
@@ -595,7 +416,7 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		joins = cf.joins
 	}
 	if strings.trim_space(opts.filter) != "" {
-		cf := try compile_filter_expr(a.schemas, col, opts.filter, auth, nil, "t0", args, joins, join_map)
+		cf := try compile_client_filter(a.schemas, col, opts.filter, auth, "t0", args, joins, join_map)
 		if cf.where_sql != "TRUE" {
 			where_parts = append(where_parts, "(" + cf.where_sql + ")")
 		}
@@ -603,9 +424,26 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		joins = cf.joins
 	}
 
-	order_by := try build_order_by(col, opts.sort, "t0")
-
+	sort_keys := try parse_sort(col, opts.sort, auth)
+	order_by := order_by_sql(sort_keys, "t0")
 	use_cursor := opts.cursor != ""
+	by_score := false
+	if strings.trim_space(opts.search) != "" {
+		cond, score, search_args, serr := compile_search(col, opts.search, args)
+		if serr != nil {
+			return ListResult{}, serr
+		}
+		args = search_args
+		where_parts = append(where_parts, "(" + cond + ")")
+		if strings.trim_space(opts.sort) == "" && score != "" {
+			if use_cursor {
+				return ListResult{}, bad_request("invalid_cursor", "search results in order of relevance have pages, but no cursor; set sort to use one")
+			}
+			by_score = true
+			order_by = score + " DESC, t0.id DESC"
+		}
+	}
+
 	count_where := ""
 	if len(where_parts) > 0 {
 		count_where = " WHERE " + strings.join(where_parts, " AND ")
@@ -614,8 +452,12 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	copy(count_args, args)
 
 	if use_cursor {
-		args = append(args, opts.cursor)
-		where_parts = append(where_parts, "t0.id < $" + strconv.itoa(len(args)))
+		after, cursor_args, cerr := cursor_condition(col, sort_keys, opts.cursor, args, "t0")
+		if cerr != nil {
+			return ListResult{}, cerr
+		}
+		args = cursor_args
+		where_parts = append(where_parts, after)
 	}
 
 	join_sql := ""
@@ -652,12 +494,12 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	}
 
 	data_sql := "SELECT " + strings.join(sel_exprs, ", ") +
-		" FROM " + col.name + " t0" + data_join_sql + where_sql +
+		" FROM " + col.source_sql() + " t0" + data_join_sql + where_sql +
 		" ORDER BY " + order_by +
 		" LIMIT " + strconv.itoa(limit) +
 		" OFFSET " + strconv.itoa(offset)
 
-	count_sql := "SELECT COUNT(*) AS cnt FROM " + col.name + " t0" + join_sql + count_where
+	count_sql := "SELECT COUNT(*) AS cnt FROM " + col.source_sql() + " t0" + join_sql + count_where
 
 	items := make([]Record, 0, limit)
 	var total i64 = 0
@@ -691,13 +533,9 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	next_cursor := ""
 	if use_cursor && len(items) > per_page {
 		items = items[:per_page]
-		if last_id, ok := items[len(items) - 1]["id"]; ok && last_id.kind == .string {
-			next_cursor = last_id.s
-		}
-	} else if !use_cursor && len(items) == per_page && offset + per_page < total {
-		if last_id, ok := items[len(items) - 1]["id"]; ok && last_id.kind == .string {
-			next_cursor = last_id.s
-		}
+		next_cursor = encode_cursor(sort_keys, items[len(items) - 1])
+	} else if !use_cursor && !by_score && len(items) == per_page && offset + per_page < total {
+		next_cursor = encode_cursor(sort_keys, items[len(items) - 1])
 	}
 
 	if len(opts.fields) > 0 {
@@ -754,7 +592,7 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 		join_sql += " " + strings.join(exp_plan.extra_joins, " ")
 	}
 	q := "SELECT " + strings.join(sel_exprs, ", ") +
-		" FROM " + col.name + " t0" + join_sql +
+		" FROM " + col.source_sql() + " t0" + join_sql +
 		" WHERE " + strings.join(where_parts, " AND ") + " LIMIT 1"
 
 	var found Record
@@ -819,17 +657,24 @@ pub fn (a *App) create_record(col_name str, input map[str]json.Value, auth AuthC
 
 fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, error) {
 	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return nil, nil, read_only_error(col)
+	}
 	bypass := try check_collection_access(col, "create", col.rules.create, auth)
+	resolved := try resolve_modifiers(col, input, nil)
 
 	before_ev := &RecordEvent{
 		collection: col.name,
 		action: "create",
-		input: input,
+		input: resolved,
 		auth: auth,
 	}
 	try a.hooks.run_before(a.hooks.before_create, before_ev)
 
 	pw := try validate_and_prepare_write(col, before_ev.input, true, p => a.hash_password(p))
+	if col.kind == .auth {
+		try check_new_auth_fields(resolved, bypass, auth)
+	}
 
 	id := new_record_id()
 	if idv, ok := before_ev.input["id"]; ok && idv.kind == .string && idv.s != "" {
@@ -881,6 +726,9 @@ fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 	}
 
 	full_rec := build_record_from_create(col, id, now, pw)
+	if has_searchable_fields(col) {
+		try index_record(tx, col, full_rec)
+	}
 	created := full_rec
 	if !auth.is_admin && has_hidden_fields(col) {
 		created = filter_hidden_record(col, full_rec)
@@ -919,13 +767,25 @@ pub fn (a *App) update_record(col_name str, id str, input map[str]json.Value, au
 
 fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, error) {
 	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return nil, nil, read_only_error(col)
+	}
 	bypass := try check_collection_access(col, "update", col.rules.update, auth)
+	resolved := input
+	if has_modifiers(input) {
+		// This is the only write transaction, so nobody changes the record in between.
+		before := try load_full_record(tx, col, id)
+		if before == nil {
+			return nil, nil, not_found("record not found")
+		}
+		resolved = try resolve_modifiers(col, input, before)
+	}
 
 	before_ev := &RecordEvent{
 		collection: col.name,
 		action: "update",
 		record_id: id,
-		input: input,
+		input: resolved,
 		auth: auth,
 	}
 	try a.hooks.run_before(a.hooks.before_update, before_ev)
@@ -966,6 +826,16 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 	}
 	if need_multi {
 		try hydrate_multi_fields(tx, col, []Record{existing_rec}, admin_auth())
+	}
+	if col.kind == .auth {
+		try a.check_auth_changes(tx, col, id, resolved, existing_rec, bypass, auth)
+		delete(before_ev.input, "old_password")
+		_, new_password := before_ev.input["password"]
+		_, new_hash := before_ev.input["password_hash"]
+		if new_password || new_hash {
+			_ = try tx.exec("DELETE FROM _sessions WHERE collection = $1 AND record_id = $2", col.name, id)
+			_ = try tx.exec("DELETE FROM _action_tokens WHERE collection = $1 AND record_id = $2", col.name, id)
+		}
 	}
 
 	set_parts := []str{"updated_at = $1"}
@@ -1012,6 +882,9 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 		full_rec = clone_record_map(existing_rec)
 	}
 	apply_write_to_record(col, full_rec, now, pw)
+	if has_searchable_fields(col) {
+		try index_record(tx, col, full_rec)
+	}
 	updated := full_rec
 	if !auth.is_admin && has_hidden_fields(col) {
 		updated = filter_hidden_record(col, full_rec)
@@ -1049,6 +922,9 @@ pub fn (a *App) delete_record(col_name str, id str, auth AuthContext) error {
 
 fn (a *App) delete_record_tx(tx *emsql.Tx, col_name str, id str, auth AuthContext) (*RecordEvent, error) {
 	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return nil, read_only_error(col)
+	}
 	bypass := try check_collection_access(col, "delete", col.rules.delete, auth)
 
 	r_args := []any{id}
@@ -1090,7 +966,62 @@ fn (a *App) delete_record_tx(tx *emsql.Tx, col_name str, id str, auth AuthContex
 		auth: auth,
 	}
 	try a.hooks.run_before(a.hooks.before_delete, before_ev)
+	// Who may see the event has to be known before the record is gone.
+	before_ev.live_targets = try a.realtime.find_targets(tx, a.schemas, col, before_ev)
 
+	if col.kind == .auth {
+		for _, table := range []str{"_sessions", "_action_tokens", "_oauth_links", "_passkeys"} {
+			_ = try tx.exec("DELETE FROM " + table + " WHERE collection = $1 AND record_id = $2", col.name, id)
+		}
+	}
 	_ = try tx.exec("DELETE FROM " + col.name + " WHERE id = $1", id)
 	return before_ev, nil
+}
+
+// Updates the record whose id is in input, or creates it if there is none. As in PocketBase, the
+// update rule applies to the first and the create rule to the second. Returns whether it is new.
+pub fn (a *App) upsert_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
+	var out Record
+	var ev *RecordEvent
+	is_new := false
+	err := a.db.write(tx => {
+		rec, e, created, uerr := a.upsert_record_tx(tx, col_name, input, auth)
+		if uerr != nil {
+			return uerr
+		}
+		out = rec
+		ev = e
+		is_new = created
+		return nil
+	})
+	if err != nil {
+		return nil, false, translate_db_error(err)
+	}
+	if ev != nil {
+		a.emit_after_event(ev)
+	}
+	return out, is_new, nil
+}
+
+fn (a *App) upsert_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, bool, error) {
+	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return nil, nil, false, read_only_error(col)
+	}
+	id := ""
+	if v, ok := input["id"]; ok && v.kind == .string {
+		id = v.s
+	}
+	exists := false
+	if id != "" {
+		try for _ := range tx.query("SELECT 1 AS ok FROM " + col.name + " WHERE id = $1", id) {
+			exists = true
+		}
+	}
+	if exists {
+		rec, ev, err := a.update_record_tx(tx, col_name, id, input, auth)
+		return rec, ev, false, err
+	}
+	rec, ev, err := a.create_record_tx(tx, col_name, input, auth)
+	return rec, ev, true, err
 }

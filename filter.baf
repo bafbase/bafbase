@@ -13,6 +13,9 @@ pub type AuthContext struct {
 	pub record         map[str]json.Value
 	pub api_key_id     str
 	pub api_key_scopes []ApiKeyScope
+	// Address of the client, for the audit log.
+	pub ip             str
+	session_id         str
 }
 
 pub fn admin_auth() AuthContext {
@@ -56,6 +59,7 @@ type Token struct {
 	kind TokKind
 	text str
 	pos  i64
+	any  bool // written with a leading '?', e.g. ?=
 }
 
 type Lexer struct {
@@ -113,6 +117,18 @@ fn (l *Lexer) next() (Token, error) {
 	case '~':
 		l.pos++
 		return Token{kind: .op_like, text: "~", pos: start}, nil
+	case '?':
+		l.pos++
+		tok := try l.next()
+		switch tok.kind {
+		case .op_eq, .op_neq, .op_lt, .op_lte, .op_gt, .op_gte, .op_like, .op_nlike:
+			tok.any = true
+			tok.text = "?" + tok.text
+			tok.pos = start
+			return tok, nil
+		default:
+			return Token{}, bad_request("invalid_filter", "expected a comparison operator after '?' at position " + strconv.itoa(start))
+		}
 	case '=':
 		l.pos++
 		if l.pos < len(l.src) && l.src[l.pos] == '=' {
@@ -276,6 +292,7 @@ type CmpOp enum {
 type ExprNode struct {
 	kind      ExprKind
 	cmp_op    CmpOp
+	any       bool // at least one value of a multi-value path has to match
 	left      *ExprNode
 	right     *ExprNode
 	ident     str
@@ -392,7 +409,7 @@ fn (p *Parser) parse_cmp() (*ExprNode, error) {
 	}
 	_ = p.advance()
 	right := try p.parse_atom()
-	return &ExprNode{kind: .cmp, cmp_op: op, left: left, right: right}, nil
+	return &ExprNode{kind: .cmp, cmp_op: op, any: tok.any, left: left, right: right}, nil
 }
 
 fn (p *Parser) parse_atom() (*ExprNode, error) {
@@ -456,6 +473,9 @@ type SqlCompileCtx struct {
 	join_map   map[str]str
 	next_join  i64
 	now        time.Time
+	// Access rules and admins may use hidden fields and read through any relation.
+	// Filters that clients send may not.
+	trusted    bool
 }
 
 type CompiledFilter struct {
@@ -554,44 +574,229 @@ type ResolvedField struct {
 	owner_al  str
 }
 
-fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
-	parts := strings.split(path, ".")
+fn (c *SqlCompileCtx) unknown_field(path str) error {
+	return bad_request("invalid_filter", "unknown field '" + path + "'")
+}
+
+// Returns a condition that limits rows of target at alias to those that the caller may view,
+// or "" if there is no limit. Rules and admins are not limited.
+fn (c *SqlCompileCtx) view_guard(target *Collection, alias str) (str, error) {
+	if c.trusted || c.auth.allows_scope(target.name, "view") {
+		return "", nil
+	}
+	if target.rules.view == nil {
+		return "", forbidden("filtering through '" + target.name + "' is restricted to admins")
+	}
+	if *target.rules.view == "" {
+		return "", nil
+	}
+	c.next_join++
+	guard_alias := "g" + strconv.itoa(c.next_join)
+	sub := c.sub_context(target, guard_alias)
+	sub.trusted = true
+	sub.body = nil
+	where_sql := try sub.compile_node(try c.store.parse_expr_cached(*target.rules.view))
+	c.take_from(&sub)
+	if where_sql == "TRUE" {
+		return "", nil
+	}
+	return alias + ".id IN (SELECT " + guard_alias + ".id FROM " + target.source_sql() + " " + guard_alias + joins_sql(sub.joins) + " WHERE " + where_sql + ")", nil
+}
+
+// A context for a subquery over col. It has its own joins, but shares parameters and aliases.
+fn (c *SqlCompileCtx) sub_context(col *Collection, alias str) SqlCompileCtx {
+	return SqlCompileCtx{
+		col: col,
+		store: c.store,
+		auth: c.auth,
+		body: c.body,
+		base_alias: alias,
+		args: c.args,
+		joins: []str{},
+		join_map: map[str]str{},
+		next_join: c.next_join,
+		now: c.now,
+		trusted: c.trusted,
+	}
+}
+
+fn (c *SqlCompileCtx) take_from(sub *SqlCompileCtx) void {
+	c.args = sub.args
+	c.next_join = sub.next_join
+}
+
+fn joins_sql(joins []str) str {
+	if len(joins) == 0 {
+		return ""
+	}
+	return " " + strings.join(joins, " ")
+}
+
+// Joins the single relations in segments, and returns the collection and alias at their end.
+fn (c *SqlCompileCtx) join_relations(segments []str, path str) (*Collection, str, error) {
 	cur_col := c.col
 	cur_alias := c.base_alias
 	join_key := ""
-
-	for i := 0; i < len(parts) - 1; i++ {
-		seg := parts[i]
+	if !c.trusted {
+		// Never reuse a join of an access rule, which has no view guard.
+		join_key = "?"
+	}
+	for _, seg := range segments {
 		f := cur_col.find_field(seg)
-		if f == nil || f.kind != .relation {
-			return ResolvedField{}, bad_request("invalid_filter", "unknown relation segment '" + seg + "' in '" + path + "'")
-		}
-		if f.is_multi() {
-			return ResolvedField{}, bad_request("invalid_filter", "dot traversal across multi-relation '" + seg + "' is not supported yet")
+		if f == nil || f.kind != .relation || f.is_multi() || (f.hidden && !c.trusted) {
+			return nil, "", bad_request("invalid_filter", "unknown relation segment '" + seg + "' in '" + path + "'")
 		}
 		target_col := c.store.get(f.target)
 		if target_col == nil {
-			return ResolvedField{}, bad_request("invalid_filter", "relation target not found: " + f.target)
+			return nil, "", bad_request("invalid_filter", "relation target not found: " + f.target)
 		}
-		if join_key == "" {
-			join_key = seg
-		} else {
-			join_key = join_key + "." + seg
-		}
+		join_key += "." + seg
 		if existing_alias, exists := c.join_map[join_key]; exists {
 			cur_alias = existing_alias
 		} else {
 			c.next_join++
 			new_alias := "j" + strconv.itoa(c.next_join)
+			guard := try c.view_guard(target_col, new_alias)
+			on_sql := cur_alias + "." + f.name + " = " + new_alias + ".id"
+			if guard != "" {
+				on_sql += " AND " + guard
+			}
 			c.join_map[join_key] = new_alias
-			c.joins = append(c.joins, "LEFT JOIN " + target_col.name + " " + new_alias + " ON " + cur_alias + "." + f.name + " = " + new_alias + ".id")
+			c.joins = append(c.joins, "LEFT JOIN " + target_col.source_sql() + " " + new_alias + " ON " + on_sql)
 			cur_alias = new_alias
 		}
 		cur_col = target_col
 	}
+	return cur_col, cur_alias, nil
+}
+
+// Returns the position of the first path segment that can lead to several records (a multi-value
+// relation, or a back-relation such as comments_via_post), or -1 if there is none.
+fn (c *SqlCompileCtx) multi_hop(path str) i64 {
+	parts := strings.split(path, ".")
+	cur_col := c.col
+	for i, seg := range parts {
+		f := cur_col.find_field(seg)
+		if f == nil {
+			if c.store.find_back_relation(cur_col, seg) != nil {
+				return i
+			}
+			return -1
+		}
+		if f.kind != .relation || i == len(parts) - 1 {
+			return -1
+		}
+		if f.is_multi() {
+			return i
+		}
+		cur_col = c.store.get(f.target)
+		if cur_col == nil {
+			return -1
+		}
+	}
+	return -1
+}
+
+fn is_negated_op(op CmpOp) bool {
+	return op == .neq || op == .nlike
+}
+
+fn flip_op(op CmpOp) CmpOp {
+	switch op {
+	case .lt:
+		return .gt
+	case .lte:
+		return .gte
+	case .gt:
+		return .lt
+	case .gte:
+		return .lte
+	default:
+		return op
+	}
+}
+
+// Compiles a comparison whose left path leads to several records. As in PocketBase, all of them
+// have to match, or at least one for the operators that start with '?'.
+fn (c *SqlCompileCtx) compile_multi_hop(n *ExprNode, hop i64) (str, error) {
+	path := n.left.ident
+	parts := strings.split(path, ".")
+	if hop == len(parts) - 1 {
+		return "", bad_request("invalid_filter", "'" + path + "' leads to records; compare one of their fields, such as '" + path + ".id'")
+	}
+	owner_col, owner_alias, jerr := c.join_relations(parts[:hop], path)
+	if jerr != nil {
+		return "", jerr
+	}
+	seg := parts[hop]
+	c.next_join++
+	link := "l" + strconv.itoa(c.next_join)
+	alias := "m" + strconv.itoa(c.next_join)
+
+	var target *Collection
+	from_sql := ""
+	link_sql := ""
+	if f := owner_col.find_field(seg); f != nil {
+		if f.hidden && !c.trusted {
+			return "", c.unknown_field(path)
+		}
+		target = c.store.get(f.target)
+		if target == nil {
+			return "", bad_request("invalid_filter", "relation target not found: " + f.target)
+		}
+		from_sql = junction_table_name(owner_col.name, f.name) + " " + link + " JOIN " + target.source_sql() + " " + alias + " ON " + alias + ".id = " + link + ".value"
+		link_sql = link + ".record_id = " + owner_alias + ".id"
+	} else {
+		back := c.store.find_back_relation(owner_col, seg)
+		if back == nil || (back.field.hidden && !c.trusted) {
+			return "", c.unknown_field(path)
+		}
+		target = back.col
+		if back.field.is_multi() {
+			from_sql = junction_table_name(target.name, back.field.name) + " " + link + " JOIN " + target.source_sql() + " " + alias + " ON " + alias + ".id = " + link + ".record_id"
+			link_sql = link + ".value = " + owner_alias + ".id"
+		} else {
+			from_sql = target.source_sql() + " " + alias
+			link_sql = alias + "." + back.field.name + " = " + owner_alias + ".id"
+		}
+	}
+	guard := try c.view_guard(target, alias)
+	if guard != "" {
+		link_sql += " AND " + guard
+	}
+
+	sub := c.sub_context(target, alias)
+	inner := *n
+	inner.left = &ExprNode{kind: .field_ref, ident: strings.join(parts[hop + 1:], ".")}
+	cond := try sub.compile_cmp(&inner)
+	c.take_from(&sub)
+	rows := "SELECT 1 FROM " + from_sql + joins_sql(sub.joins) + " WHERE " + link_sql
+	// Without any such record, the value counts as empty.
+	is_empty := n.cmp_op != .in_op && (c.is_empty_string_const(n.right) || (n.right.kind == .literal && n.right.lit_val.kind == .null))
+	none_ok := (is_negated_op(n.cmp_op) && !is_empty) || (n.cmp_op == .eq && is_empty)
+	if n.any || n.cmp_op == .in_op {
+		any_match := "EXISTS (" + rows + " AND (" + cond + "))"
+		if none_ok {
+			return "(" + any_match + " OR NOT EXISTS (" + rows + "))", nil
+		}
+		return any_match, nil
+	}
+	all_match := "NOT EXISTS (" + rows + " AND COALESCE((" + cond + "), FALSE) = FALSE)"
+	if none_ok {
+		return all_match, nil
+	}
+	return "(EXISTS (" + rows + ") AND " + all_match + ")", nil
+}
+
+fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
+	parts := strings.split(path, ".")
+	cur_col, cur_alias, jerr := c.join_relations(parts[:len(parts) - 1], path)
+	if jerr != nil {
+		return ResolvedField{}, jerr
+	}
 
 	leaf := parts[len(parts) - 1]
-	if leaf == "id" || leaf == "created_at" || leaf == "updated_at" {
+	if leaf == "id" || (cur_col.kind != .view && (leaf == "created_at" || leaf == "updated_at")) {
 		return ResolvedField{
 			sql_expr: cur_alias + "." + leaf,
 			col_name: leaf,
@@ -608,8 +813,8 @@ fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
 		}, nil
 	}
 	f := cur_col.find_field(leaf)
-	if f == nil || f.kind == .password {
-		return ResolvedField{}, bad_request("invalid_filter", "unknown field '" + path + "'")
+	if f == nil || f.kind == .password || (f.hidden && !c.trusted) {
+		return ResolvedField{}, c.unknown_field(path)
 	}
 	if f.is_multi() {
 		return ResolvedField{
@@ -636,7 +841,33 @@ fn like_pattern(s str) str {
 	return "%" + s + "%"
 }
 
+// Parts that turn out to be constant leave no parameters or joins behind, because emsql refuses
+// parameters that a statement does not use.
 fn (c *SqlCompileCtx) compile_node(n *ExprNode) (str, error) {
+	args := c.args
+	joins := c.joins
+	known := map[str]bool{}
+	for path := range c.join_map {
+		known[path] = true
+	}
+	sql := try c.compile_node_inner(n)
+	if sql == "TRUE" || sql == "FALSE" {
+		c.args = args
+		c.joins = joins
+		added := []str{}
+		for path := range c.join_map {
+			if !known[path] {
+				added = append(added, path)
+			}
+		}
+		for _, path := range added {
+			delete(c.join_map, path)
+		}
+	}
+	return sql, nil
+}
+
+fn (c *SqlCompileCtx) compile_node_inner(n *ExprNode) (str, error) {
 	switch n.kind {
 	case .or_op:
 		l := try c.compile_node(n.left)
@@ -762,6 +993,28 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		return "FALSE", nil
 	}
 
+	// Paths over several records
+	if n.left.kind == .field_ref {
+		if hop := c.multi_hop(n.left.ident); hop >= 0 {
+			if n.right.kind == .field_ref && c.multi_hop(n.right.ident) >= 0 {
+				return "", bad_request("invalid_filter", "only one side of a comparison can lead to several records")
+			}
+			return c.compile_multi_hop(n, hop)
+		}
+	}
+	if n.right.kind == .field_ref {
+		if hop := c.multi_hop(n.right.ident); hop >= 0 {
+			flipped := &ExprNode{kind: .cmp, cmp_op: flip_op(n.cmp_op), any: n.any, left: n.right, right: n.left}
+			if n.cmp_op == .in_op {
+				flipped.cmp_op = .eq
+				flipped.any = true
+			} else if n.cmp_op == .like || n.cmp_op == .nlike {
+				return "", bad_request("invalid_filter", "the right side of ~ cannot lead to several records")
+			}
+			return c.compile_multi_hop(flipped, hop)
+		}
+	}
+
 	// Case 1: 'value' in multi_field
 	if n.cmp_op == .in_op && n.right.kind == .field_ref {
 		rf := try c.resolve_field_path(n.right.ident)
@@ -801,6 +1054,9 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 				if is_null {
 					return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id)", nil
 				}
+				if n.any {
+					return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value != " + val_sql + ")", nil
+				}
 				return "NOT EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value = " + val_sql + ")", nil
 			case .like, .nlike:
 				if n.right.kind != .literal || n.right.lit_val.kind != .string {
@@ -809,6 +1065,9 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 				ph := c.add_arg(like_pattern(n.right.lit_val.s))
 				prefix := "EXISTS"
 				if n.cmp_op == .nlike {
+					if n.any {
+						return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value NOT ILIKE " + ph + ")", nil
+					}
 					prefix = "NOT EXISTS"
 				}
 				return prefix + " (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value ILIKE " + ph + ")", nil
@@ -953,6 +1212,7 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 	return lhs + " " + op_str + " " + rhs, nil
 }
 
+// Compiles an access rule, which may use everything.
 fn compile_filter_expr(
 	store *SchemaStore,
 	col *Collection,
@@ -964,6 +1224,36 @@ fn compile_filter_expr(
 	existing_joins []str,
 	join_map map[str]str,
 ) (CompiledFilter, error) {
+	return compile_expr(store, col, expr, auth, body, base_alias, existing_args, existing_joins, join_map, true)
+}
+
+// Compiles a filter that a client sent. Unless the client is an admin, it cannot use hidden
+// fields, or read through relations to records that the client may not view.
+fn compile_client_filter(
+	store *SchemaStore,
+	col *Collection,
+	expr str,
+	auth AuthContext,
+	base_alias str,
+	existing_args []any,
+	existing_joins []str,
+	join_map map[str]str,
+) (CompiledFilter, error) {
+	return compile_expr(store, col, expr, auth, nil, base_alias, existing_args, existing_joins, join_map, auth.is_admin)
+}
+
+fn compile_expr(
+	store *SchemaStore,
+	col *Collection,
+	expr str,
+	auth AuthContext,
+	body map[str]json.Value,
+	base_alias str,
+	existing_args []any,
+	existing_joins []str,
+	join_map map[str]str,
+	trusted bool,
+) (CompiledFilter, error) {
 	node := try store.parse_expr_cached(expr)
 	ctx := SqlCompileCtx{
 		col: col,
@@ -974,10 +1264,16 @@ fn compile_filter_expr(
 		args: existing_args,
 		joins: existing_joins,
 		join_map: join_map,
-		next_join: len(join_map),
+		next_join: 0,
 		now: time.now(),
+		trusted: trusted,
+	}
+	// Expressions of one query share join_map, which also says which aliases are taken.
+	if last, ok := join_map["#"]; ok {
+		ctx.next_join = strconv.atoi(last) catch 0
 	}
 	where_sql := try ctx.compile_node(node)
+	join_map["#"] = strconv.itoa(ctx.next_join)
 	return CompiledFilter{
 		where_sql: where_sql,
 		joins: ctx.joins,
@@ -985,7 +1281,8 @@ fn compile_filter_expr(
 	}, nil
 }
 
-// Evaluates an expression in memory against a record map (used for create rules & realtime WS).
+// Evaluates an expression without the database. Relation paths are null here, so it only suits
+// expressions without fields, such as '@auth.id != \'\''.
 fn eval_expr_in_memory(node *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value) (bool, error) {
 	switch node.kind {
 	case .or_op:
@@ -1097,6 +1394,9 @@ fn resolve_mem_val(n *ExprNode, record map[str]json.Value, auth AuthContext, bod
 		}
 		if n.ident == "@auth.collection" {
 			return json.string_val(auth.collection)
+		}
+		if n.ident == "@channel" && body != nil {
+			return body["channel"] or json.null_val()
 		}
 		if n.ident == "@now" {
 			return json.string_val(time.format_rfc3339(time.now()))

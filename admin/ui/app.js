@@ -7,12 +7,16 @@ const state = {
   setupToken: '',
   token: localStorage.getItem('bb_admin_token') || '',
   collections: [],
-  view: 'collection', // collection | realtime | logs | sessions | apikeys | webhooks | backups | settings
+  view: 'collection', // collection | realtime | logs | audit | sessions | apikeys | webhooks | backups | settings
   selectedCol: '',
   records: { items: [], page: 1, per_page: 30, total_items: 0, total_pages: 0 },
   filter: '',
+  search: '',
   sort: '-created_at',
   logs: [],
+  audit: [],
+  auditAction: '',
+  deliveries: [],
   sessions: [],
   apiKeys: [],
   webhooks: [],
@@ -36,6 +40,31 @@ function toast(msg, kind = 'ok') {
 
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// Splits what someone typed at the commas.
+function listOf(v) {
+  return String(v || '').split(',').map(s => s.trim()).filter(Boolean);
+}
+
+// Turns a server error into one line, with the fields it is about.
+function errorText(err) {
+  const fields = Object.entries(err.fields || {}).map(([k, v]) => `${k}: ${v}`);
+  return fields.length ? `${err.message} (${fields.join(', ')})` : err.message;
+}
+
+// Fields of other types take their default value as JSON.
+const TEXT_TYPES = ['text', 'email', 'url', 'datetime', 'select', 'relation'];
+
+function defaultText(f) {
+  if (f.default === undefined || f.default === null) return '';
+  return typeof f.default === 'string' && TEXT_TYPES.includes(f.type) ? f.default : JSON.stringify(f.default);
+}
+
+function parseDefault(f, text) {
+  if (text === '') return undefined;
+  if (TEXT_TYPES.includes(f.type) && !(f.max_select > 1)) return text;
+  try { return JSON.parse(text); } catch { throw new Error(`The default of ${f.name} is not valid JSON`); }
 }
 
 async function api(path, opts = {}) {
@@ -90,6 +119,11 @@ async function boot() {
   render();
 }
 
+// Views only have the columns of their query.
+function defaultSort(col) {
+  return col && col.kind === 'view' ? '' : '-created_at';
+}
+
 async function loadCollections() {
   state.collections = (await api('/admin/collections')) || [];
   if (!state.selectedCol && state.collections.length > 0) {
@@ -98,6 +132,7 @@ async function loadCollections() {
   if (state.selectedCol && !state.collections.find(c => c.name === state.selectedCol)) {
     state.selectedCol = state.collections[0]?.name || '';
   }
+  if (currentCol()?.kind === 'view' && state.sort === '-created_at') state.sort = '';
   if (state.view === 'collection' && state.selectedCol) {
     await loadRecords();
   }
@@ -108,6 +143,7 @@ async function loadRecords(page = 1) {
   const qs = new URLSearchParams({ page: String(page), per_page: '30' });
   if (state.filter.trim()) qs.set('filter', state.filter.trim());
   if (state.sort.trim()) qs.set('sort', state.sort.trim());
+  if (state.search.trim()) qs.set('search', state.search.trim());
   state.records = await api('/c/' + encodeURIComponent(state.selectedCol) + '?' + qs.toString());
 }
 
@@ -130,9 +166,19 @@ async function preloadRelationOptions(col) {
 }
 
 async function loadLogs() { state.logs = (await api('/admin/logs?limit=100')) || []; }
+async function loadAudit(more = false) {
+  const qs = new URLSearchParams({ limit: '100' });
+  if (state.auditAction.trim()) qs.set('action', state.auditAction.trim());
+  if (more && state.audit.length) qs.set('before', state.audit[state.audit.length - 1].id);
+  const page = (await api('/admin/audit-logs?' + qs)) || [];
+  state.audit = more ? state.audit.concat(page) : page;
+}
 async function loadSessions() { state.sessions = (await api('/admin/sessions')) || []; }
 async function loadApiKeys() { state.apiKeys = (await api('/admin/api-keys')) || []; }
-async function loadWebhooks() { state.webhooks = (await api('/admin/webhooks')) || []; }
+async function loadWebhooks() {
+  state.webhooks = (await api('/admin/webhooks')) || [];
+  state.deliveries = (await api('/admin/webhook-deliveries?limit=50')) || [];
+}
 async function loadBackups() { state.backups = (await api('/admin/backups')) || []; }
 async function loadSettings() { state.settings = await api('/admin/settings'); }
 
@@ -219,6 +265,7 @@ function renderSidebar() {
         <div class="nav-section" style="margin-top:14px;"><span>System</span></div>
         <button class="nav-item ${state.view === 'realtime' ? 'active' : ''}" data-nav-view="realtime"><span>Realtime WS</span><span class="badge ${state.wsStatus === 'connected' ? 'ok' : ''}">${esc(state.wsStatus)}</span></button>
         <button class="nav-item ${state.view === 'logs' ? 'active' : ''}" data-nav-view="logs"><span>Request Logs</span></button>
+        <button class="nav-item ${state.view === 'audit' ? 'active' : ''}" data-nav-view="audit"><span>Audit Log</span></button>
         <button class="nav-item ${state.view === 'sessions' ? 'active' : ''}" data-nav-view="sessions"><span>Sessions</span></button>
         <button class="nav-item ${state.view === 'apikeys' ? 'active' : ''}" data-nav-view="apikeys"><span>API Keys</span></button>
         <button class="nav-item ${state.view === 'webhooks' ? 'active' : ''}" data-nav-view="webhooks"><span>Webhooks</span></button>
@@ -263,9 +310,11 @@ function renderCollectionView() {
   const cols = ['id'];
   if (col.kind === 'auth') cols.push('email', 'verified');
   for (const f of (col.fields || [])) {
-    if (f.type !== 'password') cols.push(f.name);
+    if (f.type !== 'password' && !cols.includes(f.name)) cols.push(f.name);
   }
-  cols.push('created_at');
+  const isView = col.kind === 'view';
+  if (!isView) cols.push('created_at');
+  const isSearchable = !isView && (col.fields || []).some(f => f.searchable);
 
   const fieldMap = {};
   for (const f of (col.fields || [])) fieldMap[f.name] = f;
@@ -273,10 +322,11 @@ function renderCollectionView() {
   const rows = (state.records.items || []).map(rec => `
     <tr>
       ${cols.map(k => `<td class="${k === 'id' ? 'mono' : ''}">${formatCell(col, fieldMap[k], rec[k], rec)}</td>`).join('')}
-      <td style="text-align:right">
+      ${isView ? '' : `<td style="text-align:right">
+        ${col.kind === 'auth' ? `<button class="btn sm" data-impersonate="${esc(rec.id)}" title="Get an access token of this user">Token</button>` : ''}
         <button class="btn sm" data-edit-rec="${esc(rec.id)}">Edit</button>
         <button class="btn sm danger" data-del-rec="${esc(rec.id)}">Del</button>
-      </td>
+      </td>`}
     </tr>
   `).join('');
 
@@ -284,12 +334,16 @@ function renderCollectionView() {
     <div class="topbar">
       <h2>${esc(col.name)} <span class="badge">${esc(col.kind)}</span> <span class="badge">${state.records.total_items || 0} records</span></h2>
       <div style="display:flex;gap:8px;">
+        <button class="btn" data-export="csv">Export CSV</button>
+        <button class="btn" data-export="json">Export JSON</button>
+        ${isView ? '' : '<button class="btn" id="btn-import-rec">Import</button>'}
         <button class="btn" id="btn-edit-col">Schema & Rules</button>
-        <button class="btn primary" id="btn-new-rec">+ New Record</button>
+        ${isView ? '' : '<button class="btn primary" id="btn-new-rec">+ New Record</button>'}
       </div>
     </div>
     <div class="content">
       <form class="toolbar" id="filter-form">
+        ${isSearchable ? `<input type="text" id="search-input" style="max-width:220px" placeholder="Search words" value="${esc(state.search)}">` : ''}
         <input type="text" id="filter-input" placeholder="Filter e.g. published = true && title ~ 'baf'" value="${esc(state.filter)}">
         <input type="text" id="sort-input" style="max-width:190px" placeholder="Sort e.g. -created_at" value="${esc(state.sort)}">
         <button type="submit" class="btn">Apply</button>
@@ -298,7 +352,7 @@ function renderCollectionView() {
       <div class="table-wrap">
         <table>
           <thead>
-            <tr>${cols.map(k => `<th>${esc(k)}</th>`).join('')}<th style="text-align:right">Actions</th></tr>
+            <tr>${cols.map(k => `<th>${esc(k)}</th>`).join('')}${isView ? '' : '<th style="text-align:right">Actions</th>'}</tr>
           </thead>
           <tbody>
             ${rows || `<tr><td colspan="${cols.length + 1}" class="empty">No records match.</td></tr>`}
@@ -355,6 +409,38 @@ function renderLogsView() {
           <tbody>${rows || '<tr><td colspan="6" class="empty">No logs recorded yet.</td></tr>'}</tbody>
         </table>
       </div>
+    </div>
+  `;
+}
+
+function renderAuditView() {
+  const rows = state.audit.map(e => `
+    <tr>
+      <td class="mono">${esc(e.created_at)}</td>
+      <td><span class="badge ${e.error_code ? 'err' : ''}">${esc(e.action)}</span></td>
+      <td>${esc(e.actor_type)} <span class="mono">${esc([e.actor_collection, e.actor_id].filter(Boolean).join('/'))}</span></td>
+      <td class="mono">${esc([e.collection, e.target].filter(Boolean).join('/'))}</td>
+      <td class="mono">${esc((e.fields || []).join(', ') || e.error_code || '')}</td>
+      <td class="mono">${esc(e.ip)}</td>
+    </tr>
+  `).join('');
+  return `
+    <div class="topbar">
+      <h2>Audit Log</h2>
+      <button class="btn" id="btn-refresh-audit">Refresh</button>
+    </div>
+    <div class="content">
+      <form class="toolbar" id="audit-form">
+        <input type="text" id="audit-action" placeholder="Action e.g. record, record.delete, collections or auth.login_failed" value="${esc(state.auditAction)}">
+        <button type="submit" class="btn">Apply</button>
+      </form>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Action</th><th>Who</th><th>Target</th><th>Fields / Error</th><th>IP</th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="6" class="empty">Nothing here. What is logged is up to the settings.</td></tr>'}</tbody>
+        </table>
+      </div>
+      ${state.audit.length && state.audit.length % 100 === 0 ? '<div style="text-align:center;margin-top:12px;"><button class="btn sm" id="btn-more-audit">Load older</button></div>' : ''}
     </div>
   `;
 }
@@ -423,6 +509,19 @@ function renderWebhooksView() {
       <td style="text-align:right"><button class="btn sm danger" data-del-wh="${esc(w.id)}">Delete</button></td>
     </tr>
   `).join('');
+  const names = Object.fromEntries(state.webhooks.map(w => [w.id, w.name]));
+  const kinds = { ok: 'ok', failed: 'err', pending: 'warn' };
+  const deliveries = state.deliveries.map(d => `
+    <tr>
+      <td class="mono">${esc(d.created_at)}</td>
+      <td>${esc(names[d.webhook_id] || '(deleted)')}</td>
+      <td class="mono">${esc(d.event)}</td>
+      <td><span class="badge ${kinds[d.status] || ''}">${esc(d.status)}</span></td>
+      <td class="mono">${d.attempts}</td>
+      <td title="${esc(d.error || '')}">${esc(d.error || d.response_status || '')}</td>
+      <td style="text-align:right">${names[d.webhook_id] && d.status !== 'pending' ? `<button class="btn sm" data-redeliver="${esc(d.id)}">Send again</button>` : ''}</td>
+    </tr>
+  `).join('');
   return `
     <div class="topbar">
       <h2>Outbound Webhooks</h2>
@@ -433,6 +532,16 @@ function renderWebhooksView() {
         <table>
           <thead><tr><th>Name</th><th>Collection</th><th>Events</th><th>URL</th><th>Status</th><th style="text-align:right">Actions</th></tr></thead>
           <tbody>${rows || '<tr><td colspan="6" class="empty">No webhooks configured.</td></tr>'}</tbody>
+        </table>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin:20px 0 10px;">
+        <h3 style="margin:0;font-size:14px;">Deliveries</h3>
+        <button class="btn sm" id="btn-refresh-deliveries">Refresh</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Time</th><th>Webhook</th><th>Event</th><th>Status</th><th>Attempts</th><th>Answer</th><th style="text-align:right">Actions</th></tr></thead>
+          <tbody>${deliveries || '<tr><td colspan="7" class="empty">No deliveries yet.</td></tr>'}</tbody>
         </table>
       </div>
     </div>
@@ -472,6 +581,10 @@ function renderSettingsView() {
   const s = state.settings || { app_name: 'BafBase', app_url: '', cors_origins: ['*'], log_retention_days: 7, mailer: { mode: 'none' }, oauth_providers: {} };
   const m = s.mailer || { mode: 'none' };
   const providers = ['github', 'google', 'discord', 'oidc'];
+  const audit = s.audit || {};
+  const backups = s.backups || {};
+  const proxy = s.trusted_proxy || {};
+  const option = (value, label, current) => `<option value="${value}" ${value === current ? 'selected' : ''}>${label}</option>`;
 
   const oauthCards = providers.map(p => {
     const cfg = (s.oauth_providers && s.oauth_providers[p]) || { name: p, display_name: p.toUpperCase(), enabled: false, client_id: '', client_secret: '' };
@@ -507,12 +620,45 @@ function renderSettingsView() {
           <h3>General & CORS</h3>
           <div class="grid-2 form-row">
             <div><label>App Name</label><input type="text" name="app_name" value="${esc(s.app_name || '')}"></div>
-            <div><label>App URL (used in verification & OAuth callbacks)</label><input type="text" name="app_url" value="${esc(s.app_url || '')}"></div>
+            <div><label>App URL (used in emails, OAuth callbacks and passkeys)</label><input type="text" name="app_url" value="${esc(s.app_url || '')}"></div>
           </div>
           <div class="grid-2 form-row">
             <div><label>CORS Allowed Origins (comma-separated, * for all)</label><input type="text" name="cors_origins" value="${esc((s.cors_origins || []).join(', '))}"></div>
             <div><label>Log Retention (days)</label><input type="number" name="log_retention_days" value="${s.log_retention_days || 7}"></div>
           </div>
+          <div class="grid-2 form-row">
+            <div><label>Client IP Headers of Your Proxy (only behind a proxy)</label><input type="text" name="proxy_headers" value="${esc((proxy.headers || []).join(', '))}" placeholder="X-Forwarded-For"></div>
+            <div><label>&nbsp;</label><label style="margin:0;padding-top:8px;"><input type="checkbox" name="proxy_leftmost" ${proxy.use_leftmost_ip ? 'checked' : ''}> Use the first address in the header, not the last</label></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Audit Log</h3>
+          <div class="grid-2 form-row">
+            <label style="margin:0"><input type="checkbox" name="audit_enabled" ${audit.enabled ? 'checked' : ''}> Keep an audit log of admin changes</label>
+            <label style="margin:0"><input type="checkbox" name="audit_auth_events" ${audit.auth_events ? 'checked' : ''}> Include sign-ins and account changes</label>
+          </div>
+          <div class="grid-3 form-row">
+            <div><label>Record Changes</label><select name="audit_record_events">
+              ${option('none', 'None', audit.record_events)}${option('admin', 'By admins, API keys and the server', audit.record_events)}${option('all', 'By everyone', audit.record_events)}
+            </select></div>
+            <div><label>Except in Collections</label><input type="text" name="audit_exclude" value="${esc((audit.exclude_collections || []).join(', '))}" placeholder="events, drafts"></div>
+            <div><label>Retention (days)</label><input type="number" min="1" name="audit_retention" value="${audit.retention_days || 90}"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Scheduled Backups</h3>
+          <div class="grid-2 form-row">
+            <div><label>Schedule (cron in UTC; empty = off)</label><input type="text" name="backup_cron" value="${esc(backups.cron || '')}" placeholder="0 3 * * *"></div>
+            <div><label>Scheduled Backups to Keep (0 = all)</label><input type="number" min="0" name="backup_keep" value="${backups.max_keep ?? 7}"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Realtime Channels</h3>
+          <label>Rules as JSON. The first matching pattern counts. A rule of null is for admins only, and "" is for everyone.</label>
+          <textarea name="channels" placeholder='[{"pattern": "room/*", "join": "@auth.id != &apos;&apos;", "publish": null}]'>${s.channels?.length ? esc(JSON.stringify(s.channels, null, 2)) : ''}</textarea>
         </div>
 
         <div class="card">
@@ -581,6 +727,8 @@ function renderModal() {
         <div class="field-row-sub">
           ${(f.type === 'select' || f.type === 'relation' || f.type === 'file') ? `<div><label>max_select (>1 multi)</label><input type="number" data-f-idx="${idx}" data-f-k="max_select" value="${f.max_select || ''}" placeholder="1"></div>` : `<div><label>min</label><input type="number" step="any" data-f-idx="${idx}" data-f-k="min" value="${f.min ?? ''}"></div>`}
           ${f.type === 'relation' ? `<div><label>on_delete</label><select data-f-idx="${idx}" data-f-k="on_delete"><option value="restrict" ${(f.on_delete||'restrict')==='restrict'?'selected':''}>restrict</option><option value="cascade" ${f.on_delete==='cascade'?'selected':''}>cascade</option><option value="set_null" ${f.on_delete==='set_null'?'selected':''}>set_null</option></select></div>` : f.type === 'file' ? `<div><label>max_size (bytes)</label><input type="number" data-f-idx="${idx}" data-f-k="max_size" value="${f.max_size || ''}" placeholder="16777216"></div>` : `<div><label>max</label><input type="number" step="any" data-f-idx="${idx}" data-f-k="max" value="${f.max ?? ''}"></div>`}
+          ${f.type === 'file' || f.type === 'password' ? '' : `<div><label>default${f.type === 'datetime' ? ' (@now works)' : ''}</label><input type="text" data-f-idx="${idx}" data-f-k="default" value="${esc(f.defaultText ?? defaultText(f))}"></div>`}
+          ${['text', 'email', 'url'].includes(f.type) || (f.type === 'select' && !(f.max_select > 1)) ? `<div><label>&nbsp;</label><label style="margin:0;padding-top:8px;"><input type="checkbox" data-f-idx="${idx}" data-f-k="searchable" ${f.searchable ? 'checked' : ''}> searchable</label></div>` : ''}
         </div>
       </div>
     `).join('');
@@ -596,6 +744,9 @@ function renderModal() {
       </div>
     `).join('');
 
+    const isView = col.kind === 'view';
+    const auth = col.auth_options || {};
+    const authCheck = (key, label) => `<label style="margin:0"><input type="checkbox" data-auth-opt="${key}" ${auth[key]?.enabled ? 'checked' : ''}> ${label}</label>`;
     const ruleInput = (key, label) => {
       const v = col.rules?.[key];
       return `<div><label>${label} (blank = public, "admin" = admin-only)</label><input type="text" data-rule="${key}" value="${v === null || v === undefined ? 'admin' : esc(v)}"></div>`;
@@ -605,19 +756,25 @@ function renderModal() {
       <div class="modal-backdrop">
         <div class="modal" style="max-width:780px">
           <div class="modal-head">
-            <h3>${isEdit ? 'Edit Collection: ' + esc(col.name) : 'New Collection'}</h3>
+            <h3>${isEdit ? 'Edit Collection: ' + esc(m.name) : 'New Collection'}</h3>
             <button class="btn sm" id="btn-close-modal">Close</button>
           </div>
           <div class="modal-body">
             <div class="grid-2 form-row">
-              <div><label>Name</label><input type="text" id="col-name" value="${esc(col.name)}" ${isEdit ? 'disabled' : ''} placeholder="posts"></div>
+              <div><label>Name</label><input type="text" id="col-name" value="${esc(col.name)}" placeholder="posts"></div>
               <div><label>Kind</label>
                 <select id="col-kind" ${isEdit ? 'disabled' : ''}>
                   <option value="base" ${col.kind === 'base' ? 'selected' : ''}>base</option>
                   <option value="auth" ${col.kind === 'auth' ? 'selected' : ''}>auth</option>
+                  <option value="view" ${isView ? 'selected' : ''}>view (saved query)</option>
                 </select>
               </div>
             </div>
+            ${isView ? `
+            <div class="form-row">
+              <label>SELECT statement. It needs an id column, and the fields come from the other columns.</label>
+              <textarea id="col-query" placeholder="SELECT author AS id, COUNT(*) AS posts FROM posts GROUP BY author">${esc(col.view_query || '')}</textarea>
+            </div>` : `
             <div style="display:flex;justify-content:space-between;align-items:center;margin:14px 0 8px;">
               <label style="margin:0">Fields</label>
               <button type="button" class="btn sm" id="btn-add-field">+ Add Field</button>
@@ -627,15 +784,25 @@ function renderModal() {
               <label style="margin:0">Indexes</label>
               <button type="button" class="btn sm" id="btn-add-idx">+ Add Index</button>
             </div>
-            ${idxRows || '<div style="color:var(--muted);font-size:12px;margin-bottom:12px;">No custom indexes.</div>'}
+            ${idxRows || '<div style="color:var(--muted);font-size:12px;margin-bottom:12px;">No custom indexes.</div>'}`}
+            ${col.kind === 'auth' ? `
+            <div style="margin-top:16px;">
+              <label style="margin-bottom:8px;">Sign-in Methods (besides password and OAuth)</label>
+              <div class="grid-3 form-row">
+                ${authCheck('otp', 'One-time codes and links')}
+                ${authCheck('passkey', 'Passkeys')}
+                ${authCheck('mfa', 'Require a second method (MFA)')}
+              </div>
+              <label>MFA only for records that match (blank = all)</label>
+              <input type="text" id="mfa-rule" value="${esc(auth.mfa?.rule || '')}" placeholder="is_staff = true">
+            </div>` : ''}
             <div style="margin-top:16px;">
               <label style="margin-bottom:8px;">Access Rules</label>
               <div class="grid-2" style="gap:10px;">
                 ${ruleInput('list', 'List Rule')}
                 ${ruleInput('view', 'View Rule')}
-                ${ruleInput('create', 'Create Rule')}
-                ${ruleInput('update', 'Update Rule')}
-                ${ruleInput('delete', 'Delete Rule')}
+                ${isView ? '' : ruleInput('create', 'Create Rule') + ruleInput('update', 'Update Rule') + ruleInput('delete', 'Delete Rule')}
+                ${col.kind === 'auth' ? ruleInput('manage', 'Manage Rule: may set email and password directly') : ''}
               </div>
             </div>
           </div>
@@ -735,7 +902,7 @@ function renderModal() {
           <div class="modal-body">
             <div class="form-row"><label>Key Name</label><input type="text" name="name" required placeholder="ci-reader"></div>
             <div class="grid-2 form-row">
-              <div><label>Collection (* for all)</label><input type="text" name="collection" value="*" required></div>
+              <div><label>Collection (* for all, _metrics for /api/v1/metrics)</label><input type="text" name="collection" value="*" required></div>
               <div><label>Actions (comma-separated)</label><input type="text" name="actions" value="list,view" required></div>
             </div>
             ${m.createdKey ? `<div class="card"><label>Copy your secret key now (shown once):</label><div class="mono" style="word-break:break-all;color:var(--success)">${esc(m.createdKey)}</div></div>` : ''}
@@ -743,6 +910,40 @@ function renderModal() {
           <div class="modal-foot">
             <button type="button" class="btn" id="btn-close-modal-2">Close</button>
             ${m.createdKey ? '' : '<button type="submit" class="btn primary">Generate Key</button>'}
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  if (m.type === 'token') {
+    return `
+      <div class="modal-backdrop">
+        <div class="modal">
+          <div class="modal-head"><h3>Access Token</h3><button type="button" class="btn sm" id="btn-close-modal">Close</button></div>
+          <div class="modal-body">
+            <p style="margin-top:0">Requests with this token are made as ${esc(m.who)}, until ${esc(m.expires_at)}. Revoke it under Sessions.</p>
+            <div class="mono" style="word-break:break-all">${esc(m.token)}</div>
+          </div>
+          <div class="modal-foot"><button type="button" class="btn" id="btn-close-modal-2">Close</button></div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (m.type === 'import_records') {
+    return `
+      <div class="modal-backdrop">
+        <form class="modal" id="import-form">
+          <div class="modal-head"><h3>Import Records into ${esc(state.selectedCol)}</h3><button type="button" class="btn sm" id="btn-close-modal">Close</button></div>
+          <div class="modal-body">
+            <div class="form-row"><label>CSV file with a header row, or JSON file with an array of records</label><input type="file" name="file" accept=".csv,.json,text/csv,application/json" required></div>
+            <label><input type="checkbox" name="upsert"> Update the records whose id exists already</label>
+            <p style="color:var(--muted);font-size:12px;margin-bottom:0;">If one record is not valid, none are imported.</p>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn" id="btn-close-modal-2">Cancel</button>
+            <button type="submit" class="btn primary">Import</button>
           </div>
         </form>
       </div>
@@ -802,7 +1003,7 @@ function render() {
         toast('Signed in');
         render();
       } catch (err) {
-        toast(err.message, 'err');
+        toast(errorText(err), 'err');
       }
     };
     return;
@@ -812,6 +1013,7 @@ function render() {
   if (state.view === 'collection') mainHtml = renderCollectionView();
   else if (state.view === 'realtime') mainHtml = renderRealtimeView();
   else if (state.view === 'logs') mainHtml = renderLogsView();
+  else if (state.view === 'audit') mainHtml = renderAuditView();
   else if (state.view === 'sessions') mainHtml = renderSessionsView();
   else if (state.view === 'apikeys') mainHtml = renderApiKeysView();
   else if (state.view === 'webhooks') mainHtml = renderWebhooksView();
@@ -828,6 +1030,8 @@ function wireEvents() {
       state.view = 'collection';
       state.selectedCol = btn.dataset.navCol;
       state.filter = '';
+      state.search = '';
+      state.sort = defaultSort(currentCol());
       await loadRecords(1);
       render();
     };
@@ -837,6 +1041,7 @@ function wireEvents() {
     btn.onclick = async () => {
       state.view = btn.dataset.navView;
       if (state.view === 'logs') await loadLogs();
+      if (state.view === 'audit') await loadAudit();
       if (state.view === 'sessions') await loadSessions();
       if (state.view === 'apikeys') await loadApiKeys();
       if (state.view === 'webhooks') await loadWebhooks();
@@ -863,7 +1068,7 @@ function wireEvents() {
     state.modal = {
       type: 'collection',
       isEdit: false,
-      col: { name: '', kind: 'base', fields: [], indexes: [], rules: { list: '', view: '', create: '', update: '', delete: '' } },
+      col: { name: '', kind: 'base', fields: [], indexes: [], rules: { list: '', view: '', create: '', update: '', delete: '', manage: null } },
     };
     render();
   };
@@ -874,7 +1079,7 @@ function wireEvents() {
     if (!c) return;
     const copy = JSON.parse(JSON.stringify(c));
     copy.indexes = copy.indexes || [];
-    state.modal = { type: 'collection', isEdit: true, col: copy };
+    state.modal = { type: 'collection', isEdit: true, name: c.name, col: copy };
     render();
   };
 
@@ -896,6 +1101,53 @@ function wireEvents() {
     };
   });
 
+  document.querySelectorAll('[data-impersonate]').forEach(btn => {
+    btn.onclick = async () => {
+      const id = btn.dataset.impersonate;
+      const who = state.records.items.find(r => r.id === id)?.email || id;
+      if (!confirm('Create an access token that acts as ' + who + '?')) return;
+      try {
+        const res = await api(`/auth/${encodeURIComponent(state.selectedCol)}/impersonate/${encodeURIComponent(id)}`, { method: 'POST', body: '{}' });
+        state.modal = { type: 'token', who, token: res.access_token, expires_at: res.expires_at };
+        render();
+      } catch (e) { toast(errorText(e), 'err'); }
+    };
+  });
+
+  document.querySelectorAll('[data-export]').forEach(btn => {
+    btn.onclick = async () => {
+      const format = btn.dataset.export;
+      try {
+        const res = await fetch(`${API}/admin/collections/${encodeURIComponent(state.selectedCol)}/export?format=${format}`, {
+          headers: { Authorization: 'Bearer ' + state.token },
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(await res.blob());
+        a.download = `${state.selectedCol}.${format}`;
+        a.click();
+        URL.revokeObjectURL(a.href);
+      } catch (e) { toast('Export failed: ' + e.message, 'err'); }
+    };
+  });
+
+  const impRec = document.getElementById('btn-import-rec');
+  if (impRec) impRec.onclick = () => { state.modal = { type: 'import_records' }; render(); };
+  const impForm = document.getElementById('import-form');
+  if (impForm) impForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const file = impForm.elements.file.files[0];
+    const qs = new URLSearchParams({ format: /\.csv$/i.test(file.name) ? 'csv' : 'json' });
+    if (impForm.elements.upsert.checked) qs.set('mode', 'upsert');
+    try {
+      const res = await api(`/admin/collections/${encodeURIComponent(state.selectedCol)}/import?${qs}`, { method: 'POST', body: await file.text() });
+      state.modal = null;
+      toast(`Imported: ${res.created} created, ${res.updated} updated`);
+      await loadRecords(1);
+      render();
+    } catch (err) { toast(errorText(err), 'err'); }
+  };
+
   document.querySelectorAll('[data-del-rec]').forEach(btn => {
     btn.onclick = async () => {
       if (!confirm('Delete record ' + btn.dataset.delRec + '?')) return;
@@ -904,7 +1156,7 @@ function wireEvents() {
         toast('Record deleted');
         await loadRecords(state.records.page || 1);
         render();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { toast(errorText(e), 'err'); }
     };
   });
 
@@ -913,7 +1165,8 @@ function wireEvents() {
     e.preventDefault();
     state.filter = document.getElementById('filter-input').value;
     state.sort = document.getElementById('sort-input').value;
-    try { await loadRecords(1); render(); } catch (err) { toast(err.message, 'err'); }
+    state.search = document.getElementById('search-input')?.value || '';
+    try { await loadRecords(1); render(); } catch (err) { toast(errorText(err), 'err'); }
   };
 
   const refRec = document.getElementById('btn-refresh-rec');
@@ -930,6 +1183,18 @@ function wireEvents() {
 
   const refLogs = document.getElementById('btn-refresh-logs');
   if (refLogs) refLogs.onclick = async () => { await loadLogs(); render(); };
+
+  const refAudit = document.getElementById('btn-refresh-audit');
+  if (refAudit) refAudit.onclick = async () => { await loadAudit(); render(); };
+  const moreAudit = document.getElementById('btn-more-audit');
+  if (moreAudit) moreAudit.onclick = async () => { await loadAudit(true); render(); };
+  const auditForm = document.getElementById('audit-form');
+  if (auditForm) auditForm.onsubmit = async (e) => {
+    e.preventDefault();
+    state.auditAction = document.getElementById('audit-action').value;
+    await loadAudit();
+    render();
+  };
 
   const refSess = document.getElementById('btn-refresh-sessions');
   if (refSess) refSess.onclick = async () => { await loadSessions(); render(); };
@@ -964,6 +1229,19 @@ function wireEvents() {
     };
   });
 
+  const refDel = document.getElementById('btn-refresh-deliveries');
+  if (refDel) refDel.onclick = async () => { await loadWebhooks(); render(); };
+  document.querySelectorAll('[data-redeliver]').forEach(btn => {
+    btn.onclick = async () => {
+      try {
+        await api('/admin/webhook-deliveries/' + encodeURIComponent(btn.dataset.redeliver) + '/redeliver', { method: 'POST' });
+        toast('Queued again');
+        await loadWebhooks();
+        render();
+      } catch (e) { toast(errorText(e), 'err'); }
+    };
+  });
+
   const mkBk = document.getElementById('btn-create-backup');
   if (mkBk) mkBk.onclick = async () => {
     try {
@@ -971,7 +1249,7 @@ function wireEvents() {
       toast('Backup created');
       await loadBackups();
       render();
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) { toast(errorText(e), 'err'); }
   };
   document.querySelectorAll('[data-restore-backup]').forEach(btn => {
     btn.onclick = async () => {
@@ -981,7 +1259,7 @@ function wireEvents() {
         toast('Backup restored');
         await loadCollections();
         render();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { toast(errorText(e), 'err'); }
     };
   });
   document.querySelectorAll('[data-del-backup]').forEach(btn => {
@@ -1028,12 +1306,22 @@ function wireEvents() {
         http_api_key: String(fd.get('http_api_key') || ''),
       },
       oauth_providers: providers,
+      trusted_proxy: { headers: listOf(fd.get('proxy_headers')), use_leftmost_ip: fd.has('proxy_leftmost') },
+      audit: {
+        enabled: fd.has('audit_enabled'),
+        auth_events: fd.has('audit_auth_events'),
+        record_events: String(fd.get('audit_record_events')),
+        exclude_collections: listOf(fd.get('audit_exclude')),
+        retention_days: Number(fd.get('audit_retention') || 90),
+      },
+      backups: { cron: String(fd.get('backup_cron') || '').trim(), max_keep: Number(fd.get('backup_keep') || 0) },
     };
     try {
+      payload.channels = JSON.parse(String(fd.get('channels') || '').trim() || '[]');
       state.settings = await api('/admin/settings', { method: 'PATCH', body: JSON.stringify(payload) });
       toast('Settings saved');
       render();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(errorText(err), 'err'); }
   };
 
   const testMailBtn = document.getElementById('btn-test-email');
@@ -1043,7 +1331,7 @@ function wireEvents() {
     try {
       await api('/admin/settings/test-email', { method: 'POST', body: JSON.stringify({ to }) });
       toast('Test email sent to ' + to);
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(errorText(err), 'err'); }
   };
 
   // Modal controls
@@ -1079,7 +1367,7 @@ function wireEvents() {
         toast(`Imported: ${created} created, ${updated} updated`);
         await loadCollections();
         render();
-      } catch (err) { toast(err.message, 'err'); }
+      } catch (err) { toast(errorText(err), 'err'); }
     };
   }
 
@@ -1095,7 +1383,8 @@ function wireEvents() {
         const k = el.dataset.fK;
         const f = col.fields[idx];
         if (!f) return;
-        if (k === 'required' || k === 'unique' || k === 'hidden') f[k] = el.checked;
+        if (k === 'required' || k === 'unique' || k === 'hidden' || k === 'searchable') f[k] = el.checked;
+        else if (k === 'default') f.defaultText = el.value.trim();
         else if (k === 'max_select' || k === 'max_size') f[k] = el.value ? Number(el.value) : 0;
         else if (k === 'min' || k === 'max') f[k] = el.value !== '' ? Number(el.value) : null;
         else if (k === 'extra') {
@@ -1114,12 +1403,23 @@ function wireEvents() {
         else if (k === 'columns') ix.columns = el.value.split(',').map(s => s.trim()).filter(Boolean);
         else ix[k] = el.value.trim();
       });
+      const query = document.getElementById('col-query');
+      if (query) col.view_query = query.value.trim();
+      document.querySelectorAll('[data-auth-opt]').forEach(el => {
+        col.auth_options = col.auth_options || {};
+        const key = el.dataset.authOpt;
+        col.auth_options[key] = { ...col.auth_options[key], enabled: el.checked };
+        if (key === 'mfa') col.auth_options.mfa.rule = document.getElementById('mfa-rule').value.trim();
+      });
       col.rules = col.rules || {};
       document.querySelectorAll('[data-rule]').forEach(el => {
         const val = el.value.trim();
         col.rules[el.dataset.rule] = val === 'admin' ? null : val;
       });
     };
+
+    const kindSel = document.getElementById('col-kind');
+    if (kindSel) kindSel.onchange = () => { syncColInputs(); render(); };
 
     const addF = document.getElementById('btn-add-field');
     if (addF) addF.onclick = () => { syncColInputs(); col.fields.push({ name: '', type: 'text', required: false, unique: false }); render(); };
@@ -1138,31 +1438,47 @@ function wireEvents() {
 
     const delCol = document.getElementById('btn-delete-col');
     if (delCol) delCol.onclick = async () => {
-      if (!confirm('Delete collection "' + col.name + '" and ALL its records?')) return;
+      if (!confirm('Delete collection "' + state.modal.name + '" and ALL its records?')) return;
       try {
-        await api('/admin/collections/' + encodeURIComponent(col.name), { method: 'DELETE' });
+        await api('/admin/collections/' + encodeURIComponent(state.modal.name), { method: 'DELETE' });
         state.modal = null;
         toast('Collection deleted');
         await loadCollections();
         render();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { toast(errorText(e), 'err'); }
     };
 
     const saveCol = document.getElementById('btn-save-col');
     if (saveCol) saveCol.onclick = async () => {
       syncColInputs();
       try {
+        const body = JSON.parse(JSON.stringify(col));
+        for (const f of body.fields || []) {
+          if (f.defaultText !== undefined) f.default = parseDefault(f, f.defaultText);
+          delete f.defaultText;
+        }
+        if (body.kind === 'view') {
+          delete body.fields;
+          delete body.indexes;
+          body.rules = { list: body.rules.list, view: body.rules.view };
+        }
+        if (body.kind !== 'auth') delete body.auth_options;
         if (state.modal.isEdit) {
-          await api('/admin/collections/' + encodeURIComponent(col.name), { method: 'PATCH', body: JSON.stringify(col) });
+          await api('/admin/collections/' + encodeURIComponent(state.modal.name), { method: 'PATCH', body: JSON.stringify(body) });
         } else {
-          await api('/admin/collections', { method: 'POST', body: JSON.stringify(col) });
+          await api('/admin/collections', { method: 'POST', body: JSON.stringify(body) });
+        }
+        if (state.selectedCol !== col.name) {
           state.selectedCol = col.name;
+          state.filter = '';
+          state.search = '';
+          state.sort = defaultSort(col);
         }
         state.modal = null;
         toast('Collection saved');
         await loadCollections();
         render();
-      } catch (e) { toast(e.message, 'err'); }
+      } catch (e) { toast(errorText(e), 'err'); }
     };
   }
 
@@ -1222,7 +1538,7 @@ function wireEvents() {
       toast('Record saved');
       await loadRecords(state.records.page || 1);
       render();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(errorText(err), 'err'); }
   };
 
   const keyForm = document.getElementById('apikey-form');
@@ -1238,7 +1554,7 @@ function wireEvents() {
       state.modal.createdKey = res.key;
       await loadApiKeys();
       render();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(errorText(err), 'err'); }
   };
 
   const whForm = document.getElementById('webhook-form');
@@ -1259,7 +1575,7 @@ function wireEvents() {
       toast('Webhook created');
       await loadWebhooks();
       render();
-    } catch (err) { toast(err.message, 'err'); }
+    } catch (err) { toast(errorText(err), 'err'); }
   };
 }
 

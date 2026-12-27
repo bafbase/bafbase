@@ -1,0 +1,141 @@
+import (
+	"encoding/base64"
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
+type SortKey struct {
+	column str
+	desc   bool
+	field  *Field // nil for id, created_at and the like
+}
+
+// Reads a sort parameter such as "-created_at,title". The result always ends with id, so that the
+// order of records is the same on every page.
+fn parse_sort(col *Collection, sort str, auth AuthContext) ([]SortKey, error) {
+	keys := []SortKey{}
+	desc := true
+	for _, raw := range strings.split(sort, ",") {
+		item := strings.trim_space(raw)
+		if item == "" {
+			continue
+		}
+		desc = false
+		if strings.has_prefix(item, "-") {
+			desc = true
+			item = item[1:]
+		} else if strings.has_prefix(item, "+") {
+			item = item[1:]
+		}
+		f := col.find_field(item)
+		if !col.has_column(item) || (f != nil && (f.kind == .password || (f.hidden && !auth.is_admin))) {
+			return nil, bad_request("invalid_sort", "cannot sort by field '" + item + "'")
+		}
+		keys = append(keys, SortKey{column: item, desc: desc, field: f})
+		if item == "id" {
+			return keys, nil
+		}
+	}
+	return append(keys, SortKey{column: "id", desc: desc}), nil
+}
+
+fn order_by_sql(keys []SortKey, alias str) str {
+	parts := make([]str, 0, len(keys))
+	for _, k := range keys {
+		dir := " ASC"
+		if k.desc {
+			dir = " DESC"
+		}
+		parts = append(parts, alias + "." + k.column + dir)
+	}
+	return strings.join(parts, ", ")
+}
+
+type CursorData struct {
+	pub sort   str
+	pub values []json.Value
+}
+
+fn sort_signature(keys []SortKey) str {
+	parts := make([]str, 0, len(keys))
+	for _, k := range keys {
+		sign := "+"
+		if k.desc {
+			sign = "-"
+		}
+		parts = append(parts, sign + k.column)
+	}
+	return strings.join(parts, ",")
+}
+
+// A cursor says where a record is in the order. In the default order that is just its id.
+fn encode_cursor(keys []SortKey, last Record) str {
+	if len(keys) == 1 && keys[0].column == "id" && keys[0].desc {
+		return last["id"].s
+	}
+	data := CursorData{sort: sort_signature(keys), values: []json.Value{}}
+	for _, k := range keys {
+		data.values = append(data.values, last[k.column] or json.null_val())
+	}
+	raw := json.marshal(&data) catch {
+		return ""
+	}
+	return base64.raw_url.encode_to_string(raw)
+}
+
+// Returns a condition for the records after a cursor.
+fn cursor_condition(col *Collection, keys []SortKey, cursor str, args []any, alias str) (str, []any, error) {
+	_ = col
+	values := []json.Value{json.string_val(cursor)}
+	if !(len(keys) == 1 && keys[0].column == "id" && keys[0].desc) {
+		var data CursorData
+		raw := base64.raw_url.decode_string(cursor) catch {
+			return "", args, bad_request("invalid_cursor", "malformed cursor")
+		}
+		json.unmarshal(raw, &data) catch {
+			return "", args, bad_request("invalid_cursor", "malformed cursor")
+		}
+		if data.sort != sort_signature(keys) || len(data.values) != len(keys) {
+			return "", args, bad_request("invalid_cursor", "the cursor belongs to another sort order")
+		}
+		values = data.values
+	}
+
+	// a > x OR (a = x AND b > y) OR ..., where NULL comes before everything else.
+	alternatives := []str{}
+	same := []str{}
+	for i, k := range keys {
+		column := alias + "." + k.column
+		value := coerce_arg_for_field(json_val_to_sql_arg(values[i]), k.field, k.column)
+		if value == nil {
+			if !k.desc {
+				alternatives = append(alternatives, "(" + strings.join(append(slices_of(same), column + " IS NOT NULL"), " AND ") + ")")
+			}
+			same = append(same, column + " IS NULL")
+			continue
+		}
+		args = append(args, value)
+		param := "$" + strconv.itoa(len(args))
+		after := column + " > " + param
+		if k.desc {
+			after = "(" + column + " < " + param + " OR " + column + " IS NULL)"
+			if k.column == "id" {
+				after = column + " < " + param
+			}
+		}
+		alternatives = append(alternatives, "(" + strings.join(append(slices_of(same), after), " AND ") + ")")
+		same = append(same, column + " = " + param)
+	}
+	if len(alternatives) == 0 {
+		return "FALSE", args, nil
+	}
+	return "(" + strings.join(alternatives, " OR ") + ")", args, nil
+}
+
+// A copy that can grow without changing the original.
+fn slices_of(items []str) []str {
+	out := make([]str, len(items))
+	copy(out, items)
+	return out
+}

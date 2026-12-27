@@ -1,0 +1,112 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"strings"
+)
+
+// The email, password and verified state of an auth record are what its owner signs in with, so
+// passing the update rule is not enough to change them. Admins, API keys and callers that match
+// the manage rule can. Others have to confirm a new email, and give their old password for a new
+// one. This is how PocketBase does it too.
+
+fn is_true(v json.Value) bool {
+	return v.kind == .bool && v.b
+}
+
+fn check_new_auth_fields(input map[str]json.Value, bypass bool, auth AuthContext) error {
+	if _, ok := input["password_hash"]; ok && !auth.is_admin {
+		return validation_error("record validation failed", map[str]str{"password_hash": "can only be set by admins"})
+	}
+	if v, ok := input["verified"]; ok && is_true(v) && !bypass {
+		return validation_error("record validation failed", map[str]str{"verified": "can only be set by admins"})
+	}
+	return nil
+}
+
+fn (a *App) check_auth_changes(
+	tx *emsql.Tx,
+	col *Collection,
+	id str,
+	input map[str]json.Value,
+	existing Record,
+	bypass bool,
+	auth AuthContext,
+) error {
+	if _, ok := input["password_hash"]; ok && !auth.is_admin {
+		return validation_error("record validation failed", map[str]str{"password_hash": "can only be set by admins"})
+	}
+	if bypass {
+		return nil
+	}
+	new_email, has_email := input["email"]
+	new_verified, has_verified := input["verified"]
+	_, has_password := input["password"]
+	email_changes := has_email && new_email.kind == .string && strings.to_lower(new_email.s) != existing["email"].s
+	verified_changes := has_verified && is_true(new_verified) != is_true(existing["verified"])
+	if !email_changes && !verified_changes && !has_password {
+		return nil
+	}
+	if try record_matches_rule(tx, a.schemas, col, id, col.rules.manage, auth) {
+		return nil
+	}
+
+	errs := map[str]str{}
+	if email_changes {
+		errs["email"] = "can only be changed with request-email-change"
+	}
+	if verified_changes {
+		errs["verified"] = "can only be set by admins"
+	}
+	if has_password {
+		old_password := input["old_password"] or json.null_val()
+		if old_password.kind != .string || old_password.s == "" {
+			errs["old_password"] = "is required to change the password"
+		} else {
+			hash := ""
+			try for row := range tx.query("SELECT password_hash FROM " + col.name + " WHERE id = $1", id) {
+				hash = try row.get<str>("password_hash")
+			}
+			if !verify_password_hash(hash, old_password.s) {
+				errs["old_password"] = "is not correct"
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return validation_error("record validation failed", errs)
+	}
+	return nil
+}
+
+// Whether a stored record matches a rule for the caller. A nil rule matches nothing, an empty one
+// everything.
+fn record_matches_rule(tx *emsql.Tx, store *SchemaStore, col *Collection, id str, rule_ptr *str, auth AuthContext) (bool, error) {
+	if rule_ptr == nil {
+		return false, nil
+	}
+	return record_matches(tx, store, col, id, *rule_ptr, "", auth)
+}
+
+// Whether a stored record matches a rule and a filter from the client. Either can be empty.
+fn record_matches(tx *emsql.Tx, store *SchemaStore, col *Collection, id str, rule_expr str, client_filter str, auth AuthContext) (bool, error) {
+	args := []any{id}
+	joins := []str{}
+	join_map := map[str]str{}
+	conds := []str{"t0.id = $1"}
+	if strings.trim_space(rule_expr) != "" {
+		cf := try compile_filter_expr(store, col, rule_expr, auth, nil, "t0", args, joins, join_map)
+		conds = append(conds, "(" + cf.where_sql + ")")
+		args = cf.args
+		joins = cf.joins
+	}
+	if strings.trim_space(client_filter) != "" {
+		cf := try compile_client_filter(store, col, client_filter, auth, "t0", args, joins, join_map)
+		conds = append(conds, "(" + cf.where_sql + ")")
+		args = cf.args
+		joins = cf.joins
+	}
+	found := false
+	try for _ := range tx.query("SELECT 1 AS ok FROM " + col.source_sql() + " t0" + joins_sql(joins) + " WHERE " + strings.join(conds, " AND ") + " LIMIT 1", ...args) {
+		found = true
+	}
+	return found, nil
+}

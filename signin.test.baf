@@ -1,0 +1,285 @@
+import (
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+fn post(t *testing.T, app *App, token str, path str, body str, want i64) json.Value {
+	return call(t, app, token, "POST", "/api/v1/auth/users/" + path, body, want)
+}
+
+fn open_users(t *testing.T, opts AuthOptions) (*App, *MemoryMailer, str) {
+	app := must_open(t)
+	mails := new_memory_mailer()
+	app.mailer = mails
+	_ = must_create(t, app, Collection{
+		name: "users",
+		kind: .auth,
+		fields: []Field{{name: "careful", kind: .bool}},
+		rules: open_rules(),
+		auth_options: &opts,
+	})
+	id := must_insert(t, app, "users", `{"email":"a@b.co","password":"password1234","careful":true}`)
+	return app, mails, id
+}
+
+// Returns the value of a query parameter of the link in the last mail.
+fn from_mail(t *testing.T, mails *MemoryMailer, param str) str {
+	all := mails.messages()
+	if len(all) == 0 {
+		fail_now(t, "no mail was sent")
+	}
+	_, rest, ok := strings.cut(all[len(all) - 1].text, param + "=")
+	if !ok {
+		fail_now(t, "the mail has no " + param)
+	}
+	value, _, _ := strings.cut(rest, "\n")
+	value, _, _ = strings.cut(value, "&")
+	return value
+}
+
+fn test_one_time_codes(t *testing.T) void {
+	app, mails, id := open_users(t, AuthOptions{otp: OtpOptions{enabled: true, length: 6}})
+	defer app.close()
+	otp_id := post(t, app, "", "request-otp", `{"email":"A@b.co"}`, 200).obj["otp_id"].s
+	code := from_mail(t, mails, "code")
+	expect(t, len(code) == 6, "code length")
+	_ = post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"nope"}`, 401)
+	res := post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"` + code + `"}`, 200)
+	expect(t, res.obj["record"].obj["id"].s == id && res.obj["record"].obj["verified"].b, "a code from the mail verifies the email")
+	_ = post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"` + code + `"}`, 401)
+
+	// Too many wrong codes end it.
+	otp_id = post(t, app, "", "request-otp", `{"email":"a@b.co"}`, 200).obj["otp_id"].s
+	code = from_mail(t, mails, "code")
+	for range max_otp_attempts {
+		_ = post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"x"}`, 401)
+	}
+	_ = post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"` + code + `"}`, 401)
+
+	// The answer does not tell who has an account.
+	sent := len(mails.messages())
+	unknown := post(t, app, "", "request-otp", `{"email":"nobody@b.co"}`, 200)
+	expect(t, len(unknown.obj["otp_id"].s) == len(otp_id) && len(mails.messages()) == sent, "unknown email")
+
+	for range 8 {
+		_ = post(t, app, "", "request-otp", `{"email":"a@b.co"}`, 200)
+	}
+	open := i64(0)
+	app.db.read(tx => {
+		try for row := range tx.query("SELECT COUNT(*) AS n FROM _action_tokens WHERE purpose = 'otp'") {
+			open = try row.get<i64>("n")
+		}
+		return nil
+	}) catch err {
+		fail_now(t, err.error())
+	}
+	expect(t, open <= max_active_otps, "too many open codes")
+}
+
+fn test_codes_are_off_by_default(t *testing.T) void {
+	app, _, _ := open_users(t, AuthOptions{})
+	defer app.close()
+	_ = post(t, app, "", "request-otp", `{"email":"a@b.co"}`, 403)
+	_ = post(t, app, "", "passkeys/login/begin", "", 403)
+	methods := call(t, app, "", "GET", "/api/v1/auth/users/methods", "", 200)
+	expect(t, methods.obj["password"].obj["enabled"].b && !methods.obj["otp"].obj["enabled"].b, "methods")
+}
+
+fn test_second_factor(t *testing.T) void {
+	app, mails, _ := open_users(t, AuthOptions{otp: OtpOptions{enabled: true}, mfa: MfaOptions{enabled: true, rule: "careful = true"}})
+	defer app.close()
+	first := post(t, app, "", "login", `{"email":"a@b.co","password":"password1234"}`, 401)
+	expect(t, first.obj["error"].obj["code"].s == "mfa_required", "code")
+	mfa_id := first.obj["error"].obj["mfa_id"].s
+	// The same method twice is not enough.
+	_ = post(t, app, "", "login", `{"email":"a@b.co","password":"password1234","mfa_id":"` + mfa_id + `"}`, 401)
+	otp_id := post(t, app, "", "request-otp", `{"email":"a@b.co"}`, 200).obj["otp_id"].s
+	code := from_mail(t, mails, "code")
+	res := post(t, app, "", "login-with-otp", `{"otp_id":"` + otp_id + `","code":"` + code + `","mfa_id":"` + mfa_id + `"}`, 200)
+	expect(t, res.obj["access_token"].s != "", "signed in")
+
+	// The first half of someone else does not count, and nor does a used one.
+	_ = must_insert(t, app, "users", `{"email":"b@b.co","password":"password1234","careful":true}`)
+	other := post(t, app, "", "login", `{"email":"b@b.co","password":"password1234"}`, 401).obj["error"].obj["mfa_id"].s
+	for _, bad := range []str{other, mfa_id, "nonsense"} {
+		otp_id = post(t, app, "", "request-otp", `{"email":"a@b.co"}`, 200).obj["otp_id"].s
+		code = from_mail(t, mails, "code")
+		resp := do_http(t, app, "POST", "/api/v1/auth/users/login-with-otp", `{"otp_id":"` + otp_id + `","code":"` + code + `","mfa_id":"` + bad + `"}`)
+		expect(t, resp.status_code == 401 || resp.status_code == 400, "signed in with a wrong first half")
+	}
+	// The rule leaves others alone.
+	_ = must_insert(t, app, "users", `{"email":"c@b.co","password":"password1234","careful":false}`)
+	_ = post(t, app, "", "login", `{"email":"c@b.co","password":"password1234"}`, 200)
+}
+
+fn test_email_change(t *testing.T) void {
+	app, mails, id := open_users(t, AuthOptions{})
+	defer app.close()
+	token := login(t, app, "users", "a@b.co", "password1234")
+	_ = must_insert(t, app, "users", `{"email":"taken@b.co","password":"password1234"}`)
+	_ = post(t, app, "", "request-email-change", `{"new_email":"new@b.co"}`, 401)
+	_ = post(t, app, token, "request-email-change", `{"new_email":"taken@b.co"}`, 422)
+	_ = post(t, app, token, "request-email-change", `{"new_email":"New@b.co"}`, 204)
+	expect(t, mails.messages()[0].to[0] == "new@b.co", "the mail goes to the new address")
+	change := from_mail(t, mails, "token")
+	_ = post(t, app, "", "confirm-email-change", `{"token":"` + change + `","password":"wrong"}`, 422)
+	_ = post(t, app, "", "confirm-email-change", `{"token":"` + change + `","password":"password1234"}`, 204)
+	_ = call(t, app, token, "GET", "/api/v1/auth/me", "", 401)
+	rec := call(t, app, "", "GET", "/api/v1/c/users/" + id, "", 200)
+	expect(t, rec.obj["email"].s == "new@b.co" && rec.obj["verified"].b, "new email")
+	_ = post(t, app, "", "confirm-email-change", `{"token":"` + change + `","password":"password1234"}`, 400)
+}
+
+fn test_impersonation(t *testing.T) void {
+	app, _, id := open_users(t, AuthOptions{})
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	user := login(t, app, "users", "a@b.co", "password1234")
+	_ = post(t, app, user, "impersonate/" + id, "", 403)
+	res := post(t, app, admin, "impersonate/" + id, `{"duration_sec":60}`, 200)
+	_, has_refresh := res.obj["refresh_token"]
+	expect(t, !has_refresh, "impersonation cannot be refreshed")
+	token := res.obj["access_token"].s
+	me := call(t, app, token, "GET", "/api/v1/auth/me", "", 200)
+	expect(t, me.obj["record"].obj["id"].s == id && !me.obj["is_admin"].b, "is the user")
+	for _, s := range call(t, app, admin, "GET", "/api/v1/admin/sessions", "", 200).arr {
+		if strings.has_prefix(s.obj["user_agent"].s, "impersonated") {
+			_ = call(t, app, admin, "DELETE", "/api/v1/admin/sessions/" + s.obj["id"].s, "", 204)
+		}
+	}
+	_ = call(t, app, token, "GET", "/api/v1/auth/me", "", 401)
+}
+
+// --- A passkey in software ---
+
+fn b64(data []u8) str {
+	return base64.raw_url.encode_to_string(data)
+}
+
+fn cbor_bytes(data []u8) []u8 {
+	return append([]u8{0x59, u8(len(data) >> 8), u8(len(data) & 255)}, ...data)
+}
+
+type SoftKey struct {
+	key    *ecdsa.PrivateKey
+	id     []u8
+	domain str
+	origin str
+	flags  u8
+	count  u8
+}
+
+fn (k *SoftKey) auth_data(with_key bool) []u8 {
+	hash := sha256.sum256([]u8(k.domain))
+	flags := k.flags
+	if with_key {
+		flags |= 0x40
+	}
+	out := append(append([]u8{}, ...hash[:]), flags, 0, 0, 0, k.count)
+	if !with_key {
+		return out
+	}
+	for range 16 {
+		out = append(out, 0)
+	}
+	out = append(append(out, 0, u8(len(k.id))), ...k.id)
+	point := k.key.public_key().bytes()
+	// {1: 2, 3: -7, -1: 1, -2: x, -3: y}
+	out = append(out, 0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21)
+	out = append(append(out, ...cbor_bytes(point[1:33])), 0x22)
+	return append(out, ...cbor_bytes(point[33:]))
+}
+
+fn (k *SoftKey) client_data(kind str, challenge str) []u8 {
+	return []u8(`{"type":"` + kind + `","challenge":"` + challenge + `","origin":"` + k.origin + `","crossOrigin":false}`)
+}
+
+fn (k *SoftKey) register_body(begun json.Value) str {
+	challenge := begun.obj["publicKey"].obj["challenge"].s
+	// {"fmt": "none", "attStmt": {}, "authData": ...}
+	object := append([]u8{0xa3, 0x63}, ...[]u8("fmt"))
+	object = append(append(object, 0x64), ...[]u8("none"))
+	object = append(append(object, 0x67), ...[]u8("attStmt"))
+	object = append(append(object, 0xa0, 0x68), ...[]u8("authData"))
+	object = append(object, ...cbor_bytes(k.auth_data(true)))
+	return `{"challenge_id":"` + begun.obj["challenge_id"].s + `","name":"Laptop","credential":{"id":"` + b64(k.id) + `","type":"public-key","response":{"clientDataJSON":"` + b64(k.client_data("webauthn.create", challenge)) + `","attestationObject":"` + b64(object) + `"}}}`
+}
+
+fn (k *SoftKey) login_body(begun json.Value) str {
+	client := k.client_data("webauthn.get", begun.obj["publicKey"].obj["challenge"].s)
+	data := k.auth_data(false)
+	hash := sha256.sum256(client)
+	digest := sha256.sum256(append(append([]u8{}, ...data), ...hash[:]))
+	return `{"challenge_id":"` + begun.obj["challenge_id"].s + `","credential":{"id":"` + b64(k.id) + `","response":{"clientDataJSON":"` + b64(client) + `","authenticatorData":"` + b64(data) + `","signature":"` + b64(ecdsa.sign_asn1(k.key, digest[:])) + `"}}}`
+}
+
+fn test_passkeys(t *testing.T) void {
+	// With MFA on, a passkey is still enough.
+	app, _, id := open_users(t, AuthOptions{passkey: PasskeyOptions{enabled: true}, mfa: MfaOptions{enabled: true}})
+	defer app.close()
+	s := app.get_settings()
+	s.app_url = "https://app.example.com"
+	if _, err := app.update_settings(s); err != nil {
+		fail_now(t, err.error())
+	}
+	admin := setup_test_admin_token(t, app)
+	token := post(t, app, admin, "impersonate/" + id, "", 200).obj["access_token"].s
+	key := &SoftKey{key: ecdsa.generate_key(.p256), id: []u8("credential-1"), domain: "app.example.com", origin: "https://app.example.com", flags: 5, count: 1}
+
+	_ = post(t, app, "", "passkeys/register/begin", "", 401)
+	// Wrong site, wrong origin and no check of the user.
+	for _, bad := range []*SoftKey{
+		&SoftKey{key: key.key, id: key.id, domain: "evil.com", origin: key.origin, flags: 5, count: 1},
+		&SoftKey{key: key.key, id: key.id, domain: key.domain, origin: "https://evil.com", flags: 5, count: 1},
+		&SoftKey{key: key.key, id: key.id, domain: key.domain, origin: key.origin, flags: 1, count: 1},
+	} {
+		_ = post(t, app, token, "passkeys/register/finish", bad.register_body(post(t, app, token, "passkeys/register/begin", "", 200)), 401)
+	}
+	begun := post(t, app, token, "passkeys/register/begin", "", 200)
+	expect(t, begun.obj["publicKey"].obj["rp"].obj["id"].s == "app.example.com", "domain")
+	_ = post(t, app, token, "passkeys/register/finish", key.register_body(begun), 201)
+	_ = post(t, app, token, "passkeys/register/finish", key.register_body(begun), 400)
+
+	key.count = 2
+	begun = post(t, app, "", "passkeys/login/begin", "", 200)
+	res := post(t, app, "", "passkeys/login/finish", key.login_body(begun), 200)
+	expect(t, res.obj["record"].obj["id"].s == id, "signed in with the passkey")
+	_ = post(t, app, "", "passkeys/login/finish", key.login_body(begun), 400)
+	// The count did not go up, so this may be a copy.
+	_ = post(t, app, "", "passkeys/login/finish", key.login_body(post(t, app, "", "passkeys/login/begin", "", 200)), 401)
+	key.count = 3
+	thief := &SoftKey{key: ecdsa.generate_key(.p256), id: key.id, domain: key.domain, origin: key.origin, flags: 5, count: 9}
+	_ = post(t, app, "", "passkeys/login/finish", thief.login_body(post(t, app, "", "passkeys/login/begin", "", 200)), 401)
+
+	list := call(t, app, token, "GET", "/api/v1/auth/users/passkeys", "", 200)
+	expect(t, len(list.arr) == 1 && list.arr[0].obj["name"].s == "Laptop" && list.arr[0].obj["last_used_at"].s != "", "list")
+	_ = call(t, app, token, "DELETE", "/api/v1/auth/users/passkeys/" + list.arr[0].obj["id"].s, "", 204)
+	_ = post(t, app, "", "passkeys/login/finish", key.login_body(post(t, app, "", "passkeys/login/begin", "", 200)), 401)
+}
+
+fn test_cbor_refuses_garbage(t *testing.T) void {
+	for _, data := range [][]u8{{}, {0x5b, 255, 255, 255, 255, 255, 255, 255, 255}, {0x5a, 0, 1, 0, 0}, {0xa1, 1}, {0x9b, 127, 255, 255, 255, 255, 255, 255, 255}, {0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0}, {0x1f}} {
+		_, _, err := decode_cbor(data, 0)
+		expect(t, err != nil, "accepted " + b64(data))
+	}
+}
+
+fn test_oauth_only_trusts_verified_emails(t *testing.T) void {
+	expect(t, claims_verified_email(parse_obj(t, `{"email_verified":true}`)), "OpenID Connect")
+	expect(t, claims_verified_email(parse_obj(t, `{"verified":true}`)), "Discord")
+	expect(t, !claims_verified_email(parse_obj(t, `{"email_verified":false}`)) && !claims_verified_email(parse_obj(t, `{}`)), "not verified")
+
+	// Someone else registered this email first. Its owner gets the account, and they lose it.
+	app, _, id := open_users(t, AuthOptions{})
+	defer app.close()
+	squatter := login(t, app, "users", "a@b.co", "password1234")
+	app.claim_unverified_record(app.schemas.get("users"), id) catch err {
+		fail_now(t, err.error())
+	}
+	_ = call(t, app, squatter, "GET", "/api/v1/auth/me", "", 401)
+	_ = post(t, app, "", "login", `{"email":"a@b.co","password":"password1234"}`, 401)
+}

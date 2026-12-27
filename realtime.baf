@@ -1,7 +1,9 @@
 import (
 	"encoding/json"
+	"github.com/twharmon/emsql"
 	"net/http"
 	"net/websocket"
+	"strconv"
 	"strings"
 	"sync"
 	"task"
@@ -9,8 +11,12 @@ import (
 	"uuid"
 )
 
-const ws_send_queue_cap i64 = 64
+const ws_send_queue_cap i64 = 256
 const ws_max_msg_bytes i64 = 64 * 1024
+// How many events a client that was away can still get.
+const event_log_len i64 = 1000
+// Above this, a client is told to load its data again. Has to fit in the send queue.
+const max_replay_events i64 = 200
 
 type WsClientFrame struct {
 	@json.rename("type")
@@ -20,6 +26,12 @@ type WsClientFrame struct {
 	pub collection str
 	pub record_id  str
 	pub filter     str
+	// The cursor of the last event that the client has seen.
+	pub since      str
+	pub channel    str
+	pub event      str
+	pub payload    json.Value
+	pub presence   json.Value
 }
 
 type WsServerFrame struct {
@@ -36,6 +48,18 @@ type WsServerFrame struct {
 	@json.omit_empty()
 	pub record Record
 	@json.omit_empty()
+	pub cursor str
+	@json.omit_empty()
+	pub channel str
+	@json.omit_empty()
+	pub event str
+	@json.omit_empty()
+	pub payload *json.Value
+	@json.omit_empty()
+	pub member *ChannelMember
+	@json.omit_empty()
+	pub members []ChannelMember
+	@json.omit_empty()
 	pub code str
 	@json.omit_empty()
 	pub message str
@@ -45,7 +69,7 @@ type WsSubscription struct {
 	id         str
 	collection str
 	record_id  str
-	filter_ast *ExprNode
+	filter     str
 }
 
 type WsClient struct {
@@ -56,6 +80,14 @@ type WsClient struct {
 	auth    AuthContext
 	subs    map[str]*WsSubscription
 	closed  bool
+}
+
+type LoggedEvent struct {
+	seq        i64
+	action     str
+	collection str
+	record_id  str
+	record     Record
 }
 
 fn (c *WsClient) enqueue(frame WsServerFrame) bool {
@@ -82,13 +114,21 @@ fn (c *WsClient) close() void {
 }
 
 pub type RealtimeHub struct {
-	mu      sync.Mutex
-	clients map[str]*WsClient
+	mu       sync.Mutex
+	clients  map[str]*WsClient
+	// Tells the cursors of this process from those of an earlier one.
+	epoch    str
+	seq      i64
+	log      []LoggedEvent
+	channels map[str]map[str]ChannelMember
 }
 
 fn new_realtime_hub() *RealtimeHub {
 	return &RealtimeHub{
 		clients: map[str]*WsClient{},
+		epoch: random_hex(4),
+		log: []LoggedEvent{},
+		channels: map[str]map[str]ChannelMember{},
 	}
 }
 
@@ -151,92 +191,282 @@ fn sanitize_record_for_auth(col *Collection, rec Record, auth AuthContext) Recor
 	return out
 }
 
+fn (h *RealtimeHub) reset() void {
+	h.mu.lock()
+	h.epoch = random_hex(4)
+	h.log = []LoggedEvent{}
+	h.mu.unlock()
+	h.close_all()
+}
+
+fn (h *RealtimeHub) cursor_at(seq i64) str {
+	return h.epoch + "-" + strconv.itoa(seq)
+}
+
+fn (h *RealtimeHub) client_list() []*WsClient {
+	h.mu.lock()
+	defer h.mu.unlock()
+	out := make([]*WsClient, 0, len(h.clients))
+	for _, c := range h.clients {
+		out = append(out, c)
+	}
+	return out
+}
+
+fn (c *WsClient) auth_now() AuthContext {
+	c.mu.lock()
+	defer c.mu.unlock()
+	return c.auth
+}
+
+// Whether a subscriber may get events of a record that is in the database. The rules are those of
+// the HTTP API: the view rule for a single record, and the list rule for a collection.
+fn may_receive(tx *emsql.Tx, store *SchemaStore, col *Collection, sub *WsSubscription, record_id str, auth AuthContext) bool {
+	rule_ptr := col.rules.list
+	if sub.record_id != "" {
+		rule_ptr = col.rules.view
+	}
+	rule_expr := ""
+	if !auth.is_admin {
+		if auth.api_key_id != "" {
+			if !auth.allows_scope(col.name, "view") && !auth.allows_scope(col.name, "list") {
+				return false
+			}
+		} else if rule_ptr == nil {
+			return false
+		} else {
+			rule_expr = *rule_ptr
+		}
+	}
+	if rule_expr == "" && sub.filter == "" {
+		return true
+	}
+	return record_matches(tx, store, col, record_id, rule_expr, sub.filter, auth) catch false
+}
+
+fn auth_key(auth AuthContext) str {
+	if auth.is_admin {
+		return "admin"
+	}
+	if auth.api_key_id != "" {
+		return "key/" + auth.api_key_id
+	}
+	return auth.collection + "/" + auth.record_id
+}
+
+// Returns the subscriptions that get an event, by client. The database decides, so that access
+// rules mean the same here as in the HTTP API.
+fn (h *RealtimeHub) find_targets(tx *emsql.Tx, store *SchemaStore, col *Collection, ev *RecordEvent) (map[str][]str, error) {
+	out := map[str][]str{}
+	decided := map[str]bool{}
+	for _, c := range h.client_list() {
+		c.mu.lock()
+		auth := c.auth
+		subs := []*WsSubscription{}
+		for _, sub := range c.subs {
+			if (sub.collection == ev.collection || sub.collection == "*") && (sub.record_id == "" || sub.record_id == ev.record_id) {
+				subs = append(subs, sub)
+			}
+		}
+		c.mu.unlock()
+		for _, sub := range subs {
+			kind := "list"
+			if sub.record_id != "" {
+				kind = "view"
+			}
+			key := auth_key(auth) + "\n" + kind + "\n" + sub.filter
+			allowed, known := decided[key]
+			if !known {
+				allowed = may_receive(tx, store, col, sub, ev.record_id, auth)
+				decided[key] = allowed
+			}
+			if allowed {
+				out[c.id] = append(out[c.id], sub.id)
+			}
+		}
+	}
+	return out, nil
+}
+
 fn (h *RealtimeHub) publish(app *App, ev *RecordEvent) void {
 	col := app.schemas.get(ev.collection)
 	if col == nil {
 		return
 	}
-
 	h.mu.lock()
-	if len(h.clients) == 0 {
-		h.mu.unlock()
+	h.seq++
+	seq := h.seq
+	h.log = append(h.log, LoggedEvent{seq: seq, action: ev.action, collection: ev.collection, record_id: ev.record_id, record: ev.record})
+	if len(h.log) >= 2 * event_log_len {
+		kept := make([]LoggedEvent, event_log_len)
+		copy(kept, h.log[len(h.log) - event_log_len:])
+		h.log = kept
+	}
+	has_clients := len(h.clients) > 0
+	h.mu.unlock()
+	if !has_clients {
 		return
 	}
-	snapshot := make([]*WsClient, 0, len(h.clients))
-	for _, c := range h.clients {
-		snapshot = append(snapshot, c)
+	if col.kind == .auth {
+		h.refresh_auth(app, ev)
 	}
-	h.mu.unlock()
 
-	var view_ast *ExprNode
-	if col.rules.view != nil && *col.rules.view != "" {
-		view_ast = app.schemas.parse_expr_cached(*col.rules.view) catch {
+	targets := ev.live_targets
+	if ev.action != "delete" {
+		app.db.read(tx => {
+			targets = try h.find_targets(tx, app.schemas, col, ev)
+			return nil
+		}) catch {
 			return
 		}
 	}
-
-	for _, c := range snapshot {
-		c.mu.lock()
-		if c.closed || len(c.subs) == 0 {
-			c.mu.unlock()
+	for _, c := range h.client_list() {
+		sub_ids, ok := targets[c.id]
+		if !ok {
 			continue
 		}
-		auth := c.auth
-		matching := make([]*WsSubscription, 0)
-		for _, sub := range c.subs {
-			if sub.collection == ev.collection || sub.collection == "*" {
-				if sub.record_id == "" || sub.record_id == ev.record_id {
-					matching = append(matching, sub)
-				}
-			}
-		}
-		c.mu.unlock()
-
-		if len(matching) == 0 {
-			continue
-		}
-
-		// Authorize subscriber against collection view rule / API key scope
-		allowed := false
-		if auth.is_admin {
-			allowed = true
-		} else if auth.api_key_id != "" {
-			allowed = auth.allows_scope(col.name, "view") || auth.allows_scope(col.name, "list")
-		} else if col.rules.view != nil {
-			if *col.rules.view == "" {
-				allowed = true
-			} else if view_ast != nil {
-				ok, eerr := eval_expr_in_memory(view_ast, ev.record, auth, nil)
-				allowed = eerr == nil && ok
-			}
-		}
-		if !allowed {
-			continue
-		}
-
-		safe_rec := sanitize_record_for_auth(col, ev.record, auth)
-		for _, sub := range matching {
-			if sub.filter_ast != nil {
-				ok, eerr := eval_expr_in_memory(sub.filter_ast, ev.record, auth, nil)
-				if eerr != nil || !ok {
-					continue
-				}
-			}
+		safe_rec := sanitize_record_for_auth(col, ev.record, c.auth_now())
+		for _, sub_id := range sub_ids {
 			sent := c.enqueue(WsServerFrame{
 				kind: "event",
-				sub_id: sub.id,
+				sub_id: sub_id,
 				action: ev.action,
 				collection: ev.collection,
 				record: safe_rec,
+				cursor: h.cursor_at(seq),
 			})
 			if !sent {
 				// Evict slow consumer cleanly so writers never block
-				h.remove(c.id)
-				c.close()
+				h.drop(c)
 				break
 			}
 		}
 	}
+}
+
+fn (h *RealtimeHub) drop(c *WsClient) void {
+	h.remove(c.id)
+	c.close()
+}
+
+// Connections of a user see changes of the user's own record at once, as rules can depend on it.
+fn (h *RealtimeHub) refresh_auth(app *App, ev *RecordEvent) void {
+	for _, c := range h.client_list() {
+		c.mu.lock()
+		is_same := c.auth.record_id == ev.record_id && c.auth.collection == ev.collection && !c.auth.is_admin
+		if is_same {
+			if ev.action == "delete" {
+				c.auth = guest_auth()
+			} else {
+				c.auth.record = ev.record
+			}
+		}
+		c.mu.unlock()
+		if is_same {
+			app.recheck_channels(c)
+		}
+	}
+}
+
+type ReplayState struct {
+	first str
+	last  LoggedEvent
+}
+
+// Sends what happened after the cursor. Several events of a record become one, with the record as
+// it is now, because only that can be checked against the rules. Returns false if the client has
+// to load its data again: the cursor is too old, or records are gone that it may not have seen.
+fn (a *App) replay(c *WsClient, sub *WsSubscription, since str) bool {
+	h := a.realtime
+	epoch, seq_s, ok := strings.cut(since, "-")
+	seq := strconv.atoi(seq_s) catch -1
+	if !ok || epoch != h.epoch || seq < 0 {
+		return false
+	}
+	h.mu.lock()
+	missed := []LoggedEvent{}
+	complete := seq == h.seq || (len(h.log) > 0 && h.log[0].seq <= seq + 1)
+	for _, e := range h.log {
+		if e.seq > seq && (sub.collection == e.collection || sub.collection == "*") && (sub.record_id == "" || sub.record_id == e.record_id) {
+			missed = append(missed, e)
+		}
+	}
+	h.mu.unlock()
+	if !complete || seq > h.seq {
+		return false
+	}
+
+	order := []str{}
+	states := map[str]ReplayState{}
+	for _, e := range missed {
+		key := e.collection + "/" + e.record_id
+		state, seen := states[key]
+		if !seen {
+			state.first = e.action
+			order = append(order, key)
+		}
+		state.last = e
+		states[key] = state
+	}
+	if len(order) > max_replay_events {
+		return false
+	}
+	auth := c.auth_now()
+	frames := []WsServerFrame{}
+	is_complete := true
+	a.db.read(tx => {
+		for _, key := range order {
+			state := states[key]
+			e := state.last
+			col := a.schemas.get(e.collection)
+			if col == nil {
+				continue
+			}
+			action := "update"
+			if state.first == "create" {
+				action = "create"
+			}
+			rec := e.record
+			if e.action == "delete" {
+				if state.first == "create" {
+					continue
+				}
+				is_open := auth.is_admin || (col.rules.list != nil && *col.rules.list == "" && col.rules.view != nil && *col.rules.view == "")
+				if !is_open || sub.filter != "" {
+					// The rules cannot be checked for a record that is gone.
+					is_complete = false
+					return nil
+				}
+				action = "delete"
+			} else {
+				rec = try load_full_record(tx, col, e.record_id)
+				if rec == nil || !may_receive(tx, a.schemas, col, sub, e.record_id, auth) {
+					continue
+				}
+			}
+			frames = append(frames, WsServerFrame{
+				kind: "event",
+				sub_id: sub.id,
+				action: action,
+				collection: e.collection,
+				record: sanitize_record_for_auth(col, rec, auth),
+				cursor: h.cursor_at(e.seq),
+			})
+		}
+		return nil
+	}) catch {
+		return false
+	}
+	if !is_complete {
+		return false
+	}
+	for _, frame := range frames {
+		if !c.enqueue(frame) {
+			h.drop(c)
+			return true
+		}
+	}
+	return true
 }
 
 fn (a *App) handle_ws(w http.ResponseWriter, r *http.ServerRequest) void {
@@ -261,6 +491,7 @@ fn (a *App) handle_ws(w http.ResponseWriter, r *http.ServerRequest) void {
 	a.realtime.add(client)
 	defer a.realtime.remove(client.id)
 	defer client.close()
+	defer a.realtime.leave_all(client)
 
 	_ = task.scope(s => {
 		// Writer pump
@@ -321,6 +552,7 @@ fn (a *App) handle_ws_frame(c *WsClient, frame WsClientFrame) void {
 			c.mu.lock()
 			c.auth = guest_auth()
 			c.mu.unlock()
+			a.recheck_channels(c)
 			_ = c.enqueue(WsServerFrame{kind: "authenticated", id: frame.id})
 			return
 		}
@@ -338,6 +570,7 @@ fn (a *App) handle_ws_frame(c *WsClient, frame WsClientFrame) void {
 		c.mu.lock()
 		c.auth = new_auth
 		c.mu.unlock()
+		a.recheck_channels(c)
 		_ = c.enqueue(WsServerFrame{kind: "authenticated", id: frame.id})
 
 	case "subscribe":
@@ -349,27 +582,41 @@ fn (a *App) handle_ws_frame(c *WsClient, frame WsClientFrame) void {
 			_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_subscribe", message: "collection is required"})
 			return
 		}
-		if frame.collection != "*" && a.schemas.get(frame.collection) == nil {
-			_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "not_found", message: "collection not found: " + frame.collection})
-			return
-		}
-		var fast *ExprNode
-		if strings.trim_space(frame.filter) != "" {
-			parsed := a.schemas.parse_expr_cached(frame.filter) catch err {
-				_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_filter", message: err.error()})
+		if frame.collection != "*" {
+			col := a.schemas.get(frame.collection)
+			if col == nil {
+				_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "not_found", message: "collection not found: " + frame.collection})
 				return
 			}
-			fast = parsed
+			if col.kind == .view {
+				_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_subscribe", message: "view collections have no events"})
+				return
+			}
 		}
-		c.mu.lock()
-		c.subs[sub_id] = &WsSubscription{
+		if strings.trim_space(frame.filter) != "" {
+			problem := a.check_subscription_filter(frame.collection, frame.filter, c.auth_now())
+			if problem != nil {
+				_ = c.enqueue(WsServerFrame{kind: "error", id: sub_id, code: "invalid_filter", message: as_api_error(problem).message})
+				return
+			}
+		}
+		sub := &WsSubscription{
 			id: sub_id,
 			collection: frame.collection,
 			record_id: frame.record_id,
-			filter_ast: fast,
+			filter: strings.trim_space(frame.filter),
 		}
+		a.realtime.mu.lock()
+		cursor := a.realtime.cursor_at(a.realtime.seq)
+		a.realtime.mu.unlock()
+		c.mu.lock()
+		c.subs[sub_id] = sub
 		c.mu.unlock()
-		_ = c.enqueue(WsServerFrame{kind: "subscribed", id: sub_id, collection: frame.collection})
+		// From here on the client gets new events, so an event can come twice, but none is lost.
+		if frame.since != "" && !a.replay(c, sub, frame.since) {
+			_ = c.enqueue(WsServerFrame{kind: "resync", sub_id: sub_id, collection: frame.collection})
+		}
+		_ = c.enqueue(WsServerFrame{kind: "subscribed", id: sub_id, collection: frame.collection, cursor: cursor})
 
 	case "unsubscribe":
 		c.mu.lock()
@@ -377,7 +624,26 @@ fn (a *App) handle_ws_frame(c *WsClient, frame WsClientFrame) void {
 		c.mu.unlock()
 		_ = c.enqueue(WsServerFrame{kind: "unsubscribed", id: frame.id})
 
+	case "join":
+		a.handle_join(c, frame)
+
+	case "leave":
+		a.realtime.leave(c, frame.channel)
+		_ = c.enqueue(WsServerFrame{kind: "left", id: frame.id, channel: frame.channel})
+
+	case "broadcast":
+		a.handle_broadcast(c, frame)
+
 	default:
 		_ = c.enqueue(WsServerFrame{kind: "error", id: frame.id, code: "unknown_type", message: "unsupported message type: " + frame.kind})
 	}
+}
+
+fn (a *App) check_subscription_filter(collection str, filter str, auth AuthContext) error {
+	if collection == "*" {
+		_, err := parse_filter(filter)
+		return err
+	}
+	_, err := compile_client_filter(a.schemas, try a.get_collection(collection), filter, auth, "t0", []any{}, []str{}, map[str]str{})
+	return err
 }

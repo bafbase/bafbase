@@ -1,0 +1,268 @@
+import (
+	"github.com/twharmon/emsql"
+	"strings"
+)
+
+// A view collection is a saved SELECT with API rules, as in PocketBase. It is read-only. emsql has
+// no CREATE VIEW, so queries use the statement as a subquery.
+
+// Checks the query of a view collection and works out its fields.
+fn prepare_view(st *SchemaTx, col *Collection) error {
+	errs := map[str]str{}
+	if !is_valid_ident(col.name) {
+		errs["name"] = "must start with a lowercase letter and contain only a-z, 0-9, _"
+	}
+	if col.rules.create != nil || col.rules.update != nil || col.rules.delete != nil || col.rules.manage != nil {
+		errs["rules"] = "view collections are read-only and only have list and view rules"
+	}
+	for name, r := range rules_by_name(col.rules) {
+		if strings.trim_space(*r) != "" {
+			if _, err := parse_filter(*r); err != nil {
+				errs["rules." + name] = as_api_error(err).message
+			}
+		}
+	}
+	if len(col.indexes) > 0 {
+		errs["indexes"] = "view collections have no indexes"
+	}
+	col.view_query = strings.trim_space(strings.trim_right(strings.trim_space(col.view_query), ";"))
+	words := query_words(col.view_query)
+	if problem := check_view_query(col.view_query, words); problem != "" {
+		errs["view_query"] = problem
+	}
+	if len(errs) > 0 {
+		return validation_error("invalid view collection", errs)
+	}
+
+	names := st.tx.columns("SELECT * FROM " + col.source_sql() + " t0") catch err {
+		return validation_error("invalid view collection", map[str]str{"view_query": err.error()})
+	}
+	seen := map[str]bool{}
+	for _, name := range names {
+		if !is_valid_ident(name) || name == "expand" || name == "password_hash" {
+			errs["view_query"] = "column '" + name + "' needs another name; use AS"
+		} else if seen[name] {
+			errs["view_query"] = "there are two columns named '" + name + "'; use AS"
+		}
+		seen[name] = true
+	}
+	if !seen["id"] {
+		errs["view_query"] = "the query needs a column named id"
+	}
+	if len(errs) > 0 {
+		return validation_error("invalid view collection", errs)
+	}
+
+	kinds := map[str]FieldType{}
+	try for row := range st.tx.query("SELECT * FROM " + col.source_sql() + " t0 LIMIT 100") {
+		for i, name := range row.columns {
+			kind, known := kind_of_value(row.values[i])
+			if known {
+				if _, has := kinds[name]; !has {
+					kinds[name] = kind
+				}
+			}
+		}
+	}
+	if kind, has := kinds["id"]; has && kind != .text {
+		return validation_error("invalid view collection", map[str]str{"view_query": "id must be TEXT; use CAST(... AS TEXT) AS id"})
+	}
+
+	fields := make([]Field, 0, len(names))
+	for _, name := range names {
+		if name == "id" {
+			continue
+		}
+		given := col.find_field(name)
+		f := Field{name: name, kind: .text}
+		source, has_source := source_field(st, words, name)
+		if kind, has := kinds[name]; has {
+			f.kind = kind
+			if has_source && source.kind == .relation && kind == .text {
+				f = source
+			}
+		} else if kind, ok := computed_kind(st, col.view_query, words, name); ok {
+			f.kind = kind
+		} else if has_source {
+			f = source
+		} else if given != nil {
+			f.kind = given.kind
+		}
+		if given != nil {
+			f.hidden = given.hidden
+		}
+		fields = append(fields, f)
+	}
+	assign_field_ids(fields)
+	col.fields = fields
+	return nil
+}
+
+fn kind_of_value(v emsql.Value) (FieldType, bool) {
+	switch v {
+	case .null:
+		return .text, false
+	case .integer(_):
+		return .int, true
+	case .real(_):
+		return .float, true
+	case .boolean(_):
+		return .bool, true
+	case .timestamp(_):
+		return .datetime, true
+	case .json(_):
+		return .json, true
+	default:
+		return .text, true
+	}
+}
+
+// Tells the type of a column such as COUNT(x) AS name from its function, for when the query has no
+// rows yet.
+fn computed_kind(st *SchemaTx, query str, words []str, name str) (FieldType, bool) {
+	lower := strings.to_lower(query)
+	from := 0
+	for {
+		at := strings.index(lower[from:], ")")
+		if at < 0 {
+			return .text, false
+		}
+		end := from + at
+		from = end + 1
+		after := query_words(lower[from:])
+		is_name := len(after) >= 2 && after[0] == "as" && after[1] == name
+		if !is_name || !strings.has_prefix(strings.trim_space(lower[from:]), "as") {
+			continue
+		}
+		depth := 1
+		open := end - 1
+		for open >= 0 {
+			if lower[open] == ')' {
+				depth++
+			} else if lower[open] == '(' {
+				depth--
+				if depth == 0 {
+					break
+				}
+			}
+			open--
+		}
+		if open < 0 {
+			return .text, false
+		}
+		before := query_words(lower[:open])
+		inner := query_words(lower[open + 1:end])
+		if len(before) == 0 || len(inner) == 0 && before[len(before) - 1] != "count" {
+			return .text, false
+		}
+		switch before[len(before) - 1] {
+		case "count", "length":
+			return .int, true
+		case "avg", "total", "round":
+			return .float, true
+		case "cast":
+			switch inner[len(inner) - 1] {
+			case "integer":
+				return .int, true
+			case "real":
+				return .float, true
+			case "boolean":
+				return .bool, true
+			case "timestamp":
+				return .datetime, true
+			case "json":
+				return .json, true
+			default:
+				return .text, true
+			}
+		case "sum", "min", "max", "coalesce", "ifnull", "abs":
+			for _, w := range inner {
+				if f, ok := source_field(st, words, w); ok && f.kind != .relation {
+					return f.kind, true
+				}
+			}
+			return .text, false
+		default:
+			return .text, false
+		}
+	}
+	return .text, false
+}
+
+// Finds a field with this name in the collections that the query mentions.
+fn source_field(st *SchemaTx, words []str, name str) (Field, bool) {
+	for _, w := range words {
+		c := st.get(w)
+		if c == nil {
+			continue
+		}
+		if f := c.find_field(name); f != nil && !f.is_multi() {
+			switch f.kind {
+			case .relation:
+				return Field{name: name, kind: .relation, target: f.target}, true
+			case .int, .float, .bool, .datetime, .json:
+				return Field{name: name, kind: f.kind}, true
+			default:
+				return Field{name: name, kind: .text}, true
+			}
+		}
+		if (name == "created_at" || name == "updated_at") && c.kind != .view {
+			return Field{name: name, kind: .datetime}, true
+		}
+		if name == "verified" && c.kind == .auth {
+			return Field{name: name, kind: .bool}, true
+		}
+	}
+	return Field{}, false
+}
+
+// Returns the identifiers and keywords of a query in lowercase, without those in string literals.
+fn query_words(query str) []str {
+	out := []str{}
+	i := 0
+	for i < len(query) {
+		c := query[i]
+		if c == '\'' {
+			i++
+			for i < len(query) && query[i] != '\'' {
+				i++
+			}
+			i++
+			continue
+		}
+		if is_ident_start(c) {
+			start := i
+			for i < len(query) && (is_ident_start(query[i]) || is_digit(query[i])) {
+				i++
+			}
+			out = append(out, strings.to_lower(query[start:i]))
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+fn check_view_query(query str, words []str) str {
+	if len(words) == 0 || (words[0] != "select" && words[0] != "with") {
+		return "must be a SELECT statement"
+	}
+	// Text after a comment would end the subquery early.
+	if strings.contains(query, "--") || strings.contains(query, "/*") {
+		return "cannot contain comments"
+	}
+	if strings.contains(query, ";") || strings.contains(query, "$") {
+		return "must be a single statement without parameters"
+	}
+	for _, w := range words {
+		if w == "password_hash" || w == "emsql_schema" || w == "emsql_migrations" ||
+			(strings.has_prefix(w, "_") && !strings.has_prefix(w, "_rel_")) {
+			return "cannot use '" + w + "'"
+		}
+	}
+	return ""
+}
+
+fn read_only_error(col *Collection) error {
+	return bad_request("read_only_collection", "'" + col.name + "' is a view collection and cannot be changed")
+}

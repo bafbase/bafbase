@@ -2,6 +2,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 )
 
 // ApiError represents a structured HTTP/domain error returned by bafbase.
@@ -10,6 +11,8 @@ pub type ApiError struct {
 	pub code    str
 	pub message str
 	pub fields  map[str]str
+	// Continues a sign-in that needs a second method.
+	pub mfa_id  str
 }
 
 pub fn (e *ApiError) error() str {
@@ -21,6 +24,8 @@ type ErrorBody struct {
 	pub message str
 	@json.omit_empty()
 	pub fields map[str]str
+	@json.omit_empty()
+	pub mfa_id str
 }
 
 type ErrorEnvelope struct {
@@ -34,6 +39,7 @@ pub fn (e *ApiError) to_json() []u8 {
 			code: e.code,
 			message: e.message,
 			fields: e.fields,
+			mfa_id: e.mfa_id,
 		},
 	}
 	b := json.marshal(&env) catch {
@@ -79,4 +85,9 @@ pub fn as_api_error(err error) *ApiError {
 		return api_err
 	}
 	return internal_error(err.error())
+}
+
+// For problems that no request can report.
+fn log_problem(what str, err error) void {
+	_, _ = os.stderr().write([]u8(what + ": " + err.error() + "\n"))
 }

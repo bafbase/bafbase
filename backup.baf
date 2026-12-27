@@ -4,8 +4,10 @@ import (
 	"github.com/twharmon/emsql"
 	"io/fs"
 	"net/acme/autocert"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -43,6 +45,54 @@ pub fn (a *App) create_backup(name str) (BackupInfo, error) {
 	if a.options.in_memory {
 		return BackupInfo{}, bad_request("in_memory_backup", "backups require a persistent data_dir")
 	}
+	a.backup_mu.lock()
+	defer a.backup_mu.unlock()
+	info, err := a.write_backup(name)
+	a.metrics.add_backup(err == nil)
+	return info, err
+}
+
+const scheduled_backup_prefix str = "auto_"
+
+// Follows the backup settings.
+fn (a *App) schedule_backups() void {
+	job := "_auto_backup"
+	settings := a.get_settings().backups
+	if settings.cron == "" || a.options.in_memory {
+		a.scheduler.remove(job)
+		return
+	}
+	a.scheduler.add(job, settings.cron, () error => a.scheduled_backup()) catch err {
+		log_problem("cannot schedule backups", err)
+	}
+}
+
+// Makes a backup, and deletes the oldest scheduled ones above max_keep.
+fn (a *App) scheduled_backup() error {
+	stamp := strings.replace(strings.replace(time.format_rfc3339(time.now()), ":", ""), "-", "")
+	_ = a.create_backup(scheduled_backup_prefix + stamp) catch err {
+		log_problem("scheduled backup failed", err)
+		return err
+	}
+	keep := a.get_settings().backups.max_keep
+	if keep <= 0 {
+		return nil
+	}
+	names := []str{}
+	for _, b := range try a.list_backups() {
+		if strings.has_prefix(b.name, scheduled_backup_prefix) {
+			names = append(names, b.name)
+		}
+	}
+	// The names sort by time.
+	slices.sort(names)
+	for i := 0; i < len(names) - keep; i++ {
+		try a.delete_backup(names[i])
+	}
+	return nil
+}
+
+fn (a *App) write_backup(name str) (BackupInfo, error) {
 	bdir := a.backups_dir()
 	try os.mkdir_all(bdir, 0x1ed)
 	zip_name := sanitize_backup_name(name)
@@ -152,6 +202,24 @@ pub fn (a *App) read_backup(name str) ([]u8, error) {
 	return data, nil
 }
 
+// Serves a backup from disk, with ranges, so that a broken download can go on.
+fn (a *App) serve_backup(w http.ResponseWriter, r *http.ServerRequest, name str) error {
+	if a.options.in_memory {
+		return not_found("backups unavailable in memory mode")
+	}
+	if name == "" || strings.contains(name, "/") || strings.contains(name, "..") || !strings.has_suffix(name, ".zip") {
+		return bad_request("invalid_backup_name", "invalid backup name")
+	}
+	if _, err := os.stat(filepath.join(a.backups_dir(), name)); err != nil {
+		return not_found("backup not found")
+	}
+	w.header().set("Content-Type", "application/zip")
+	w.header().set("Content-Disposition", "attachment; filename=\"" + name + "\"")
+	w.header().set("Cache-Control", "no-store")
+	http.serve_file(w, r, fs.dir_fs(a.backups_dir()), name)
+	return nil
+}
+
 pub fn (a *App) delete_backup(name str) error {
 	if a.options.in_memory {
 		return not_found("backups unavailable in memory mode")
@@ -221,6 +289,11 @@ pub fn (a *App) restore_backup(name str) error {
 	try a.settings.load(new_db)
 	a.apply_mailer_settings(a.settings.get().mailer)
 	try a.webhooks.load(new_db)
+	a.schedule_backups()
+	// Events from before the restore lead nowhere, so clients have to load their data again.
+	a.realtime.reset()
+	// The backup can be older than the last migration.
+	_ = try a.migrate_up()
 	return nil
 }
 
@@ -252,5 +325,6 @@ pub fn (a *App) serve_auto_tls(hosts []str, email str, http_addr str, https_addr
 	if https_addr == "" {
 		https_addr = ":443"
 	}
+	a.uses_tls = true
 	return autocert.serve_with_manager(mgr, a.handler(), http_addr, https_addr)
 }

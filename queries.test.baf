@@ -1,0 +1,269 @@
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+type Blog struct {
+	app   *App
+	ann   str
+	bob   str
+	first str
+	other str
+}
+
+fn open_blog(t *testing.T) Blog {
+	app := must_open(t)
+	_ = must_create(t, app, Collection{name: "people", fields: []Field{{name: "name", kind: .text}}, rules: open_rules()})
+	_ = must_create(t, app, Collection{
+		name: "posts",
+		fields: []Field{
+			{name: "title", kind: .text, searchable: true},
+			{name: "body", kind: .text, searchable: true},
+			{name: "status", kind: .select, values: []str{"draft", "live"}},
+			{name: "views", kind: .int},
+			{name: "score", kind: .float},
+			{name: "tags", kind: .select, values: []str{"a", "b", "c"}, max_select: 3},
+			{name: "editors", kind: .relation, target: "people", max_select: 5},
+			{name: "secret", kind: .int, hidden: true},
+		},
+		rules: open_rules(),
+	})
+	_ = must_create(t, app, Collection{
+		name: "comments",
+		fields: []Field{
+			{name: "post", kind: .relation, target: "posts", on_delete: .cascade},
+			{name: "text", kind: .text},
+			{name: "public", kind: .bool},
+		},
+		rules: Rules{list: rule("public = true"), view: rule("public = true")},
+	})
+	b := Blog{app: app}
+	b.ann = must_insert(t, app, "people", `{"name":"ann"}`)
+	b.bob = must_insert(t, app, "people", `{"name":"bob"}`)
+	b.first = must_insert(t, app, "posts", `{"title":"Hello Wörld","body":"the quick brown fox","status":"live","views":10,"score":1.5,"tags":["a","b"],"editors":["` + b.ann + `","` + b.bob + `"],"secret":1}`)
+	b.other = must_insert(t, app, "posts", `{"title":"Foxes","body":"hello again, hello","status":"draft","views":5,"tags":["a"],"editors":["` + b.bob + `"],"secret":2}`)
+	_ = must_insert(t, app, "posts", `{"title":"Empty","status":"live","views":1}`)
+	_ = must_insert(t, app, "comments", `{"post":"` + b.first + `","text":"nice","public":true}`)
+	_ = must_insert(t, app, "comments", `{"post":"` + b.first + `","text":"rude","public":false}`)
+	_ = must_insert(t, app, "comments", `{"post":"` + b.other + `","text":"hidden","public":false}`)
+	return b
+}
+
+fn titles(t *testing.T, app *App, params map[str]str) str {
+	if _, ok := params["sort"]; !ok && params["search"] == "" {
+		params["sort"] = "title"
+	}
+	return field_values(call(t, app, "", "GET", list_url("posts", params), "", 200), "title")
+}
+
+fn test_filters_over_several_records(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	for filter, want := range map[str]str{
+		// All have to match, as in PocketBase, or any with "?".
+		"editors.name = 'bob'": "Foxes",
+		"editors.name ?= 'bob'": "Foxes,Hello Wörld",
+		"editors.name ?= 'ann'": "Hello Wörld",
+		"editors.name != 'ann'": "Empty,Foxes",
+		"editors.name ?!= 'bob'": "Empty,Hello Wörld",
+		"editors.name = ''": "Empty",
+		"comments_via_post.id = ''": "Empty,Foxes",
+		// Guests do not see comments that are not public, so they do not count.
+		"comments_via_post.text ?= 'nice'": "Hello Wörld",
+		"comments_via_post.text = 'nice'": "Hello Wörld",
+		"comments_via_post.text ?~ 'rude'": "",
+		"comments_via_post.id != ''": "Hello Wörld",
+		"'nice' = comments_via_post.text && status = 'live'": "Hello Wörld",
+	} {
+		got := titles(t, b.app, map[str]str{"filter": filter})
+		if got != want {
+			t.error(filter + ": got " + got + ", want " + want)
+		}
+	}
+	res := call(t, b.app, "", "GET", list_url("people", map[str]str{"filter": "posts_via_editors.title ?= 'Foxes'"}), "", 200)
+	expect(t, field_values(res, "name") == "bob", "back-relation of a multi-value field")
+	res = call(t, b.app, "", "GET", list_url("comments", map[str]str{"filter": "post.editors.name ?= 'ann'"}), "", 200)
+	expect(t, field_values(res, "text") == "nice", "several relations in a row")
+	_ = call(t, b.app, "", "GET", list_url("posts", map[str]str{"filter": "comments_via_post = 'x'"}), "", 400)
+	_ = call(t, b.app, "", "GET", list_url("posts", map[str]str{"filter": "nothing_via_post.x = 'x'"}), "", 400)
+}
+
+fn test_expand_back_relations(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	rec := call(t, b.app, "", "GET", "/api/v1/c/posts/" + b.first + "?expand=comments_via_post.post,editors", "", 200)
+	comments := rec.obj["expand"].obj["comments_via_post"].arr
+	expect(t, len(comments) == 1 && comments[0].obj["text"].s == "nice", "expected only the public comment")
+	if len(comments) == 1 {
+		expect(t, comments[0].obj["expand"].obj["post"].obj["title"].s == "Hello Wörld", "nested expand")
+	}
+	expect(t, len(rec.obj["expand"].obj["editors"].arr) == 2, "other expands still work")
+	list := call(t, b.app, "", "GET", list_url("people", map[str]str{"sort": "name", "expand": "posts_via_editors"}), "", 200)
+	expect(t, len(list.obj["items"].arr[1].obj["expand"].obj["posts_via_editors"].arr) == 2, "back-relation of a multi-value field")
+}
+
+fn test_aggregates(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	res := call(t, b.app, "", "GET", "/api/v1/c/posts/aggregate?select=count,sum(views),avg(views),min(title),max(views)", "", 200)
+	row := res.obj["items"].arr[0].obj
+	expect(t, row["count"].num == 3 && row["sum_views"].num == 16 && row["max_views"].num == 10 && row["min_title"].s == "Empty", "totals")
+	expect(t, row["avg_views"].num > 5.3 && row["avg_views"].num < 5.4, "average")
+	res = call(t, b.app, "", "GET", "/api/v1/c/posts/aggregate?group_by=status&select=count,sum(views)&sort=-count", "", 200)
+	expect(t, field_values(res, "status") == "live,draft" && field_values(res, "sum_views") == "11,5", "groups")
+	res = call(t, b.app, "", "GET", "/api/v1/c/comments/aggregate", "", 200)
+	expect(t, res.obj["items"].arr[0].obj["count"].num == 1, "the list rule counts")
+	for _, q := range []str{"select=sum(secret)", "select=sum(title)", "select=drop(views)", "select=sum(views", "group_by=tags", "group_by=secret", "sort=views", "select=count,count", "select=sum(views)%3B--"} {
+		_ = call(t, b.app, "", "GET", "/api/v1/c/posts/aggregate?" + q, "", 400)
+	}
+}
+
+fn test_full_text_search(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	expect(t, titles(t, b.app, map[str]str{"search": "hello"}) == "Foxes,Hello Wörld", "more matches come first: " + titles(t, b.app, map[str]str{"search": "hello"}))
+	expect(t, titles(t, b.app, map[str]str{"search": "HELLO fox", "sort": "-title"}) == "Hello Wörld,Foxes", "all words, any case, by prefix")
+	expect(t, titles(t, b.app, map[str]str{"search": "wör"}) == "Hello Wörld", "letters outside ASCII")
+	expect(t, titles(t, b.app, map[str]str{"search": "ello"}) == "", "only the start of words")
+	expect(t, titles(t, b.app, map[str]str{"search": "!!"}) == "", "no words")
+	expect(t, titles(t, b.app, map[str]str{"search": "hello", "filter": "status = 'draft'"}) == "Foxes", "with a filter")
+	_ = call(t, b.app, "", "GET", list_url("people", map[str]str{"search": "ann"}), "", 400)
+
+	_ = call(t, b.app, "", "PATCH", "/api/v1/c/posts/" + b.other, `{"body":"bye"}`, 200)
+	expect(t, titles(t, b.app, map[str]str{"search": "hello"}) == "Hello Wörld", "updates change the index")
+	_ = call(t, b.app, "", "DELETE", "/api/v1/c/posts/" + b.first, "", 204)
+	expect(t, titles(t, b.app, map[str]str{"search": "hello"}) == "", "deletes change the index")
+
+	next := *b.app.schemas.get("people")
+	next.fields = []Field{{id: "f_name", name: "name", kind: .text, searchable: true}}
+	if _, err := b.app.update_collection("people", next); err != nil {
+		fail_now(t, err.error())
+	}
+	res := call(t, b.app, "", "GET", list_url("people", map[str]str{"search": "an"}), "", 200)
+	expect(t, field_values(res, "name") == "ann", "existing records get into a new index")
+}
+
+fn test_modifiers_and_upsert(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	target := "/api/v1/c/posts/" + b.first
+	rec := call(t, b.app, "", "PATCH", target, `{"views+":5,"tags+":"c","score-":0.5}`, 200)
+	expect(t, rec.obj["views"].num == 15 && rec.obj["score"].num == 1 && len(rec.obj["tags"].arr) == 3, "adding")
+	rec = call(t, b.app, "", "PATCH", target, `{"views-":20,"tags-":["a","b"]}`, 200)
+	expect(t, rec.obj["views"].num == -5 && len(rec.obj["tags"].arr) == 1, "removing")
+	rec = call(t, b.app, "", "PATCH", target, `{"+tags":["b"]}`, 200)
+	expect(t, rec.obj["tags"].arr[0].s == "b" && rec.obj["tags"].arr[1].s == "c", "prepending")
+	_ = call(t, b.app, "", "PATCH", target, `{"title+":"x"}`, 422)
+	_ = call(t, b.app, "", "PATCH", target, `{"nope+":1}`, 422)
+	made := call(t, b.app, "", "POST", "/api/v1/c/posts", `{"title":"new","views+":3}`, 201)
+	expect(t, made.obj["views"].num == 3, "modifiers of a new record start at zero")
+
+	_ = call(t, b.app, "", "PUT", "/api/v1/c/people", `{"id":"p9","name":"cat"}`, 201)
+	_ = call(t, b.app, "", "PUT", "/api/v1/c/people", `{"id":"p9","name":"dog"}`, 200)
+	rec = call(t, b.app, "", "GET", "/api/v1/c/people/p9", "", 200)
+	expect(t, rec.obj["name"].s == "dog", "upsert")
+	res := call(t, b.app, "", "POST", "/api/v1/batch", `{"requests":[{"method":"PUT","collection":"people","id":"p9","body":{"name":"eel"}},{"method":"PUT","collection":"people","id":"p10","body":{"name":"fox"}}]}`, 200)
+	expect(t, res.obj["responses"].arr[0].obj["status"].num == 200 && res.obj["responses"].arr[1].obj["status"].num == 201, "upsert in a batch")
+	// Each half follows its own rule.
+	_ = call(t, b.app, "", "PUT", "/api/v1/c/comments", `{"text":"x"}`, 403)
+}
+
+fn test_view_collections(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	admin := setup_test_admin_token(t, b.app)
+	made := call(t, b.app, admin, "POST", "/api/v1/admin/collections", `{"name":"stats","kind":"view","view_query":"SELECT p.id, p.title, p.created_at, COUNT(c.id) AS comments, MAX(p.views) AS top, c.post FROM posts p LEFT JOIN comments c ON c.post = p.id GROUP BY p.id, p.title, p.created_at, c.post;","rules":{"list":"comments > 0","view":""}}`, 201)
+	kinds := []str{}
+	for _, f := range made.obj["fields"].arr {
+		kinds = append(kinds, f.obj["name"].s + ":" + f.obj["type"].s)
+	}
+	expect(t, strings.join(kinds, ",") == "title:text,created_at:datetime,comments:int,top:int,post:relation", "fields: " + strings.join(kinds, ","))
+	res := call(t, b.app, "", "GET", list_url("stats", map[str]str{"sort": "-comments", "expand": "post"}), "", 200)
+	expect(t, field_values(res, "comments") == "2,1", "view records: " + field_values(res, "comments"))
+	expect(t, res.obj["items"].arr[0].obj["expand"].obj["post"].obj["title"].s == "Hello Wörld", "expand from a view")
+	rec := call(t, b.app, "", "GET", "/api/v1/c/stats/" + b.other, "", 200)
+	expect(t, rec.obj["title"].s == "Foxes", "one record of a view")
+	res = call(t, b.app, "", "GET", list_url("stats", map[str]str{"filter": "created_at > '2020-01-01T00:00:00Z' && title ~ 'fox'"}), "", 200)
+	expect(t, field_values(res, "title") == "Foxes", "filter on a view")
+	res = call(t, b.app, "", "GET", "/api/v1/c/stats/aggregate?select=sum(comments)", "", 200)
+	expect(t, res.obj["items"].arr[0].obj["sum_comments"].num == 3, "aggregate of a view")
+
+	_ = call(t, b.app, admin, "POST", "/api/v1/c/stats", `{"title":"x"}`, 400)
+	_ = call(t, b.app, admin, "PATCH", "/api/v1/c/stats/" + b.first, `{"title":"x"}`, 400)
+	_ = call(t, b.app, admin, "DELETE", "/api/v1/c/stats/" + b.first, "", 400)
+	// The tables under a view cannot change in a way that breaks it.
+	_ = call(t, b.app, admin, "DELETE", "/api/v1/admin/collections/comments", "", 400)
+	_ = call(t, b.app, admin, "PATCH", "/api/v1/admin/collections/stats", `{"view_query":"SELECT id, title FROM posts","rules":{"list":""}}`, 200)
+	_ = call(t, b.app, admin, "DELETE", "/api/v1/admin/collections/comments", "", 204)
+
+	for _, query := range []str{
+		"SELECT title FROM posts",
+		"SELECT id, password_hash FROM posts",
+		"SELECT id FROM _admins",
+		"SELECT id FROM posts; DELETE FROM posts",
+		"DELETE FROM posts",
+		"SELECT id FROM posts) t0 -- ",
+		"SELECT id, title AS id FROM posts",
+		"SELECT views AS id FROM posts",
+		"SELECT id FROM nothing",
+	} {
+		body := json.object_val(map[str]json.Value{"name": json.string_val("bad"), "kind": json.string_val("view"), "view_query": json.string_val(query)})
+		raw, _ := json.marshal(&body)
+		_ = call(t, b.app, admin, "POST", "/api/v1/admin/collections", str(raw), 422)
+	}
+}
+
+fn test_export_and_import(t *testing.T) void {
+	b := open_blog(t)
+	defer b.app.close()
+	admin := setup_test_admin_token(t, b.app)
+	for _, format := range []str{"csv", "json"} {
+		var out bytes.Buffer
+		b.app.export_records("posts", format, &out) catch err {
+			fail_now(t, err.error())
+		}
+		data := out.string()
+		before := call(t, b.app, admin, "GET", "/api/v1/c/posts?sort=id", "", 200)
+		_ = call(t, b.app, admin, "POST", "/api/v1/admin/collections/posts/import?format=" + format, data, 422)
+		_ = call(t, b.app, admin, "PATCH", "/api/v1/c/posts/" + b.first, `{"title":"changed","tags":[]}`, 200)
+		_ = call(t, b.app, admin, "DELETE", "/api/v1/c/posts/" + b.other, "", 204)
+		res := call(t, b.app, admin, "POST", "/api/v1/admin/collections/posts/import?mode=upsert&format=" + format, data, 200)
+		expect(t, res.obj["created"].num == 1 && res.obj["updated"].num == 2, format + " counts")
+		after := call(t, b.app, admin, "GET", "/api/v1/c/posts?sort=id", "", 200)
+		for _, name := range []str{"id", "title", "tags", "editors", "secret", "score", "created_at", "updated_at"} {
+			expect(t, field_values(before, name) == field_values(after, name), format + " changed " + name)
+		}
+	}
+	resp := do_http_hdr(t, b.app, "POST", "/api/v1/admin/collections/posts/import?format=csv", "title,views\nok,1\nbad,many\n", map[str]str{"Authorization": "Bearer " + admin})
+	expect(t, resp.status_code == 422 && strings.contains(resp.body.string(), "row 2"), "the error names the row: " + resp.body.string())
+	expect(t, titles(t, b.app, map[str]str{"filter": "title = 'ok'"}) == "", "a failed import left records")
+	_ = call(t, b.app, "", "GET", "/api/v1/admin/collections/posts/export", "", 401)
+	csv_text := do_http_hdr(t, b.app, "GET", "/api/v1/admin/collections/posts/export?format=csv", "", map[str]str{"Authorization": "Bearer " + admin})
+	expect(t, strings.has_prefix(csv_text.body.string(), "id,created_at,updated_at,title,"), "CSV header")
+}
+
+// On a new server the migrations run before there is any data.
+fn test_view_types_without_rows(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "sales", fields: []Field{{name: "total", kind: .int}, {name: "paid", kind: .bool}, {name: "shop", kind: .text}}, rules: open_rules()})
+	view := must_create(t, app, Collection{
+		name: "shops",
+		kind: .view,
+		view_query: "SELECT shop AS id, COUNT(*) AS n, sum(COALESCE(total, 0)) AS turnover, AVG(total) AS mean, MAX(created_at) AS last, CAST(MIN(total) AS TEXT) AS least, MAX(s.shop) AS label FROM sales s GROUP BY shop",
+		rules: Rules{list: rule("n > 1"), view: rule("")},
+	})
+	kinds := []str{}
+	for _, f := range view.fields {
+		kind := json.marshal(&f.kind) catch []u8("")
+		kinds = append(kinds, f.name + ":" + strings.trim(str(kind), "\""))
+	}
+	expect(t, strings.join(kinds, ",") == "n:int,turnover:int,mean:float,last:datetime,least:text,label:text", strings.join(kinds, ","))
+	for _, body := range []str{`{"shop":"a","total":5}`, `{"shop":"a","total":7}`, `{"shop":"b","total":1}`} {
+		_ = must_insert(t, app, "sales", body)
+	}
+	res := call(t, app, "", "GET", list_url("shops", map[str]str{"filter": "turnover >= 12 && last > '2020-01-01T00:00:00Z'"}), "", 200)
+	expect(t, field_values(res, "id") == "a", "filter on computed columns: " + field_values(res, "id"))
+}

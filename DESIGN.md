@@ -19,8 +19,8 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 
 ## 2. Storage Architecture (`emsql`)
 
-- **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_api_keys`, `_settings`, `_webhooks`), user collections, and junction tables.
-- **`logs.emsql`**: Separate `emsql` database for HTTP request & audit logs so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
+- **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_action_tokens`, `_passkeys`, `_api_keys`, `_settings`, `_webhooks`), user collections, junction tables, and a `_search_{collection}` word table for collections with searchable fields.
+- **`logs.emsql`**: Separate `emsql` database for HTTP request logs, audit logs & webhook deliveries so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
 - **Strict SQL types**:
 
   | Field Type | `emsql` Column | Wire JSON | Notes |
@@ -41,15 +41,18 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 - **Primary keys & timestamps**:
   - `id TEXT PRIMARY KEY` defaulting to **UUIDv7** (`std/uuid`, time-sortable & B-tree friendly; configurable per collection).
   - `created_at TIMESTAMP NOT NULL`, `updated_at TIMESTAMP NOT NULL` managed automatically.
-- **Saved Queries (Views)**: Read-only named parameterized SQL queries with access rules (avoids needing `CREATE VIEW` in `emsql`).
-- **Schema changes**: Transactional DDL via `emsql`; explicit table-rebuild path when a column type changes.
+- **Saved Queries (Views)**: Collections of kind `view` with a `SELECT` statement and `list`/`view` rules. Used as a subquery (avoids needing `CREATE VIEW` in `emsql`).
+- **Schema changes**: Transactional DDL via `emsql`; explicit table-rebuild path when a column type changes. All go through `SchemaTx`, which the Admin API, migration files and Baf migrations share.
+- **Migrations**: JSON files with `up`/`down` steps, or Baf functions. The Admin API writes one for each change if the migrations folder exists.
 
 ---
 
 ## 3. HTTP API (`/api/v1`)
 
 - **Records**:
-  - `GET    /api/v1/c/{col}` — list with `filter`, `sort`, `limit`, `cursor` (keyset) or `page`/`per_page`, `expand`, `fields`
+  - `GET    /api/v1/c/{col}` — list with `filter`, `search`, `sort`, `cursor` (keyset) or `page`, `per_page`, `expand`, `fields`
+  - `GET    /api/v1/c/{col}/aggregate` — `count`/`sum`/`avg`/`min`/`max` with `group_by`
+  - `PUT    /api/v1/c/{col}` — upsert by `id`
   - `GET    /api/v1/c/{col}/{id}` — fetch single record (`expand`, `fields`)
   - `POST   /api/v1/c/{col}` — create (JSON or `multipart/form-data` with files)
   - `PATCH  /api/v1/c/{col}/{id}` — partial update
@@ -57,11 +60,13 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 - **Batch**: `POST /api/v1/batch` — multiple record operations atomically inside one `emsql` write transaction.
 - **Auth**:
   - `POST /api/v1/auth/{col}/login` (password -> Ed25519 access token + revocable refresh session)
-  - `POST /api/v1/auth/{col}/refresh`
-  - `POST /api/v1/auth/{col}/logout` / `logout-all`
-  - `POST /api/v1/auth/{col}/oauth/{provider}` & callback
-  - `POST /api/v1/auth/{col}/verify` / `password-reset`
-- **Admin API**: `/api/v1/admin/...` (collections CRUD, schema migrations, saved queries, logs query, backup create/download/restore, settings, API keys, webhooks).
+  - `POST /api/v1/auth/{col}/request-otp` / `login-with-otp`
+  - `POST /api/v1/auth/{col}/passkeys/{register,login}/{begin,finish}`
+  - `GET  /api/v1/auth/{col}/oauth/{provider}` & callback
+  - `POST /api/v1/auth/{col}/request-*` / `confirm-*` for `verification`, `password-reset`, `email-change`
+  - `POST /api/v1/auth/{col}/impersonate/{id}`
+  - `POST /api/v1/auth/refresh` / `logout` / `logout-all`, `GET /api/v1/auth/me`
+- **Admin API**: `/api/v1/admin/...` (collections CRUD, record import/export, migration status, request & audit logs, backup create/download/restore, settings, API keys, webhooks & deliveries). `GET /api/v1/metrics` for Prometheus.
 - **Files**: `GET /api/v1/files/{col}/{record_id}/{filename}` — supports `ETag`, `Range`, auth check or signed file token, and **on-the-fly cached image thumbnails** (`?thumb=200x200`, `?thumb=200x200f` fit, `?thumb=200x200c` cover, EXIF upright via `std/image` + `image/jpeg` + `image/png`).
 - **Errors**: Uniform JSON envelope:
   ```json
@@ -85,9 +90,10 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 
 - **Password hashing**: `std/crypto/argon2` (Argon2id).
 - **Tokens & sessions**:
-  - Short-lived stateless access tokens signed with **Ed25519** (`std/crypto/ed25519`).
+  - Short-lived access tokens signed with **Ed25519** (`std/crypto/ed25519`), valid as long as their session exists.
   - Long-lived **revocable refresh sessions** in `_sessions` (hashed token, expiry, user-agent/IP) enabling per-device logout.
   - Accepted via `Authorization: Bearer <token>` OR `HttpOnly; SameSite=Lax; Secure` cookies (with Origin/CSRF checks in cookie mode).
+- **Other ways to sign in**: One-time codes, passkeys (WebAuthn without attestation, user verification required) and OAuth. All end in `finish_sign_in`, which asks for a second method if the collection wants MFA.
 - **Scoped API keys**: SHA-256 hashed, prefix-identifiable (`bb_...`), expiry, per-collection action scopes.
 - **Rate limiting**: In-memory sharded token bucket middleware (stricter defaults on auth endpoints).
 
@@ -99,22 +105,25 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 
 - **Auth**: On upgrade (Bearer header / cookie) or via an `auth` frame.
 - **Protocol (JSON frames)**:
-  - Client -> Server: `auth`, `subscribe { id, collection, record_id?, filter? }`, `unsubscribe { id }`.
-  - Server -> Client: `subscribed`, `event { sub_id, action: "create"|"update"|"delete", collection, record }`, `error`.
+  - Client -> Server: `auth`, `subscribe { id, collection, record_id?, filter?, since? }`, `unsubscribe { id }`, `join { channel, presence? }`, `leave { channel }`, `broadcast { channel, event, payload }`.
+  - Server -> Client: `subscribed`, `event { sub_id, action: "create"|"update"|"delete", collection, record, cursor }`, `resync`, `joined`, `presence`, `broadcast`, `error`.
 - **Rule enforcement**: Every event is evaluated against the subscriber's auth context, collection `view`/`list` rule, and subscription filter before sending.
+- **Replay**: The hub keeps the last events in memory as ids. `since` replays those a client missed with their present state, or answers `resync`.
+- **Channels**: In-memory broadcast and presence, closed unless a channel rule in the settings opens them.
 - **Backpressure**: Bounded per-connection outbound queues + ping/pong heartbeats; slow consumers are dropped cleanly so commits never stall.
 
 ---
 
 ## 6. Files, Mailer, Ops & Extensibility
 
-- **Storage**: Pluggable `Storage` interface with local filesystem (atomic writes, MIME sniffing via `std/image.sniff` / MIME detection, `ETag`/`Range`, cached thumbnails via `std/image`) and S3-compatible object storage (SigV4 over `std/net/http`).
+- **Storage**: Pluggable `Storage` interface with local filesystem (atomic writes, MIME sniffing via `std/image.sniff` / MIME detection, `ETag`/`Range`, cached thumbnails via `std/image`); S3-compatible object storage is not there yet.
 - **Mailer**: Pluggable `Mailer` interface with built-in **`std/net/smtp`** (STARTTLS/SMTPS), HTTP provider adapter (Resend/Postmark style), and `std/html/template` email templates.
 - **Backups**: Online consistent backups via `emsql`'s `db.backup()` bundled with storage files into `.zip` (`std/archive/zip`) or `.tar.zst` (`std/archive/tar` + `std/compress/zstd`).
 - **Auto-TLS**: Let's Encrypt via `std/net/acme/autocert`.
 - **Library hooks, Cron & Webhooks**:
   - Baf library hooks (`on_before_create`, `on_after_create`, `on_before_update`, `on_after_update`, `on_before_delete`, `on_after_delete`) + custom `std/net/http` routes on `app.router()`.
-  - Cron scheduler (`std/task` + `std/time`) and outbound HMAC-signed HTTP webhooks with retries.
+  - Cron scheduler (`std/task` + `std/time`) and outbound HMAC-signed HTTP webhooks with retries, a delivery log and manual redelivery.
+- **Audit log**: Who changed what and who signed in, with field names but no values. Configurable in the settings.
 
 ---
 
@@ -134,9 +143,10 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 ## 8. Explicitly Deferred (Post-v1)
 
 - Embedded JS runtime (Goja) — replaced by Baf library hooks + outbound webhooks
-- Full-text search (FTS) — wait for `emsql` FTS support
+- Native full-text search — wait for `emsql` FTS support; until then `?search=` uses word tables
+- S3 storage and off-site backups
+- Custom email templates and client SDKs
 - `geoPoint` / rich-text HTML sanitizer field types
-- OTP / MFA (straightforward v1.1 addition on top of `_sessions`)
 
 ---
 
@@ -146,5 +156,5 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 2. **M2 — Auth, Sessions, API Keys & Batch**: `_admins`, auth collections, Argon2id, Ed25519 access JWT + revocable `_sessions`, cookies + Bearer, scoped API keys, `/api/v1/batch`, rate limiter.
 3. **M3 — Library Hooks, Custom Routes, Cron & Webhooks**: Public `App` library API (`on_before_*`/`on_after_*`, custom routes, cron scheduler, outbound HMAC webhooks).
 4. **M4 — Realtime WebSockets**: `/api/v1/ws` hub, rule-filtered event fanout, heartbeats & slow-consumer eviction.
-5. **M5 — Files + Thumbnails, Mailer, Logs, Backups & Auto-TLS**: Local + S3 storage, `std/image` thumbnails, `logs.emsql`, `std/net/smtp` + HTTP mailer + HTML templates, `db.backup()` archives, ACME auto-TLS.
+5. **M5 — Files + Thumbnails, Mailer, Logs, Backups & Auto-TLS**: Local storage, `std/image` thumbnails, `logs.emsql`, `std/net/smtp` + HTTP mailer + HTML templates, `db.backup()` archives, ACME auto-TLS.
 6. **M6 — Bundled VanillaJS Admin UI (`bafbase/admin`)**: Embedded via `embed.dir("ui")`, full Admin SPA mounted in `bafbase/admin` and `cmd/bafbase`.

@@ -13,6 +13,7 @@ import (
 pub type CollectionKind enum {
 	base
 	auth
+	view
 }
 
 pub fn (k *CollectionKind) marshal_json() ([]u8, error) {
@@ -27,6 +28,8 @@ pub fn (k *CollectionKind) unmarshal_json(data []u8) error {
 		*k = .base
 	case "auth":
 		*k = .auth
+	case "view":
+		*k = .view
 	default:
 		return errors.new("invalid collection kind: " + s)
 	}
@@ -113,6 +116,9 @@ pub fn (d *OnDelete) unmarshal_json(data []u8) error {
 }
 
 pub type Field struct {
+	// Stays the same when the field is renamed. Assigned when missing.
+	@json.omit_empty()
+	pub id   str
 	pub name str
 	@json.rename("type")
 	pub kind FieldType
@@ -140,6 +146,12 @@ pub type Field struct {
 	pub mime_types []str
 	@json.omit_empty()
 	pub hidden bool
+	// Value for new records that do not have one. "@now" works for datetime fields.
+	@json.field({name: "default", omit_empty: true})
+	pub default_value *json.Value
+	// Whether ?search= looks into this text field.
+	@json.omit_empty()
+	pub searchable bool
 }
 
 pub fn (f Field) is_multi() bool {
@@ -174,6 +186,38 @@ pub type Rules struct {
 	pub create *str
 	pub update *str
 	pub delete *str
+	// Who may change the email, password and verified state of auth records without the
+	// confirmation steps. Only admins if nil.
+	@json.omit_empty()
+	pub manage *str
+}
+
+pub type OtpOptions struct {
+	pub enabled bool
+	@json.omit_empty()
+	pub duration_sec i64 // 180 if not set
+	@json.omit_empty()
+	pub length i64 // 8 digits if not set
+}
+
+pub type MfaOptions struct {
+	pub enabled bool
+	@json.omit_empty()
+	pub duration_sec i64 // 1800 if not set
+	// Limits MFA to the auth records that match. All if empty.
+	@json.omit_empty()
+	pub rule str
+}
+
+pub type PasskeyOptions struct {
+	pub enabled bool
+}
+
+// AuthOptions says how the records of an auth collection can sign in, besides with a password.
+pub type AuthOptions struct {
+	pub otp     OtpOptions
+	pub mfa     MfaOptions
+	pub passkey PasskeyOptions
 }
 
 // Helper to create a pointer to a rule expression string.
@@ -201,17 +245,53 @@ pub type Collection struct {
 	pub kind   CollectionKind
 	pub fields []Field
 	@json.omit_empty()
-	pub indexes    []IndexDef
-	pub rules      Rules
-	pub revision   i64
-	pub created_at str
-	pub updated_at str
+	pub indexes []IndexDef
+	pub rules   Rules
+	// The SELECT statement of a view collection.
+	@json.omit_empty()
+	pub view_query str
+	@json.omit_empty()
+	pub auth_options *AuthOptions
+	// Folder of the uploaded files. Stays the same when the collection is renamed.
+	@json.omit_empty()
+	pub storage_key str
+	pub revision    i64
+	pub created_at  str
+	pub updated_at  str
 }
 
 type StoredSchema struct {
 	pub fields  []Field
 	pub indexes []IndexDef
 	pub rules   Rules
+	@json.omit_empty()
+	pub view_query str
+	@json.omit_empty()
+	pub auth_options *AuthOptions
+	@json.omit_empty()
+	pub storage_key str
+}
+
+// What stands for the collection in FROM and JOIN.
+fn (c *Collection) source_sql() str {
+	if c.kind == .view {
+		return "(" + c.view_query + ")"
+	}
+	return c.name
+}
+
+fn (c *Collection) files_prefix() str {
+	if c.storage_key != "" {
+		return c.storage_key
+	}
+	return c.name
+}
+
+fn (c *Collection) auth_settings() AuthOptions {
+	if c.auth_options == nil {
+		return AuthOptions{}
+	}
+	return *c.auth_options
 }
 
 pub fn (c *Collection) find_field(name str) *Field {
@@ -224,7 +304,7 @@ pub fn (c *Collection) find_field(name str) *Field {
 }
 
 pub fn (c *Collection) has_column(name str) bool {
-	if name == "id" || name == "created_at" || name == "updated_at" {
+	if name == "id" || (c.kind != .view && (name == "created_at" || name == "updated_at")) {
 		return true
 	}
 	if c.kind == .auth && (name == "email" || name == "verified") {
@@ -328,7 +408,10 @@ fn validate_collection_def(col *Collection, existing map[str]*Collection) error 
 			if f.target == "" {
 				errs[prefix] = "relation field requires a target collection"
 			} else if f.target != col.name {
-				_, ok := existing[f.target]
+				target, ok := existing[f.target]
+				if ok && target.kind == .view {
+					errs[prefix] = "a relation cannot refer to a view collection"
+				}
 				if !ok {
 					errs[prefix] = "relation target collection not found: " + f.target
 				}
@@ -348,6 +431,17 @@ fn validate_collection_def(col *Collection, existing map[str]*Collection) error 
 		}
 		if f.unique && f.is_multi() {
 			errs[prefix] = "multi-value fields cannot be unique"
+		}
+		if f.searchable && !(f.kind == .text || f.kind == .email || f.kind == .url || (f.kind == .select && !f.is_multi())) {
+			errs[prefix] = "only text, email, url and single select fields can be searchable"
+		}
+		if f.searchable && f.hidden {
+			errs[prefix] = "hidden fields cannot be searchable"
+		}
+		if f.default_value != nil {
+			if problem := check_default(f); problem != "" {
+				errs[prefix] = "default " + problem
+			}
 		}
 	}
 
@@ -374,10 +468,107 @@ fn validate_collection_def(col *Collection, existing map[str]*Collection) error 
 		}
 	}
 
+	if col.rules.manage != nil && (col.kind != .auth || strings.trim_space(*col.rules.manage) == "") {
+		errs["rules.manage"] = "needs an auth collection and an expression"
+	}
+	for name, r := range rules_by_name(col.rules) {
+		if strings.trim_space(*r) != "" {
+			if _, err := parse_filter(*r); err != nil {
+				errs["rules." + name] = as_api_error(err).message
+			}
+		}
+	}
+	if o := col.auth_options; o != nil {
+		if col.kind != .auth {
+			errs["auth_options"] = "needs an auth collection"
+		}
+		if o.otp.length != 0 && (o.otp.length < 6 || o.otp.length > 16) {
+			errs["auth_options.otp"] = "length must be from 6 to 16"
+		}
+		if o.otp.duration_sec < 0 || o.otp.duration_sec > 86400 || o.mfa.duration_sec < 0 || o.mfa.duration_sec > 86400 {
+			errs["auth_options"] = "durations must be at most a day"
+		}
+		if o.mfa.enabled && !o.otp.enabled && !o.passkey.enabled {
+			errs["auth_options.mfa"] = "needs otp or passkey as a second method"
+		}
+		if o.mfa.rule != "" {
+			if _, err := parse_filter(o.mfa.rule); err != nil {
+				errs["auth_options.mfa"] = as_api_error(err).message
+			}
+		}
+	}
+
 	if len(errs) > 0 {
 		return validation_error("invalid collection schema", errs)
 	}
 	return nil
+}
+
+// Returns the rules that are set.
+fn rules_by_name(r Rules) map[str]*str {
+	out := map[str]*str{}
+	if r.list != nil {
+		out["list"] = r.list
+	}
+	if r.view != nil {
+		out["view"] = r.view
+	}
+	if r.create != nil {
+		out["create"] = r.create
+	}
+	if r.update != nil {
+		out["update"] = r.update
+	}
+	if r.delete != nil {
+		out["delete"] = r.delete
+	}
+	if r.manage != nil {
+		out["manage"] = r.manage
+	}
+	return out
+}
+
+// Returns what is wrong with the default of a field, or "".
+fn check_default(f Field) str {
+	if f.kind == .password || f.kind == .file {
+		return "is not supported for this field type"
+	}
+	if f.kind == .datetime && f.default_value.kind == .string && f.default_value.s == "@now" {
+		return ""
+	}
+	plain := f
+	plain.default_value = nil
+	col := &Collection{name: "default", fields: []Field{plain}}
+	_, err := validate_and_prepare_write(col, map[str]json.Value{f.name: *f.default_value}, true, keep_password)
+	if err != nil {
+		return as_api_error(err).fields[f.name] or "is invalid"
+	}
+	return ""
+}
+
+fn keep_password(password str) (str, error) {
+	return password, nil
+}
+
+// Gives every field an id that is unique in the collection.
+fn assign_field_ids(fields []Field) void {
+	taken := map[str]bool{}
+	for _, f := range fields {
+		if f.id != "" {
+			taken[f.id] = true
+		}
+	}
+	for i := 0; i < len(fields); i++ {
+		if fields[i].id != "" {
+			continue
+		}
+		id := "f_" + fields[i].name
+		for taken[id] {
+			id += "_"
+		}
+		taken[id] = true
+		fields[i].id = id
+	}
 }
 
 fn build_column_def(f Field) str {
@@ -391,36 +582,44 @@ fn build_column_def(f Field) str {
 	if f.unique {
 		b.write_string(" UNIQUE")
 	}
-	if f.kind == .select && len(f.values) > 0 {
-		b.write_string(" CHECK (")
-		b.write_string(f.name)
-		b.write_string(" IN (")
-		for i, v := range f.values {
-			if i > 0 {
-				b.write_string(", ")
-			}
-			b.write_string(sql_quote_str(v))
-		}
-		b.write_string("))")
+	if check := select_check_sql(f); check != "" {
+		b.write_string(" " + check)
 	}
 	if f.kind == .relation {
-		b.write_string(" REFERENCES ")
-		b.write_string(f.target)
-		b.write_string("(id) ON DELETE ")
-		b.write_string(on_delete_sql(f.on_delete))
+		b.write_string(" " + references_sql(f))
 	}
 	return b.string()
+}
+
+fn select_check_sql(f Field) str {
+	if f.kind != .select || len(f.values) == 0 {
+		return ""
+	}
+	quoted := make([]str, 0, len(f.values))
+	for _, v := range f.values {
+		quoted = append(quoted, sql_quote_str(v))
+	}
+	return "CHECK (" + f.name + " IN (" + strings.join(quoted, ", ") + "))"
+}
+
+fn references_sql(f Field) str {
+	return "REFERENCES " + f.target + "(id) ON DELETE " + on_delete_sql(f.on_delete)
+}
+
+// A record leaves the lists that it is in when it is deleted, unless that is restricted.
+fn junction_references_sql(f Field) str {
+	del := "CASCADE"
+	if f.on_delete == .restrict {
+		del = "RESTRICT"
+	}
+	return "REFERENCES " + f.target + "(id) ON DELETE " + del
 }
 
 fn create_junction_table(tx *emsql.Tx, col_name str, f Field) error {
 	jname := junction_table_name(col_name, f.name)
 	val_ref := ""
 	if f.kind == .relation {
-		del := "CASCADE"
-		if f.on_delete == .restrict {
-			del = "RESTRICT"
-		}
-		val_ref = " REFERENCES " + f.target + "(id) ON DELETE " + del
+		val_ref = " " + junction_references_sql(f)
 	}
 	ddl := "CREATE TABLE " + jname + " (" +
 		"record_id TEXT NOT NULL REFERENCES " + col_name + "(id) ON DELETE CASCADE, " +
@@ -531,6 +730,35 @@ fn bootstrap_system_tables(db *emsql.DB) error {
 			"expires_at TIMESTAMP NOT NULL" +
 			");",
 		},
+		{
+			// One account of a provider can belong to a record in each auth collection.
+			name: "003_oauth_links_per_collection",
+			sql: "ALTER TABLE _oauth_links DROP CONSTRAINT IF EXISTS _oauth_links_provider_provider_user_id_key; " +
+			"ALTER TABLE _oauth_links ADD UNIQUE (provider, provider_user_id, collection);",
+		},
+		{
+			name: "004_migrations_and_auth_methods",
+			sql: "CREATE TABLE _migrations (" +
+			"name TEXT PRIMARY KEY, " +
+			"seq INTEGER NOT NULL UNIQUE, " +
+			"applied_at TIMESTAMP NOT NULL" +
+			"); " +
+			"ALTER TABLE _action_tokens ADD COLUMN data TEXT NOT NULL DEFAULT ''; " +
+			"ALTER TABLE _action_tokens ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0; " +
+			"ALTER TABLE _oauth_states ADD COLUMN mfa_id TEXT NOT NULL DEFAULT ''; " +
+			"CREATE TABLE _passkeys (" +
+			"id TEXT PRIMARY KEY, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"name TEXT NOT NULL, " +
+			"credential_id TEXT NOT NULL UNIQUE, " +
+			"public_key TEXT NOT NULL, " +
+			"sign_count INTEGER NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"last_used_at TIMESTAMP" +
+			"); " +
+			"CREATE INDEX idx_passkeys_owner ON _passkeys (collection, record_id);",
+		},
 	}
 	_, err := db.migrate(steps)
 	return err
@@ -570,7 +798,10 @@ fn (s *SchemaStore) load(db *emsql.DB) error {
 			kind := CollectionKind.base
 			if kind_s == "auth" {
 				kind = .auth
+			} else if kind_s == "view" {
+				kind = .view
 			}
+			assign_field_ids(stored.fields)
 			col := &Collection{
 				id: id,
 				name: name,
@@ -578,6 +809,9 @@ fn (s *SchemaStore) load(db *emsql.DB) error {
 				fields: stored.fields,
 				indexes: stored.indexes,
 				rules: stored.rules,
+				view_query: stored.view_query,
+				auth_options: stored.auth_options,
+				storage_key: stored.storage_key,
 				revision: rev,
 				created_at: time.format_rfc3339(created_t),
 				updated_at: time.format_rfc3339(updated_t),
@@ -634,20 +868,44 @@ fn (s *SchemaStore) list() []*Collection {
 	return out
 }
 
-fn (s *SchemaStore) put(col *Collection) void {
+fn (s *SchemaStore) replace_all(cols map[str]*Collection) void {
+	ids := map[str]*Collection{}
+	for _, c := range cols {
+		ids[c.id] = c
+	}
 	s.mu.lock()
 	defer s.mu.unlock()
-	s.by_name[col.name] = col
-	s.by_id[col.id] = col
+	s.by_name = cols
+	s.by_id = ids
 }
 
-fn (s *SchemaStore) remove(name str) void {
+type BackRelation struct {
+	col   *Collection
+	field *Field
+}
+
+// Finds what a path segment such as comments_via_post means for records of col: the records of
+// comments whose relation field post refers to them. Returns nil if there is no such thing.
+fn (s *SchemaStore) find_back_relation(col *Collection, seg str) *BackRelation {
+	if !strings.contains(seg, "_via_") {
+		return nil
+	}
 	s.mu.lock()
 	defer s.mu.unlock()
-	if col, ok := s.by_name[name]; ok {
-		delete(s.by_name, name)
-		delete(s.by_id, col.id)
+	for at := 0; at + 5 < len(seg); at++ {
+		if seg[at:at + 5] != "_via_" {
+			continue
+		}
+		source, ok := s.by_name[seg[:at]]
+		if !ok {
+			continue
+		}
+		f := source.find_field(seg[at + 5:])
+		if f != nil && f.kind == .relation && f.target == col.name {
+			return &BackRelation{col: source, field: f}
+		}
 	}
+	return nil
 }
 
 fn (s *SchemaStore) parse_expr_cached(expr str) (*ExprNode, error) {

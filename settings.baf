@@ -36,6 +36,23 @@ pub type OAuthProviderConfig struct {
 	pub scopes []str
 }
 
+// TrustedProxy says which request headers have the address of the client. Only set it behind a
+// proxy that overwrites them, such as {"headers": ["X-Forwarded-For"]}.
+pub type TrustedProxy struct {
+	@json.omit_empty()
+	pub headers         []str
+	// Proxies append to X-Forwarded-For, so the last address is the one that yours has seen.
+	pub use_leftmost_ip bool
+}
+
+// BackupSettings makes backups on a schedule, in the backups folder of the data directory.
+pub type BackupSettings struct {
+	// A cron expression in UTC, such as "0 3 * * *". No backups if empty.
+	pub cron     str
+	// How many scheduled backups stay. All if 0. Backups made by hand always stay.
+	pub max_keep i64
+}
+
 pub type AppSettings struct {
 	pub app_name           str
 	pub app_url            str
@@ -43,6 +60,11 @@ pub type AppSettings struct {
 	pub log_retention_days i64
 	pub mailer             MailerSettings
 	pub oauth_providers    map[str]OAuthProviderConfig
+	@json.omit_empty()
+	pub channels      []ChannelRule
+	pub trusted_proxy TrustedProxy
+	pub audit         AuditSettings
+	pub backups       BackupSettings
 }
 
 pub type SessionInfo struct {
@@ -63,6 +85,8 @@ fn default_settings() AppSettings {
 		log_retention_days: 7,
 		mailer: MailerSettings{mode: "none"},
 		oauth_providers: map[str]OAuthProviderConfig{},
+		audit: default_audit_settings(),
+		backups: BackupSettings{max_keep: 7},
 	}
 }
 
@@ -125,6 +149,22 @@ pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
 	if next.oauth_providers == nil {
 		next.oauth_providers = map[str]OAuthProviderConfig{}
 	}
+	if next.audit.record_events == "" {
+		next.audit.record_events = "admin"
+	}
+	if next.audit.retention_days <= 0 {
+		next.audit.retention_days = 90
+	}
+	try check_audit_settings(next.audit)
+	try check_channel_rules(next.channels)
+	if next.backups.cron != "" {
+		_ = parse_cron_schedule(next.backups.cron) catch err {
+			return AppSettings{}, validation_error("invalid settings", map[str]str{"backups.cron": err.error()})
+		}
+	}
+	if next.backups.max_keep < 0 {
+		return AppSettings{}, validation_error("invalid settings", map[str]str{"backups.max_keep": "cannot be negative"})
+	}
 	raw := try json.marshal(&next)
 	now := time.now()
 	err := a.db.write(tx => {
@@ -141,7 +181,27 @@ pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
 	}
 	a.settings.set(next)
 	a.apply_mailer_settings(next.mailer)
+	a.schedule_backups()
 	return next, nil
+}
+
+// Changes only the settings that are in raw.
+pub fn (a *App) patch_settings(raw map[str]json.Value) (AppSettings, error) {
+	current := a.get_settings()
+	// A copy, because decoding into maps and slices would change the current settings.
+	var next AppSettings
+	try json.unmarshal(try json.marshal(&current), &next)
+	if _, ok := raw["oauth_providers"]; ok {
+		next.oauth_providers = map[str]OAuthProviderConfig{}
+	}
+	if _, ok := raw["channels"]; ok {
+		next.channels = nil
+	}
+	body := json.object_val(raw)
+	json.unmarshal(try json.marshal(&body), &next) catch err {
+		return AppSettings{}, bad_request("invalid_json", err.error())
+	}
+	return a.update_settings(next)
 }
 
 fn (a *App) apply_mailer_settings(m MailerSettings) void {
@@ -177,7 +237,21 @@ fn (a *App) apply_mailer_settings(m MailerSettings) void {
 
 // --- Action Tokens (Email Verification & Password Reset) ---
 
-fn (a *App) create_action_token(purpose str, col_name str, record_id str, ttl time.Duration) (str, error) {
+fn (a *App) create_action_token(purpose str, col_name str, record_id str, ttl time.Duration, data str) (str, error) {
+	// Invalidate any prior unused tokens for the same purpose + owner
+	try translate_db_error(a.db.write(tx => {
+		_ = try tx.exec(
+			"DELETE FROM _action_tokens WHERE purpose = $1 AND collection = $2 AND record_id = $3",
+			purpose,
+			col_name,
+			record_id,
+		)
+		return nil
+	}))
+	return a.add_action_token(purpose, col_name, record_id, ttl, data)
+}
+
+fn (a *App) add_action_token(purpose str, col_name str, record_id str, ttl time.Duration, data str) (str, error) {
 	raw_tok := random_token(32)
 	tok_hash := sha256_hex(raw_tok)
 	now := time.now()
@@ -185,15 +259,8 @@ fn (a *App) create_action_token(purpose str, col_name str, record_id str, ttl ti
 	id := uuid.new_v7().string()
 
 	err := a.db.write(tx => {
-		// Invalidate any prior unused tokens for the same purpose + owner
 		_ = try tx.exec(
-			"DELETE FROM _action_tokens WHERE purpose = $1 AND collection = $2 AND record_id = $3",
-			purpose,
-			col_name,
-			record_id,
-		)
-		_ = try tx.exec(
-			"INSERT INTO _action_tokens (id, purpose, collection, record_id, token_hash, expires_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+			"INSERT INTO _action_tokens (id, purpose, collection, record_id, token_hash, expires_at, created_at, data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
 			id,
 			purpose,
 			col_name,
@@ -201,6 +268,7 @@ fn (a *App) create_action_token(purpose str, col_name str, record_id str, ttl ti
 			tok_hash,
 			exp,
 			now,
+			data,
 		)
 		return nil
 	})
@@ -275,7 +343,7 @@ pub fn (a *App) request_verification(col_name str, email str) error {
 		// Do not reveal whether the email exists
 		return nil
 	}
-	tok := try a.create_action_token("verify_email", col_name, rec_id, time.hours(24))
+	tok := try a.create_action_token("verify_email", col_name, rec_id, time.hours(24), "")
 	s := a.get_settings()
 	base_url := strings.trim_suffix(s.app_url, "/")
 	link := base_url + "/confirm-verification?collection=" + col_name + "&token=" + tok
@@ -311,7 +379,7 @@ pub fn (a *App) request_password_reset(col_name str, email str) error {
 	if !found {
 		return nil
 	}
-	tok := try a.create_action_token("reset_password", col_name, rec_id, time.hours(1))
+	tok := try a.create_action_token("reset_password", col_name, rec_id, time.hours(1), "")
 	s := a.get_settings()
 	base_url := strings.trim_suffix(s.app_url, "/")
 	link := base_url + "/confirm-password-reset?collection=" + col_name + "&token=" + tok

@@ -54,6 +54,24 @@ pub fn (a *App) execute_batch(reqs []BatchRequest, auth AuthContext) (BatchResul
 				if ev != nil {
 					pending_events = append(pending_events, ev)
 				}
+			case "PUT", "UPSERT":
+				body := req.body
+				if req.id != "" {
+					body = clone_record_map(req.body)
+					body["id"] = json.string_val(req.id)
+				}
+				rec, ev, is_new, rerr := a.upsert_record_tx(tx, req.collection, body, auth)
+				if rerr != nil {
+					return wrap_batch_error(i, rerr)
+				}
+				status := i64(200)
+				if is_new {
+					status = 201
+				}
+				responses = append(responses, BatchResponse{status: status, body: rec})
+				if ev != nil {
+					pending_events = append(pending_events, ev)
+				}
 			case "PATCH", "UPDATE":
 				if req.id == "" {
 					return wrap_batch_error(i, bad_request("missing_id", "update requires record id"))

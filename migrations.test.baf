@@ -1,0 +1,151 @@
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+fn open_with_migrations(t *testing.T, dir str) *App {
+	app := open_memory() catch err {
+		fail_now(t, err.error())
+		return nil
+	}
+	app.options.migrations_dir = dir
+	return app
+}
+
+fn write_test_file(t *testing.T, dir str, name str, body str) void {
+	os.write_file(filepath.join(dir, name), []u8(body), 0x1a4) catch err {
+		fail_now(t, err.error())
+	}
+}
+
+fn test_migration_files_up_and_down(t *testing.T) void {
+	dir := t.temp_dir()
+	app := open_with_migrations(t, dir)
+	defer app.close()
+	write_test_file(t, dir, "100_start.json", `{"up": [
+		{"op": "import_collections", "definitions": [
+			{"name": "posts", "fields": [{"name": "title", "type": "text"}, {"name": "views", "type": "text"}, {"name": "author", "type": "relation", "target": "people"}], "rules": {"list": "", "view": "", "create": ""}},
+			{"name": "people", "fields": [{"name": "label", "type": "text"}], "rules": {"list": "posts_via_author.title = 'x'"}}
+		]}
+	], "down": [{"op": "delete_collection", "collection": "posts"}, {"op": "delete_collection", "collection": "people"}]}`)
+	ran, err := app.migrate_up()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, strings.join(ran, ",") == "100_start", "ran " + strings.join(ran, ","))
+	p := must_insert(t, app, "people", `{"label":"Ada Lovelace"}`)
+	id := must_insert(t, app, "posts", `{"title":"a","views":"12","author":"` + p + `"}`)
+
+	write_test_file(t, dir, "200_shape.json", `{"up": [
+		{"op": "put_field", "collection": "posts", "field": {"name": "views", "type": "int"}},
+		{"op": "put_field", "collection": "posts", "field": {"name": "rank", "type": "float"}},
+		{"op": "sql", "sql": "UPDATE posts SET rank = views * 2.0"},
+		{"op": "rename_field", "collection": "posts", "name": "title", "to": "name"},
+		{"op": "rename_collection", "collection": "posts", "to": "articles"},
+		{"op": "set_rules", "collection": "people", "rules": {"list": "articles_via_author.name = 'a'"}}
+	], "down": [
+		{"op": "rename_collection", "collection": "articles", "to": "posts"},
+		{"op": "rename_field", "collection": "posts", "name": "name", "to": "title"},
+		{"op": "remove_field", "collection": "posts", "name": "rank"},
+		{"op": "put_field", "collection": "posts", "field": {"name": "views", "type": "text"}}
+	]}`)
+	_, err = app.migrate_up()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	rec := call(t, app, "", "GET", "/api/v1/c/articles/" + id, "", 200)
+	expect(t, rec.obj["views"].num == 12 && rec.obj["rank"].num == 24 && rec.obj["name"].s == "a", "data after the migration")
+
+	// A migration that fails leaves nothing behind, not even its first steps.
+	write_test_file(t, dir, "300_bad.json", `{"up": [{"op": "remove_field", "collection": "articles", "name": "rank"}, {"op": "sql", "sql": "UPDATE nope SET x = 1"}]}`)
+	_, err = app.migrate_up()
+	expect(t, err != nil && strings.contains(err.error(), "300_bad") && strings.contains(err.error(), "step 2"), "error does not say where")
+	rec = call(t, app, "", "GET", "/api/v1/c/articles/" + id, "", 200)
+	expect(t, rec.obj["rank"].num == 24, "a failed migration changed data")
+	os.remove(filepath.join(dir, "300_bad.json")) catch err {
+		fail_now(t, err.error())
+	}
+
+	undone, derr := app.migrate_down(1)
+	if derr != nil {
+		fail_now(t, derr.error())
+	}
+	expect(t, strings.join(undone, ",") == "200_shape", "undid " + strings.join(undone, ","))
+	rec = call(t, app, "", "GET", "/api/v1/c/posts/" + id, "", 200)
+	expect(t, rec.obj["views"].s == "12" && rec.obj["title"].s == "a", "data after undoing")
+	_, derr = app.migrate_down(5)
+	if derr != nil {
+		fail_now(t, derr.error())
+	}
+	expect(t, len(app.list_collections()) == 0, "collections are left after undoing everything")
+}
+
+fn test_migrations_in_baf(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	app.migration("1_people", st => {
+		_ = try st.create_collection(Collection{name: "people", fields: []Field{{name: "label", kind: .text}}})
+		return st.exec("INSERT INTO people (id, created_at, updated_at, label) VALUES ($1, now(), now(), $2)", "p1", "Ada Lovelace")
+	}, st => st.delete_collection("people"))
+	app.migration("2_first", st => st.put_field("people", Field{name: "first", kind: .text}), nil)
+	ran, err := app.migrate_up()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, len(ran) == 2, "both should run")
+	ran, err = app.migrate_up()
+	expect(t, err == nil && len(ran) == 0, "migrations ran twice")
+	_, err = app.migrate_down(1)
+	expect(t, err != nil, "a migration without down was undone")
+}
+
+fn test_admin_changes_write_migrations(t *testing.T) void {
+	dir := t.temp_dir()
+	app := open_with_migrations(t, dir)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"posts","fields":[{"name":"title","type": "text"}],"rules":{"list":""}}`, 201)
+	col := call(t, app, admin, "PATCH", "/api/v1/admin/collections/posts", `{"fields":[{"id":"f_title","name":"heading","type": "text"},{"name":"n","type": "int"}]}`, 200)
+	expect(t, col.obj["rules"].obj["list"].kind == .string, "PATCH without rules must keep them")
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/collections/posts", `{"name":"news"}`, 200)
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/collections/news", `{"fields":[{"name":"BAD","type": "text"}]}`, 422)
+	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"temp"}`, 201)
+	_ = call(t, app, admin, "DELETE", "/api/v1/admin/collections/temp", "", 204)
+	status, err := app.migration_status()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, len(status) == 5, "expected 5 migration files, got " + itoa(len(status)))
+	for _, m := range status {
+		expect(t, m.applied, m.name + " is not marked as applied")
+	}
+
+	// The same files make the same schema elsewhere.
+	other := open_with_migrations(t, dir)
+	defer other.close()
+	_, err = other.migrate_up()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	made := other.schemas.get("news")
+	expect(t, made != nil && len(made.fields) == 2 && made.fields[0].name == "heading" && made.id == col.obj["id"].s, "replayed schema differs")
+	_, err = other.migrate_down(5)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, len(other.list_collections()) == 0, "undoing the replay left collections")
+
+	// A snapshot does too.
+	snap_dir := t.temp_dir()
+	app.options.migrations_dir = snap_dir
+	_, err = app.snapshot_migration()
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	third := open_with_migrations(t, snap_dir)
+	defer third.close()
+	_, err = third.migrate_up()
+	expect(t, err == nil && third.schemas.get("news") != nil, "snapshot does not apply")
+}

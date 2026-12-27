@@ -1,0 +1,414 @@
+import (
+	"encoding/json"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+fn must_create(t *testing.T, app *App, def Collection) *Collection {
+	col := app.create_collection(def) catch err {
+		fail_now(t, "create_collection " + def.name + ": " + err.error() + describe_fields(err))
+		return nil
+	}
+	return col
+}
+
+fn describe_fields(err error) str {
+	out := ""
+	for k, v := range as_api_error(err).fields {
+		out += " [" + k + ": " + v + "]"
+	}
+	return out
+}
+
+fn parse_obj(t *testing.T, src str) map[str]json.Value {
+	v := json.parse([]u8(src)) catch err {
+		fail_now(t, "bad test JSON " + src + ": " + err.error())
+		return nil
+	}
+	return v.obj
+}
+
+fn must_insert(t *testing.T, app *App, col str, src str) str {
+	rec := app.create_record(col, parse_obj(t, src), admin_auth()) catch err {
+		fail_now(t, "create in " + col + " failed: " + err.error() + describe_fields(err))
+		return ""
+	}
+	return rec["id"].s
+}
+
+// Sends a request and checks the status. Returns the parsed body.
+fn call(t *testing.T, app *App, token str, method str, target str, body str, want_status i64) json.Value {
+	headers := map[str]str{}
+	if token != "" {
+		headers["Authorization"] = "Bearer " + token
+	}
+	resp := do_http_hdr(t, app, method, target, body, headers)
+	if resp.status_code != want_status {
+		fail_now(t, method + " " + target + ": got " + itoa(resp.status_code) + ", want " + itoa(want_status) + ": " + resp.body.string())
+	}
+	return json.parse(resp.body.bytes()) catch json.null_val()
+}
+
+fn itoa(n i64) str {
+	b, _ := json.marshal(&n)
+	return str(b)
+}
+
+fn expect(t *testing.T, ok bool, msg str) void {
+	if !ok {
+		t.error(msg)
+	}
+}
+
+fn login(t *testing.T, app *App, col str, email str, password str) str {
+	res := call(t, app, "", "POST", "/api/v1/auth/" + col + "/login", `{"email":"` + email + `","password":"` + password + `"}`, 200)
+	return res.obj["access_token"].s
+}
+
+fn open_rules() Rules {
+	return Rules{list: rule(""), view: rule(""), create: rule(""), update: rule(""), delete: rule("")}
+}
+
+fn field_values(res json.Value, field str) str {
+	out := []str{}
+	for _, item := range res.obj["items"].arr {
+		v := item.obj[field] or json.null_val()
+		if v.kind == .string {
+			out = append(out, v.s)
+		} else {
+			b, _ := json.marshal(&v)
+			out = append(out, str(b))
+		}
+	}
+	return strings.join(out, ",")
+}
+
+fn list_url(col str, params map[str]str) str {
+	var q url.Values
+	for k, v := range params {
+		q.add(k, v)
+	}
+	return "/api/v1/c/" + col + "?" + q.encode()
+}
+
+fn test_owner_cannot_change_managed_auth_fields(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{
+		name: "users",
+		kind: .auth,
+		fields: []Field{{name: "role", kind: .text}, {name: "secret", kind: .text, hidden: true}},
+		rules: Rules{list: rule(""), view: rule(""), create: rule(""), update: rule("id = @auth.id || @auth.role = 'staff'"), manage: rule("@auth.role = 'staff'")},
+	})
+	_ = call(t, app, "", "POST", "/api/v1/auth/users/register", `{"email":"a@b.co","password":"password1234","verified":true}`, 422)
+	made := call(t, app, "", "POST", "/api/v1/auth/users/register", `{"email":"a@b.co","password":"password1234"}`, 201)
+	target := "/api/v1/c/users/" + made.obj["id"].s
+	token := login(t, app, "users", "a@b.co", "password1234")
+
+	_ = call(t, app, token, "PATCH", target, `{"verified":true}`, 422)
+	_ = call(t, app, token, "PATCH", target, `{"email":"other@b.co"}`, 422)
+	_ = call(t, app, token, "PATCH", target, `{"password":"password5678"}`, 422)
+	_ = call(t, app, token, "PATCH", target, `{"password":"password5678","old_password":"wrong"}`, 422)
+	_ = call(t, app, token, "PATCH", target, `{"password_hash":"x","old_password":"password1234"}`, 422)
+	// The same values are not a change.
+	_ = call(t, app, token, "PATCH", target, `{"email":"A@b.co","verified":false,"role":"none"}`, 200)
+	_ = call(t, app, token, "PATCH", target, `{"password":"password5678","old_password":"password1234"}`, 200)
+	// A new password ends all sessions.
+	_ = call(t, app, token, "GET", "/api/v1/auth/me", "", 401)
+	_ = login(t, app, "users", "a@b.co", "password5678")
+
+	_ = must_insert(t, app, "users", `{"email":"staff@b.co","password":"password1234","role":"staff"}`)
+	staff := login(t, app, "users", "staff@b.co", "password1234")
+	_ = call(t, app, staff, "PATCH", target, `{"verified":true,"email":"new@b.co","password":"password9999"}`, 200)
+	_ = login(t, app, "users", "new@b.co", "password9999")
+}
+
+fn test_hidden_fields_do_not_leak(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	_ = must_create(t, app, Collection{
+		name: "users",
+		kind: .auth,
+		fields: []Field{{name: "secret", kind: .text, hidden: true}},
+		rules: open_rules(),
+	})
+	_ = must_create(t, app, Collection{
+		name: "posts",
+		fields: []Field{{name: "author", kind: .relation, target: "users"}},
+		rules: Rules{list: rule("author.secret = 'hunter2'"), view: rule("")},
+	})
+	uid := must_insert(t, app, "users", `{"email":"a@b.co","password":"password1234","secret":"hunter2"}`)
+	_ = must_insert(t, app, "posts", `{"author":"` + uid + `"}`)
+
+	_ = call(t, app, "", "GET", list_url("users", map[str]str{"filter": "secret ~ 'hunt'"}), "", 400)
+	_ = call(t, app, "", "GET", list_url("users", map[str]str{"sort": "secret"}), "", 400)
+	_ = call(t, app, "", "GET", list_url("posts", map[str]str{"filter": "author.secret ~ 'hunt'"}), "", 400)
+	// Rules can use them, and so can admins.
+	res := call(t, app, "", "GET", "/api/v1/c/posts", "", 200)
+	expect(t, len(res.obj["items"].arr) == 1, "a rule may use a hidden field")
+	res = call(t, app, admin, "GET", list_url("users", map[str]str{"filter": "secret ~ 'hunt'", "sort": "secret"}), "", 200)
+	expect(t, len(res.obj["items"].arr) == 1, "admins may filter by a hidden field")
+
+	signed_in := call(t, app, "", "POST", "/api/v1/auth/users/login", `{"email":"a@b.co","password":"password1234"}`, 200)
+	me := do_http_hdr(t, app, "GET", "/api/v1/auth/me", "", map[str]str{"Authorization": "Bearer " + signed_in.obj["access_token"].s})
+	expect(t, !strings.contains(me.body.string(), "hunter2"), "/me shows a hidden field")
+	refreshed := do_http(t, app, "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + signed_in.obj["refresh_token"].s + `"}`)
+	expect(t, refreshed.status_code == 200 && !strings.contains(refreshed.body.string(), "hunter2"), "refresh shows a hidden field")
+}
+
+fn test_filters_do_not_see_past_view_rules(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "people", fields: []Field{{name: "salary", kind: .int}, {name: "open", kind: .bool}}, rules: Rules{list: rule("open = true"), view: rule("open = true")}})
+	_ = must_create(t, app, Collection{name: "vault", fields: []Field{{name: "code", kind: .text}}})
+	_ = must_create(t, app, Collection{
+		name: "notes",
+		fields: []Field{{name: "owner", kind: .relation, target: "people"}, {name: "vault", kind: .relation, target: "vault"}},
+		rules: Rules{list: rule(""), view: rule("")},
+	})
+	hidden := must_insert(t, app, "people", `{"salary":100,"open":false}`)
+	shown := must_insert(t, app, "people", `{"salary":100,"open":true}`)
+	_ = must_insert(t, app, "notes", `{"owner":"` + hidden + `"}`)
+	_ = must_insert(t, app, "notes", `{"owner":"` + shown + `"}`)
+	res := call(t, app, "", "GET", list_url("notes", map[str]str{"filter": "owner.salary = 100"}), "", 200)
+	expect(t, field_values(res, "owner") == shown, "a filter told about a record that the view rule hides: " + field_values(res, "owner"))
+	_ = call(t, app, "", "GET", list_url("notes", map[str]str{"filter": "vault.code = 'x'"}), "", 403)
+}
+
+fn test_file_tokens_only_open_files(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	admin := setup_test_admin_token(t, app)
+	file_token := call(t, app, admin, "POST", "/api/v1/files/token", "", 200).obj["token"].s
+	_ = call(t, app, file_token, "GET", "/api/v1/admin/api-keys", "", 401)
+
+	_ = must_create(t, app, Collection{
+		name: "docs",
+		fields: []Field{{name: "doc", kind: .file}, {name: "note", kind: .file, hidden: true}},
+		rules: Rules{list: rule("@auth.id != ''"), view: rule("@auth.id != ''")},
+	})
+	id := must_insert(t, app, "docs", `{"doc":"a.html","note":"b.txt"}`)
+	app.storage.put("docs/" + id + "/a.html", []u8("0123456789")) catch err {
+		fail_now(t, err.error())
+	}
+	app.storage.put("docs/" + id + "/b.txt", []u8("hidden")) catch err {
+		fail_now(t, err.error())
+	}
+	path := "/api/v1/files/docs/" + id + "/a.html"
+	_ = call(t, app, "", "GET", path, "", 404)
+	_ = call(t, app, "", "GET", path + "?token=" + admin, "", 401)
+	resp := do_http(t, app, "GET", path + "?token=" + file_token, "")
+	expect(t, resp.status_code == 200 && resp.body.string() == "0123456789", "file token did not open the file")
+	expect(t, strings.has_prefix(resp.header.get("Cache-Control"), "private"), "a protected file must not be in shared caches")
+	expect(t, strings.contains(resp.header.get("Content-Security-Policy"), "sandbox"), "uploads need a sandbox")
+	expect(t, resp.header.get("X-Content-Type-Options") == "nosniff", "uploads need nosniff")
+	_ = call(t, app, "", "GET", "/api/v1/files/docs/" + id + "/other.txt?token=" + file_token, "", 404)
+
+	part := do_http_hdr(t, app, "GET", path + "?token=" + file_token, "", map[str]str{"Range": "bytes=2-4"})
+	expect(t, part.status_code == 206 && part.body.string() == "234", "range request: " + itoa(part.status_code) + " " + part.body.string())
+	expect(t, part.header.get("Content-Range") == "bytes 2-4/10", "Content-Range: " + part.header.get("Content-Range"))
+	past := do_http_hdr(t, app, "GET", path + "?token=" + file_token, "", map[str]str{"Range": "bytes=20-"})
+	expect(t, past.status_code == 416, "a range past the end needs 416")
+	same := do_http_hdr(t, app, "GET", path + "?token=" + file_token, "", map[str]str{"If-None-Match": resp.header.get("ETag")})
+	expect(t, same.status_code == 304, "matching ETag needs 304")
+	saved := do_http(t, app, "GET", path + "?download=1&token=" + file_token, "")
+	expect(t, strings.has_prefix(saved.header.get("Content-Disposition"), "attachment"), "download=1 needs an attachment")
+}
+
+fn test_client_ip_only_trusts_named_headers(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	seen := () str => {
+		app.log_writer.flush()
+		logs := app.list_logs(1, 0, "") catch {
+			return "?"
+		}
+		return logs[0].ip
+	}
+	h := map[str]str{"X-Forwarded-For": "6.6.6.6, 7.7.7.7"}
+	_ = do_http_hdr(t, app, "GET", "/api/v1/health", "", h)
+	expect(t, seen() != "6.6.6.6" && seen() != "7.7.7.7", "X-Forwarded-For counts without a trusted proxy")
+	s := app.get_settings()
+	s.trusted_proxy = TrustedProxy{headers: []str{"X-Forwarded-For"}}
+	if _, err := app.update_settings(s); err != nil {
+		fail_now(t, err.error())
+	}
+	_ = do_http_hdr(t, app, "GET", "/api/v1/health", "", h)
+	expect(t, seen() == "7.7.7.7", "expected the address that the proxy added, got " + seen())
+	expect(t, host_of_address("[::1]:80") == "::1" && host_of_address("1.2.3.4:80") == "1.2.3.4" && host_of_address("::1") == "::1", "host_of_address")
+}
+
+fn test_cursor_follows_any_sort(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{
+		name: "nums",
+		fields: []Field{{name: "n", kind: .int}, {name: "at", kind: .datetime}},
+		rules: Rules{list: rule(""), view: rule("")},
+	})
+	for _, row := range []str{
+		`{"n":3,"at":"2026-01-03T00:00:00Z"}`,
+		`{"n":1,"at":"2026-01-01T00:00:00.123456Z"}`,
+		`{}`,
+		`{"n":2,"at":"2026-01-02T00:00:00Z"}`,
+		`{"n":2}`,
+		`{"n":5,"at":"2026-01-01T00:00:00.123456Z"}`,
+		`{}`,
+	} {
+		_ = must_insert(t, app, "nums", row)
+	}
+	for _, sort := range []str{"", "n", "-n", "at", "-at", "n,-at", "-at,n", "id", "-id", "created_at", "-created_at"} {
+		whole := call(t, app, "", "GET", list_url("nums", map[str]str{"sort": sort}), "", 200)
+		want := field_values(whole, "id")
+		got := []str{}
+		cursor := ""
+		for range 10 {
+			page := call(t, app, "", "GET", list_url("nums", map[str]str{"sort": sort, "per_page": "2", "cursor": cursor}), "", 200)
+			got = append(got, field_values(page, "id"))
+			next, ok := page.obj["next_cursor"]
+			if !ok || next.kind != .string || next.s == "" {
+				break
+			}
+			cursor = next.s
+		}
+		expect(t, strings.join(got, ",") == want, "cursor pages with sort '" + sort + "' differ from the whole list")
+	}
+	first := call(t, app, "", "GET", list_url("nums", map[str]str{"sort": "n", "per_page": "2"}), "", 200)
+	_ = call(t, app, "", "GET", list_url("nums", map[str]str{"sort": "-n", "cursor": first.obj["next_cursor"].s}), "", 400)
+}
+
+fn test_schema_changes_reach_the_database(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "teams", fields: []Field{{name: "name", kind: .text}}, rules: open_rules()})
+	_ = must_create(t, app, Collection{
+		name: "items",
+		fields: []Field{
+			{name: "name", kind: .text},
+			{name: "plan", kind: .select, values: []str{"free", "pro"}},
+			{name: "tags", kind: .select, values: []str{"a", "b"}, max_select: 3},
+			{name: "team", kind: .relation, target: "teams"},
+			{name: "code", kind: .text, unique: true},
+		},
+		indexes: []IndexDef{{name: "by_name", columns: []str{"name"}}},
+		rules: open_rules(),
+	})
+	team := must_insert(t, app, "teams", `{"name":"core"}`)
+	one := must_insert(t, app, "items", `{"name":"x","plan":"pro","tags":["b","a"],"team":"` + team + `","code":"c1"}`)
+
+	change := (edit fn(*Collection) void) => {
+		cur := app.schemas.get("items")
+		next := *cur
+		next.fields = make([]Field, len(cur.fields))
+		copy(next.fields, cur.fields)
+		edit(&next)
+		if _, err := app.update_collection("items", next); err != nil {
+			fail_now(t, "update_collection: " + err.error() + describe_fields(err))
+		}
+	}
+	// New select value, unique on, unique off, relation gone.
+	change((c *Collection) void => {
+		c.fields[1].values = []str{"free", "pro", "team"}
+		c.fields[0].unique = true
+		c.fields[4].unique = false
+		c.fields = append(c.fields[:3], c.fields[4])
+	})
+	_ = must_insert(t, app, "items", `{"name":"y","plan":"team","code":"c1"}`)
+	_, dup := app.create_record("items", parse_obj(t, `{"name":"x"}`), admin_auth())
+	expect(t, dup != nil, "unique did not reach the database")
+	_, bad := app.create_record("items", parse_obj(t, `{"name":"z","plan":"nope"}`), admin_auth())
+	expect(t, bad != nil, "select values must still be checked")
+
+	// A renamed field keeps its values, its index and its constraints.
+	change((c *Collection) void => {
+		c.fields[0].name = "title"
+		c.fields[2].name = "labels"
+	})
+	rec := call(t, app, "", "GET", "/api/v1/c/items/" + one, "", 200)
+	expect(t, rec.obj["title"].s == "x", "renamed field lost its value")
+	expect(t, len(rec.obj["labels"].arr) == 2, "renamed multi-value field lost its values")
+	expect(t, app.schemas.get("items").indexes[0].columns[0] == "title", "index does not follow the rename")
+	_, dup = app.create_record("items", parse_obj(t, `{"title":"x"}`), admin_auth())
+	expect(t, dup != nil, "unique did not survive the rename")
+
+	// A required field with a default fills old records.
+	change((c *Collection) void => {
+		seven := json.number_val(7)
+		c.fields = append(c.fields, Field{name: "level", kind: .int, required: true, default_value: &seven})
+		c.fields[0].unique = false
+	})
+	rec = call(t, app, "", "GET", "/api/v1/c/items/" + one, "", 200)
+	expect(t, rec.obj["level"].num == 7, "old record has no default")
+	made := call(t, app, "", "POST", "/api/v1/c/items", `{"title":"x"}`, 201)
+	expect(t, made.obj["level"].num == 7, "new record has no default")
+
+	// Multi to single and back.
+	change((c *Collection) void => {
+		c.fields[2].max_select = 1
+	})
+	rec = call(t, app, "", "GET", "/api/v1/c/items/" + one, "", 200)
+	expect(t, rec.obj["labels"].s == "a", "single value of a list")
+	change((c *Collection) void => {
+		c.fields[2].max_select = 2
+	})
+	rec = call(t, app, "", "GET", "/api/v1/c/items/" + one, "", 200)
+	expect(t, len(rec.obj["labels"].arr) == 1, "list of a single value")
+}
+
+fn test_collection_rename_moves_everything(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "users", kind: .auth, fields: []Field{{name: "avatar", kind: .file}, {name: "langs", kind: .select, values: []str{"en", "de"}, max_select: 2}, {name: "boss", kind: .relation, target: "users"}}, rules: open_rules()})
+	_ = must_create(t, app, Collection{name: "posts", fields: []Field{{name: "author", kind: .relation, target: "users", on_delete: .cascade}}, rules: open_rules()})
+	uid := must_insert(t, app, "users", `{"email":"a@b.co","password":"password1234","avatar":"me.txt","langs":["de"]}`)
+	pid := must_insert(t, app, "posts", `{"author":"` + uid + `"}`)
+	app.storage.put("users/" + uid + "/me.txt", []u8("face")) catch err {
+		fail_now(t, err.error())
+	}
+	token := login(t, app, "users", "a@b.co", "password1234")
+	refresh := call(t, app, "", "POST", "/api/v1/auth/users/login", `{"email":"a@b.co","password":"password1234"}`, 200).obj["refresh_token"].s
+
+	next := *app.schemas.get("users")
+	next.name = "members"
+	if _, err := app.update_collection("users", next); err != nil {
+		fail_now(t, "rename: " + err.error() + describe_fields(err))
+	}
+	_ = call(t, app, "", "GET", "/api/v1/c/users/" + uid, "", 404)
+	rec := call(t, app, "", "GET", "/api/v1/c/members/" + uid, "", 200)
+	expect(t, len(rec.obj["langs"].arr) == 1, "multi-value field did not move")
+	expect(t, app.schemas.get("posts").find_field("author").target == "members", "relation does not follow the rename")
+	expect(t, app.schemas.get("members").find_field("boss").target == "members", "relation to itself does not follow the rename")
+	expanded := call(t, app, "", "GET", "/api/v1/c/posts/" + pid + "?expand=author", "", 200)
+	expect(t, expanded.obj["expand"].obj["author"].obj["id"].s == uid, "expand after rename")
+	file := do_http(t, app, "GET", "/api/v1/files/members/" + uid + "/me.txt", "")
+	expect(t, file.body.string() == "face", "files are gone after the rename")
+	_ = call(t, app, "", "POST", "/api/v1/auth/refresh", `{"refresh_token":"` + refresh + `"}`, 200)
+	// The old access token names the old collection, and a new one takes its place on refresh.
+	_ = call(t, app, token, "GET", "/api/v1/auth/me", "", 401)
+
+	// A new collection with the old name does not share its files.
+	_ = must_create(t, app, Collection{name: "users", fields: []Field{{name: "f", kind: .file}}, rules: open_rules()})
+	app.delete_collection("users") catch err {
+		fail_now(t, err.error())
+	}
+	file = do_http(t, app, "GET", "/api/v1/files/members/" + uid + "/me.txt", "")
+	expect(t, file.body.string() == "face", "deleting a namesake deleted the files")
+
+	expect(t, app.delete_collection("members") != nil, "a collection that others refer to must stay")
+	app.delete_record("members", uid, admin_auth()) catch err {
+		fail_now(t, err.error())
+	}
+	_ = call(t, app, "", "GET", "/api/v1/c/posts/" + pid, "", 404)
+}
+
+fn test_rules_must_make_sense(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_, err := app.create_collection(Collection{name: "a", fields: []Field{{name: "x", kind: .int}}, rules: Rules{list: rule("nope = 1")}})
+	expect(t, err != nil, "a rule with an unknown field was saved")
+	_, err = app.create_collection(Collection{name: "a", rules: Rules{list: rule("((")}})
+	expect(t, err != nil, "a rule that does not parse was saved")
+	expect(t, app.schemas.get("a") == nil, "a refused collection exists")
+}

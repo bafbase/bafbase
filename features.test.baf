@@ -190,7 +190,7 @@ fn test_oauth2_pkce_flow(t *testing.T) void {
 				}
 				w.header().set("Content-Type", "application/json")
 				w.write_header(200)
-				_, _ = w.write([]u8(`{"sub":"idp-user-42","email":"oauth@baf.dev","name":"OAuth Ada"}`))
+				_, _ = w.write([]u8(`{"sub":"idp-user-42","email":"oauth@baf.dev","email_verified":true,"name":"OAuth Ada"}`))
 				return
 			}
 			w.write_header(404)

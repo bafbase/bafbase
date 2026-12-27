@@ -1,0 +1,518 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Migrations change collections in steps that are the same on every machine. Each is a JSON file in
+// the migrations folder, or a pair of functions added with App.migration. They run in the order of
+// their names, each in its own transaction, and the _migrations table says which have run.
+
+pub type MigrationFn = fn(*SchemaTx) error
+
+type AppMigration struct {
+	name str
+	up   MigrationFn
+	down MigrationFn
+}
+
+// MigrationOp is one step of a migration file. op says which, and the other fields are its input:
+//   create_collection, save_collection   definition
+//   import_collections                   definitions
+//   delete_collection                    collection
+//   rename_collection                    collection, to
+//   put_field                            collection, field; name if it is renamed too; using, a
+//                                        SQL expression that converts the old values
+//   remove_field                         collection, name
+//   rename_field                         collection, name, to
+//   set_rules                            collection, rules
+//   sql                                  sql, a single statement
+pub type MigrationOp struct {
+	pub op str
+	@json.omit_empty()
+	pub collection str
+	@json.omit_empty()
+	pub name str
+	@json.omit_empty()
+	pub to str
+	@json.omit_empty()
+	pub definition *Collection
+	@json.omit_empty()
+	pub definitions []Collection
+	@json.omit_empty()
+	pub field *Field
+	@json.omit_empty()
+	pub using str
+	@json.omit_empty()
+	pub rules *Rules
+	@json.omit_empty()
+	pub sql str
+}
+
+pub type MigrationFile struct {
+	pub up   []MigrationOp
+	pub down []MigrationOp
+}
+
+pub type MigrationStatus struct {
+	pub name    str
+	pub applied bool
+	@json.omit_empty()
+	pub applied_at str
+	// Whether it has run here, but its file is gone.
+	@json.omit_empty()
+	pub missing bool
+}
+
+fn (st *SchemaTx) run_op(op MigrationOp) error {
+	switch op.op {
+	case "create_collection":
+		if op.definition == nil {
+			return bad_request("invalid_migration", "create_collection needs a definition")
+		}
+		_ = try st.create_collection(*op.definition)
+		return nil
+	case "save_collection":
+		if op.definition == nil {
+			return bad_request("invalid_migration", "save_collection needs a definition")
+		}
+		return st.save_collection(*op.definition)
+	case "import_collections":
+		return st.save_all(op.definitions)
+	case "delete_collection":
+		return st.delete_collection(op.collection)
+	case "rename_collection":
+		return st.rename_collection(op.collection, op.to)
+	case "put_field":
+		if op.field == nil {
+			return bad_request("invalid_migration", "put_field needs a field")
+		}
+		name := op.name
+		if name == "" {
+			name = op.field.name
+		}
+		return st.put_field_using(op.collection, name, *op.field, op.using)
+	case "remove_field":
+		return st.remove_field(op.collection, op.name)
+	case "rename_field":
+		return st.rename_field(op.collection, op.name, op.to)
+	case "set_rules":
+		if op.rules == nil {
+			return bad_request("invalid_migration", "set_rules needs rules")
+		}
+		return st.set_rules(op.collection, *op.rules)
+	case "sql":
+		return st.exec(op.sql)
+	default:
+		return bad_request("invalid_migration", "unknown op '" + op.op + "'")
+	}
+}
+
+// Saves collections that can refer to each other, in an order that works.
+fn (st *SchemaTx) save_all(defs []Collection) error {
+	pending := defs
+	for len(pending) > 0 {
+		later := []Collection{}
+		for _, d := range pending {
+			ready := true
+			for _, f := range d.fields {
+				if f.kind == .relation && f.target != d.name && st.get(f.target) == nil {
+					ready = false
+				}
+			}
+			if d.kind == .view {
+				for _, word := range query_words(d.view_query) {
+					for _, other := range pending {
+						if other.name == word && st.get(word) == nil {
+							ready = false
+						}
+					}
+				}
+			}
+			if ready {
+				st.save_collection(d) catch err {
+					return in_context("collection '" + d.name + "'", err)
+				}
+			} else {
+				later = append(later, d)
+			}
+		}
+		if len(later) == len(pending) {
+			// Nothing can go first, so let the usual checks say why.
+			return in_context("collection '" + later[0].name + "'", st.save_collection(later[0]))
+		}
+		pending = later
+	}
+	return nil
+}
+
+fn error_text(err error) str {
+	api_err := as_api_error(translate_db_error(err))
+	out := api_err.message
+	for k, v := range api_err.fields {
+		out += "; " + k + ": " + v
+	}
+	return out
+}
+
+fn in_context(what str, err error) error {
+	if err == nil {
+		return nil
+	}
+	api_err := as_api_error(translate_db_error(err))
+	return &ApiError{status: api_err.status, code: api_err.code, message: what + ": " + error_text(err)}
+}
+
+// Adds a migration written in Baf. Call it before serve. Names sort like those of files, so start
+// them with a Unix time: "1790000000_split_names". down can be nil.
+pub fn (a *App) migration(name str, up MigrationFn, down MigrationFn) void {
+	a.migrations = append(a.migrations, AppMigration{name: name, up: up, down: down})
+}
+
+fn load_migration_file(path str) (MigrationFile, error) {
+	data := try os.read_file(path)
+	var file MigrationFile
+	json.unmarshal(data, &file) catch err {
+		return MigrationFile{}, bad_request("invalid_migration", filepath.base(path) + ": " + err.error())
+	}
+	return file, nil
+}
+
+fn run_ops(ops []MigrationOp) MigrationFn {
+	return (st *SchemaTx) error => {
+		for i, op := range ops {
+			st.run_op(op) catch err {
+				return in_context("step " + strconv.itoa(i + 1) + " (" + op.op + ")", err)
+			}
+		}
+		return nil
+	}
+}
+
+fn (a *App) all_migrations() ([]AppMigration, error) {
+	out := []AppMigration{}
+	names := map[str]bool{}
+	for _, m := range a.migrations {
+		if names[m.name] {
+			return nil, bad_request("invalid_migration", "two migrations are named " + m.name)
+		}
+		names[m.name] = true
+		out = append(out, m)
+	}
+	if dir := a.options.migrations_dir; dir != "" {
+		if entries, err := os.read_dir(dir); err == nil {
+			for _, e := range entries {
+				if e.is_dir || !strings.has_suffix(e.name, ".json") {
+					continue
+				}
+				name := strings.trim_suffix(e.name, ".json")
+				if names[name] {
+					return nil, bad_request("invalid_migration", "two migrations are named " + name)
+				}
+				names[name] = true
+				file := try load_migration_file(filepath.join(dir, e.name))
+				m := AppMigration{name: name, up: run_ops(file.up)}
+				if len(file.down) > 0 {
+					m.down = run_ops(file.down)
+				}
+				out = append(out, m)
+			}
+		}
+	}
+	slices.sort_func(out, (x AppMigration, y AppMigration) i64 => strings.compare(x.name, y.name))
+	return out, nil
+}
+
+type AppliedMigration struct {
+	name str
+	at   str
+}
+
+// In the order in which they ran.
+fn (a *App) applied_migrations() ([]AppliedMigration, error) {
+	out := []AppliedMigration{}
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT name, applied_at FROM _migrations ORDER BY seq") {
+			at := try row.get<time.Time>("applied_at")
+			out = append(out, AppliedMigration{name: try row.get<str>("name"), at: time.format_rfc3339(at)})
+		}
+		return nil
+	})
+	return out, translate_db_error(err)
+}
+
+fn mark_applied(tx *emsql.Tx, name str) error {
+	_ = try tx.exec("INSERT INTO _migrations (name, seq, applied_at) SELECT $1, COALESCE(MAX(seq), 0) + 1, $2 FROM _migrations", name, time.now())
+	return nil
+}
+
+// Runs the migrations that have not run yet, and returns their names. If one fails, it leaves no
+// trace, those before it stay, and those after it do not run.
+pub fn (a *App) migrate_up() ([]str, error) {
+	done := map[str]bool{}
+	for _, m := range try a.applied_migrations() {
+		done[m.name] = true
+	}
+	ran := []str{}
+	for _, m := range try a.all_migrations() {
+		if done[m.name] {
+			continue
+		}
+		err := a.change_schema(true, st => {
+			try m.up(st)
+			for name := range st.touched {
+				if col := st.get(name); col != nil {
+					st.check_rules(col) catch err {
+						return in_context("collection '" + name + "'", err)
+					}
+				}
+			}
+			return mark_applied(st.tx, m.name)
+		})
+		if err != nil {
+			return ran, in_context("migration " + m.name, err)
+		}
+		ran = append(ran, m.name)
+	}
+	return ran, nil
+}
+
+// Undoes the last count migrations, and returns their names.
+pub fn (a *App) migrate_down(count i64) ([]str, error) {
+	known := map[str]AppMigration{}
+	for _, m := range try a.all_migrations() {
+		known[m.name] = m
+	}
+	applied := try a.applied_migrations()
+	undone := []str{}
+	for i := len(applied) - 1; i >= 0 && len(undone) < count; i-- {
+		name := applied[i].name
+		m, ok := known[name]
+		if !ok {
+			return undone, bad_request("missing_migration", "migration " + name + " has run, but its file is gone")
+		}
+		if m.down == nil {
+			return undone, bad_request("irreversible_migration", "migration " + name + " has no down steps")
+		}
+		err := a.change_schema(true, st => {
+			try m.down(st)
+			_ = try st.tx.exec("DELETE FROM _migrations WHERE name = $1", name)
+			return nil
+		})
+		if err != nil {
+			return undone, in_context("migration " + name, err)
+		}
+		undone = append(undone, name)
+	}
+	return undone, nil
+}
+
+pub fn (a *App) migration_status() ([]MigrationStatus, error) {
+	applied := map[str]str{}
+	for _, m := range try a.applied_migrations() {
+		applied[m.name] = m.at
+	}
+	out := []MigrationStatus{}
+	for _, m := range try a.all_migrations() {
+		at, ok := applied[m.name]
+		out = append(out, MigrationStatus{name: m.name, applied: ok, applied_at: at})
+		delete(applied, m.name)
+	}
+	for name, at := range applied {
+		out = append(out, MigrationStatus{name: name, applied: true, applied_at: at, missing: true})
+	}
+	slices.sort_func(out, (x MigrationStatus, y MigrationStatus) i64 => strings.compare(x.name, y.name))
+	return out, nil
+}
+
+// Forgets migrations whose files are gone, for example after joining several into one.
+pub fn (a *App) sync_migration_history() ([]str, error) {
+	forgotten := []str{}
+	for _, m := range try a.migration_status() {
+		if m.missing {
+			forgotten = append(forgotten, m.name)
+		}
+	}
+	err := a.db.write(tx => {
+		for _, name := range forgotten {
+			_ = try tx.exec("DELETE FROM _migrations WHERE name = $1", name)
+		}
+		return nil
+	})
+	return forgotten, translate_db_error(err)
+}
+
+fn migration_slug(label str) str {
+	var b strings.Builder
+	for i := 0; i < len(label) && b.len() < 60; i++ {
+		c := strings.to_lower(label)[i]
+		if (c >= 'a' && c <= 'z') || is_digit(c) {
+			b.write_byte(c)
+		} else if b.len() > 0 {
+			b.write_byte('_')
+		}
+	}
+	return strings.trim_right(b.string(), "_")
+}
+
+fn write_migration_file(dir str, label str, file MigrationFile) (str, error) {
+	slug := migration_slug(label)
+	if slug == "" {
+		return "", bad_request("invalid_migration", "a migration needs a name of letters and digits")
+	}
+	try os.mkdir_all(dir, 0x1ed)
+	data := indent_json(try json.marshal(&file))
+	// Two changes in one second still need names in order.
+	at := time.now().unix()
+	last := ""
+	for _, e := range try os.read_dir(dir) {
+		if e.name > last && strings.has_suffix(e.name, ".json") {
+			last = e.name
+		}
+	}
+	last_at, _, _ := strings.cut(last, "_")
+	if n, err := strconv.atoi(last_at); err == nil && n >= at && n < at + 86400 {
+		at = n + 1
+	}
+	name := strconv.itoa(at) + "_" + slug
+	try os.write_file(filepath.join(dir, name + ".json"), append(data, '\n'), 0x1a4)
+	return name, nil
+}
+
+// Writes a migration file without steps, and returns its path.
+pub fn (a *App) create_migration(label str) (str, error) {
+	if a.options.migrations_dir == "" {
+		return "", bad_request("no_migrations_dir", "no migrations folder is set")
+	}
+	name := try write_migration_file(a.options.migrations_dir, label, MigrationFile{up: []MigrationOp{}, down: []MigrationOp{}})
+	return filepath.join(a.options.migrations_dir, name + ".json"), nil
+}
+
+// Writes a migration that makes the collections as they are now, and returns its path. It counts as
+// applied here.
+pub fn (a *App) snapshot_migration() (str, error) {
+	if a.options.migrations_dir == "" {
+		return "", bad_request("no_migrations_dir", "no migrations folder is set")
+	}
+	defs := []Collection{}
+	for _, c := range a.list_collections() {
+		defs = append(defs, *for_migration(c))
+	}
+	name := try write_migration_file(a.options.migrations_dir, "collections snapshot", MigrationFile{
+		up: []MigrationOp{{op: "import_collections", definitions: defs}},
+		down: []MigrationOp{},
+	})
+	try translate_db_error(a.db.write(tx => mark_applied(tx, name)))
+	return filepath.join(a.options.migrations_dir, name + ".json"), nil
+}
+
+// A copy without what differs between databases.
+fn for_migration(c *Collection) *Collection {
+	out := *c
+	out.revision = 0
+	out.created_at = ""
+	out.updated_at = ""
+	return &out
+}
+
+// Changes made with the admin API become migration files if the migrations folder exists, so that
+// they can be repeated on other machines.
+fn (a *App) automigrates() bool {
+	dir := a.options.migrations_dir
+	if dir == "" || a.options.disable_automigrate {
+		return false
+	}
+	info, err := os.stat(dir)
+	return err == nil && info.is_dir
+}
+
+// Like change_schema, for a change to one collection by an admin.
+fn (a *App) change_as_admin(verb str, name str, f fn(*SchemaTx) (*Collection, error)) error {
+	path := ""
+	err := a.change_schema(false, st => {
+		before := st.get(name)
+		after := try f(st)
+		if after != nil {
+			try st.check_rules(after)
+		}
+		if !a.automigrates() {
+			return nil
+		}
+		save := (c *Collection) MigrationOp => MigrationOp{op: "save_collection", definition: for_migration(c)}
+		file := MigrationFile{}
+		if before == nil {
+			file.up = []MigrationOp{save(after)}
+			file.down = []MigrationOp{{op: "delete_collection", collection: after.name}}
+		} else if after == nil {
+			file.up = []MigrationOp{{op: "delete_collection", collection: before.name}}
+			file.down = []MigrationOp{save(before)}
+		} else {
+			file.up = []MigrationOp{save(after)}
+			file.down = []MigrationOp{save(before)}
+		}
+		written := try write_migration_file(a.options.migrations_dir, verb + " " + name, file)
+		path = filepath.join(a.options.migrations_dir, written + ".json")
+		return mark_applied(st.tx, written)
+	})
+	if err != nil && path != "" {
+		_ = os.remove(path)
+	}
+	return err
+}
+
+// Puts compact JSON on several lines, so that migrations are easy to read and to compare.
+fn indent_json(data []u8) []u8 {
+	out := make([]u8, 0, len(data) * 2)
+	depth := 0
+	in_string := false
+	newline := () => {
+		out = append(out, '\n')
+		for range depth {
+			out = append(out, ' ', ' ')
+		}
+	}
+	for i := 0; i < len(data); i++ {
+		c := data[i]
+		if in_string {
+			out = append(out, c)
+			if c == '\\' {
+				i++
+				out = append(out, data[i])
+			} else if c == '"' {
+				in_string = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			in_string = true
+			out = append(out, c)
+		case '{', '[':
+			out = append(out, c)
+			if data[i + 1] == '}' || data[i + 1] == ']' {
+				i++
+				out = append(out, data[i])
+			} else {
+				depth++
+				newline()
+			}
+		case '}', ']':
+			depth--
+			newline()
+			out = append(out, c)
+		case ',':
+			out = append(out, c)
+			newline()
+		case ':':
+			out = append(out, c, ' ')
+		default:
+			out = append(out, c)
+		}
+	}
+	return out
+}

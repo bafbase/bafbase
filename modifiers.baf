@@ -1,0 +1,158 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"strings"
+)
+
+// Changes that depend on the old value, as in PocketBase: "views+": 1 adds to a number, "tags+",
+// "+tags" and "tags-" append to, prepend to and remove from a multi-value field.
+
+type Modifier struct {
+	field str
+	op    str // "+", "-", or "<" to prepend
+}
+
+fn parse_modifier(key str) (Modifier, bool) {
+	if len(key) < 2 {
+		return Modifier{}, false
+	}
+	if key[0] == '+' {
+		return Modifier{field: key[1:], op: "<"}, true
+	}
+	last := key[len(key) - 1]
+	if last == '+' {
+		return Modifier{field: key[:len(key) - 1], op: "+"}, true
+	}
+	if last == '-' {
+		return Modifier{field: key[:len(key) - 1], op: "-"}, true
+	}
+	return Modifier{}, false
+}
+
+fn has_modifiers(input map[str]json.Value) bool {
+	for key := range input {
+		if _, ok := parse_modifier(key); ok {
+			return true
+		}
+	}
+	return false
+}
+
+fn string_items(v json.Value) ([]json.Value, bool) {
+	switch v.kind {
+	case .array:
+		for _, item := range v.arr {
+			if item.kind != .string {
+				return nil, false
+			}
+		}
+		return v.arr, true
+	case .string:
+		if v.s == "" {
+			return []json.Value{}, true
+		}
+		return []json.Value{v}, true
+	case .null:
+		return []json.Value{}, true
+	default:
+		return nil, false
+	}
+}
+
+fn without_items(items []json.Value, remove []json.Value) []json.Value {
+	out := []json.Value{}
+	for _, item := range items {
+		found := false
+		for _, r := range remove {
+			if r.s == item.s {
+				found = true
+			}
+		}
+		if !found {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// Returns a copy of input with plain values in place of modifiers. before is nil for new records.
+fn resolve_modifiers(col *Collection, input map[str]json.Value, before Record) (map[str]json.Value, error) {
+	out := make(map[str]json.Value, len(input))
+	for k, v := range input {
+		if _, ok := parse_modifier(k); !ok {
+			out[k] = v
+		}
+	}
+	errs := map[str]str{}
+	// "+tags" goes last, and the others in a fixed order, so that the result does not depend on
+	// the order of the map.
+	for _, op := range []str{"-", "+", "<"} {
+		for k, v := range input {
+			m, ok := parse_modifier(k)
+			if !ok || m.op != op {
+				continue
+			}
+			f := col.find_field(m.field)
+			if f == nil {
+				errs[k] = "unknown field"
+				continue
+			}
+			current := out[m.field] or (before[m.field] or json.null_val())
+			if (f.kind == .int || f.kind == .float) && op != "<" {
+				if v.kind != .number {
+					errs[k] = "must be a number"
+					continue
+				}
+				old := 0.0
+				if current.kind == .number {
+					old = current.num
+				}
+				if op == "-" {
+					out[m.field] = json.number_val(old - v.num)
+				} else {
+					out[m.field] = json.number_val(old + v.num)
+				}
+				continue
+			}
+			if f.kind != .select && f.kind != .relation && f.kind != .file {
+				errs[k] = "this field type has no modifiers"
+				continue
+			}
+			items, is_list := string_items(v)
+			if !is_list {
+				errs[k] = "must be a string or an array of strings"
+				continue
+			}
+			old_items, _ := string_items(current)
+			next := without_items(old_items, items)
+			if op == "+" {
+				next = append(next, ...items)
+			} else if op == "<" {
+				next = append(append([]json.Value{}, ...items), ...next)
+			}
+			if f.is_multi() {
+				out[m.field] = json.array_val(next)
+			} else if len(next) == 0 {
+				out[m.field] = json.null_val()
+			} else {
+				out[m.field] = next[len(next) - 1]
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return nil, validation_error("record validation failed", errs)
+	}
+	return out, nil
+}
+
+// Reads a record with its hidden and multi-value fields, or returns nil if there is none.
+fn load_full_record(tx *emsql.Tx, col *Collection, id str) (Record, error) {
+	var rec Record
+	try for row := range tx.query("SELECT " + strings.join(select_columns_for_collection(col), ", ") + " FROM " + col.source_sql() + " t0 WHERE t0.id = $1", id) {
+		rec = row_to_record(col, row, admin_auth())
+	}
+	if rec != nil && has_multi_fields(col) {
+		try hydrate_multi_fields(tx, col, []Record{rec}, admin_auth())
+	}
+	return rec, nil
+}

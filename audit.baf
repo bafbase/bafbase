@@ -8,7 +8,7 @@ import (
 )
 
 // The audit log says who changed what, and who signed in. It is in logs.emsql, and has the names
-// of changed fields, but not their values.
+// of changed fields, but not their values. It is off until the settings turn it on.
 
 pub type AuditSettings struct {
 	pub enabled       bool
@@ -55,7 +55,7 @@ pub type AuditFilter struct {
 }
 
 fn default_audit_settings() AuditSettings {
-	return AuditSettings{enabled: true, record_events: "admin", auth_events: true, retention_days: 90}
+	return AuditSettings{record_events: "admin", auth_events: true, retention_days: 90}
 }
 
 fn check_audit_settings(s AuditSettings) error {
@@ -81,7 +81,7 @@ fn actor_type_of(auth AuthContext) str {
 	return "guest"
 }
 
-// Adds an entry on behalf of someone.
+// Adds an entry on behalf of someone, if the audit log is on.
 pub fn (a *App) audit(auth AuthContext, entry AuditLog) void {
 	if a.settings.get_audit().enabled {
 		a.queue_audit(auth, entry)

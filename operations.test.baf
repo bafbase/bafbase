@@ -25,6 +25,10 @@ fn test_audit_log(t *testing.T) void {
 	app := must_open(t)
 	defer app.close()
 	admin := setup_test_admin_token(t, app)
+	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"early"}`, 201)
+	_ = call(t, app, admin, "POST", "/api/v1/c/early", `{}`, 201)
+	expect(t, audit_actions(t, app, AuditFilter{}) == "", "the audit log is off by default")
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"enabled":true}}`, 200)
 	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"users","kind":"auth","rules":{"list":"","view":"","create":"","update":"id = @auth.id"}}`, 201)
 	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"bad name"}`, 422)
 	made := call(t, app, admin, "POST", "/api/v1/c/users", `{"email":"a@b.co","password":"password1234"}`, 201)
@@ -33,10 +37,11 @@ fn test_audit_log(t *testing.T) void {
 	user := login(t, app, "users", "a@b.co", "password1234")
 	_ = call(t, app, user, "PATCH", "/api/v1/c/users/" + id, `{"password":"password5678","old_password":"password1234"}`, 200)
 	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"app_name":"Audited"}`, 200)
+	_ = call(t, app, "", "POST", "/api/v1/admin/login", `{"email":"admin@example.com","password":"supersecretpassword"}`, 200)
 
 	got := audit_actions(t, app, AuditFilter{})
 	for _, want := range []str{
-		"admin auth.setup",
+		"admin auth.login admin@example.com",
 		"admin collections.create users",
 		"admin record.create " + id,
 		"guest auth.login_failed a@b.co",
@@ -45,7 +50,7 @@ fn test_audit_log(t *testing.T) void {
 	} {
 		expect(t, strings.contains(got, want), "no entry '" + want + "' in:\n" + got)
 	}
-	expect(t, !strings.contains(got, "record record.update"), "changes by users are off by default")
+	expect(t, !strings.contains(got, "record record.update"), "changes by users need record_events all")
 	expect(t, !strings.contains(got, "bad name"), "refused changes are no changes")
 
 	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"record_events":"all"}}`, 200)

@@ -13,6 +13,8 @@
 7. **Transactional batch create** (20 rows in one atomic batch/bulk request)
 8. **Seed time**, **process RSS (MB)**, & **binary size (MB)**
 
+All servers run with their default logging, which is one entry per request. The audit log of `bafbase` is off by default, and stays off here because the other two have no equivalent.
+
 ## Running
 
 Build an optimized stripped `bafbase` binary first:

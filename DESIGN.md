@@ -123,7 +123,7 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 - **Library hooks, Cron & Webhooks**:
   - Baf library hooks (`on_before_create`, `on_after_create`, `on_before_update`, `on_after_update`, `on_before_delete`, `on_after_delete`) + custom `std/net/http` routes on `app.router()`.
   - Cron scheduler (`std/task` + `std/time`) and outbound HMAC-signed HTTP webhooks with retries, a delivery log and manual redelivery.
-- **Audit log**: Who changed what and who signed in, with field names but no values. Configurable in the settings.
+- **Audit log**: Who changed what and who signed in, with field names but no values. Off by default, configurable in the settings.
 
 ---
 

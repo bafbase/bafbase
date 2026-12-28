@@ -6,39 +6,41 @@ summary = "3-way head-to-head throughput, latency, memory, and binary size compa
 
 ## Methodology
 
-[`bench/compare.py`](https://github.com/bafbase/bafbase/blob/master/bench/compare.py) benchmarks **BafBase** (`baf 0.0.26 --optimized --strip`, pure Baf + `emsql v0.0.11`), **PocketBase `0.40.6`** (Go + `modernc.org/sqlite`), and **TrailBase `v0.38.0`** (Rust + Axum + C SQLite 3.55.0) side by side on the same Linux machine using:
+[`bench/compare.py`](https://github.com/bafbase/bafbase/blob/master/bench/compare.py) benchmarks **BafBase** (`baf 0.0.37 --optimized --strip`, pure Baf + `emsql v0.0.11`), **PocketBase `0.40.6`** (Go + `modernc.org/sqlite`), and **TrailBase `v0.38.0`** (Rust + Axum + C SQLite 3.55.0) side by side on the same Linux machine using:
 
 - Identical schema (`authors` auth users + `posts` with indexes, foreign key cascade, and row-level read rule `published = true || author = @auth.id`)
 - Identical seed data (20 authors, 2,000 posts; seed timing measures only the 2,000 post inserts, excluding password hashing)
 - Identical list semantics across all three servers, including paginated `COUNT(*)` totals (`count=true` on TrailBase)
 - Persistent HTTP/1.1 keep-alive connections across 8 concurrent reader threads and 1 durable writer thread (3 seconds per workload, `/tmp`)
+- Default logging: each server writes one request log entry per request. BafBase's optional [audit log](../library-and-deploy/#audit-log) is off, as it is by default, since the other two have no equivalent
+
+The numbers are medians of three rounds. No server had HTTP errors.
 
 ## 3-Way Head-to-Head Results
 
 | Workload | BafBase req/s | BafBase p99 | PocketBase req/s | PocketBase p99 | TrailBase req/s | TrailBase p99 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Point read by ID (8w) | **18,762.0** | **1.81 ms** | 12,672.2 | 2.09 ms | 15,834.1 | 1.96 ms |
-| Filtered + sorted list (8w) | **13,259.6** | 2.54 ms | 6,590.6 | 2.23 ms | 12,174.0 | **1.49 ms** |
-| List + relation expand (8w) | **11,963.8** | 1.68 ms | 4,423.8 | 2.99 ms | 9,018.4 | **1.52 ms** |
-| Auth rule list (8w) | **7,826.0** | **1.98 ms** | 1,786.4 | 6.50 ms | 4,351.7 | 2.67 ms |
-| Create record (1w) | **13,319.3** | 0.19 ms | 4,158.4 | 0.62 ms | 10,215.3 | **0.17 ms** |
-| Update record (1w) | **13,362.9** | 0.20 ms | 3,193.9 | 0.76 ms | 11,647.4 | **0.14 ms** |
-| Batch create 20 rows (1w) | **2,727.5** | 0.78 ms | 385.6 | 3.51 ms | 1,955.0\* | **0.72 ms** |
+| Point read by ID (8w) | **19,040.7** | **1.83 ms** | 13,004.4 | 2.06 ms | 16,030.8 | 1.91 ms |
+| Filtered + sorted list (8w) | **13,297.7** | 2.44 ms | 6,727.2 | 2.17 ms | 11,992.5 | **1.42 ms** |
+| List + relation expand (8w) | **12,153.2** | 1.58 ms | 4,513.1 | 2.87 ms | 9,905.9 | **1.54 ms** |
+| Auth rule list (8w) | **7,552.2** | **1.92 ms** | 1,815.7 | 6.25 ms | 4,391.6 | 2.59 ms |
+| Create record (1w) | **12,816.6** | 0.18 ms | 4,182.7 | 0.62 ms | 10,783.8 | **0.15 ms** |
+| Update record (1w) | **13,097.4** | 0.18 ms | 3,273.7 | 0.73 ms | 11,428.1 | **0.14 ms** |
+| Batch create 20 rows (1w) | **2,434.5** | **0.80 ms** | 385.5 | 3.63 ms | 1,632.1 | 0.84 ms |
 
 ### Footprint & Bulk Seeding
 
 | Metric | BafBase | PocketBase 0.40.6 | TrailBase v0.38.0 |
 | --- | ---: | ---: | ---: |
-| Seed 2,000 posts | **28.3 ms** | 212.2 ms *(7.50×)* | 56.7 ms *(2.00×)* |
-| Process RSS at end | 128.1 MB | 120.1 MB | **119.2 MB** |
-| Binary size | **4.1 MB** | 32.0 MB *(7.8×)* | 82.0 MB *(20.0×)* |
-
-*\* In this run TrailBase logged HTTP errors on `Batch create 20 rows (1w)`; BafBase and PocketBase had 0 errors across all workloads.*
+| Seed 2,000 posts | **33.6 ms** | 212.2 ms *(6.32×)* | 56.3 ms *(1.68×)* |
+| Process RSS at end | 131.8 MB | **120.0 MB** | 125.0 MB |
+| Binary size | **5.0 MB** | 32.0 MB *(6.4×)* | 82.0 MB *(16.3×)* |
 
 ### Takeaways
 
-- **vs PocketBase:** BafBase is **1.48×–7.07× faster** across every workload, **7.50× faster** at bulk seeding, and ships a **7.8× smaller binary**.
-- **vs TrailBase (Rust + C SQLite):** BafBase wins **all 7 of 7 workloads (1.09×–1.80×)** — **point reads (1.18×)**, **filtered + sorted lists (1.09×)**, **list + relation expand (1.33×)**, **auth-rule lists (1.80×)**, **single-row creates (1.30×)**, **single-row updates (1.15×)**, and **20-row transactional batches (~1.40×, 0 errors)** — plus **2.00× faster bulk seeding** and a **20.0× smaller binary** (4.1 MB vs 82.0 MB).
+- **vs PocketBase:** BafBase has **1.46×–6.32× the throughput** across every workload, seeds **6.32× faster**, and ships a **6.4× smaller binary**.
+- **vs TrailBase (Rust + C SQLite):** BafBase has the higher throughput on **all 7 workloads (1.11×–1.72×)**: point reads (1.19×), filtered + sorted lists (1.11×), list + relation expand (1.23×), auth-rule lists (1.72×), single-row creates (1.19×), single-row updates (1.15×) and 20-row transactional batches (1.49×). It seeds 1.68× faster and has a 16.3× smaller binary. TrailBase has the lower p99 latency on 4 of the 7.
+- **Memory** is about the same for all three, with BafBase using the most.
 
 ## Reproduce Locally
 

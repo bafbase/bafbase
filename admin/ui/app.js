@@ -172,6 +172,7 @@ async function loadAudit(more = false) {
   if (more && state.audit.length) qs.set('before', state.audit[state.audit.length - 1].id);
   const page = (await api('/admin/audit-logs?' + qs)) || [];
   state.audit = more ? state.audit.concat(page) : page;
+  if (!more) await loadSettings();
 }
 async function loadSessions() { state.sessions = (await api('/admin/sessions')) || []; }
 async function loadApiKeys() { state.apiKeys = (await api('/admin/api-keys')) || []; }
@@ -414,6 +415,8 @@ function renderLogsView() {
 }
 
 function renderAuditView() {
+  const isOn = !!state.settings?.audit?.enabled;
+  const empty = isOn ? 'Nothing here. What is logged is up to the settings.' : 'The audit log is off. Turn it on in the settings.';
   const rows = state.audit.map(e => `
     <tr>
       <td class="mono">${esc(e.created_at)}</td>
@@ -430,6 +433,7 @@ function renderAuditView() {
       <button class="btn" id="btn-refresh-audit">Refresh</button>
     </div>
     <div class="content">
+      ${state.audit.length && !isOn ? '<p>The audit log is off, so these are only older entries.</p>' : ''}
       <form class="toolbar" id="audit-form">
         <input type="text" id="audit-action" placeholder="Action e.g. record, record.delete, collections or auth.login_failed" value="${esc(state.auditAction)}">
         <button type="submit" class="btn">Apply</button>
@@ -437,7 +441,7 @@ function renderAuditView() {
       <div class="table-wrap">
         <table>
           <thead><tr><th>Time</th><th>Action</th><th>Who</th><th>Target</th><th>Fields / Error</th><th>IP</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="6" class="empty">Nothing here. What is logged is up to the settings.</td></tr>'}</tbody>
+          <tbody>${rows || '<tr><td colspan="6" class="empty">' + empty + '</td></tr>'}</tbody>
         </table>
       </div>
       ${state.audit.length && state.audit.length % 100 === 0 ? '<div style="text-align:center;margin-top:12px;"><button class="btn sm" id="btn-more-audit">Load older</button></div>' : ''}

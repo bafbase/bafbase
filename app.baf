@@ -69,7 +69,7 @@ pub type App struct {
 	pub log_writer      *LogWriter
 	pub setup_token     str
 	// Whether this process does TLS itself.
-	uses_tls            bool
+	pub uses_tls        bool
 }
 
 const max_password_hashes i64 = 4
@@ -308,9 +308,17 @@ pub fn (a *App) serve(addr str) error {
 // Runs HTTP server + background workers and gracefully shuts down on SIGINT/SIGTERM:
 // drains active HTTP handlers, closes WebSockets, cancels background tasks, and checkpoints DBs.
 pub fn (a *App) serve_graceful(addr str) error {
+	return a.serve_graceful_handler(addr, a.handler())
+}
+
+// Like serve_graceful, but serves a custom http.Handler (such as host-routing or middleware wrapping app.handler()).
+pub fn (a *App) serve_graceful_handler(addr str, handler http.Handler) error {
+	if handler == nil {
+		handler = a.handler()
+	}
 	srv := &http.Server{
 		addr: addr,
-		handler: a.handler(),
+		handler: handler,
 		max_request_body_bytes: 32 * 1024 * 1024,
 	}
 	notif := try signal.notify([]i64{signal.sigint, signal.sigterm})
@@ -416,9 +424,249 @@ fn check_collection_access(col *Collection, action str, rule_ptr *str, auth Auth
 	return false, nil
 }
 
+// TxApp exposes record reads and writes bound to a single emsql write transaction.
+// After-hooks, file cleanup, webhooks, and realtime events are emitted only after commit.
+// Inside run_in_tx, use TxApp methods rather than App methods to avoid deadlocking on the write lock.
+pub type TxApp struct {
+	app            *App
+	pub tx         *emsql.Tx
+	pending_events []*RecordEvent
+}
+
+// Runs f inside a single atomic write transaction, emitting after-hooks, file cleanup,
+// webhooks, and realtime events only if f returns nil and the transaction commits.
+pub fn (a *App) run_in_tx(f fn(*TxApp) error) error {
+	var tx_app *TxApp
+	err := a.db.write(tx => {
+		tx_app = &TxApp{
+			app: a,
+			tx: tx,
+			pending_events: make([]*RecordEvent, 0),
+		}
+		return f(tx_app)
+	})
+	if err != nil {
+		return translate_db_error(err)
+	}
+	if tx_app != nil {
+		for _, ev := range tx_app.pending_events {
+			a.emit_after_event(ev)
+		}
+	}
+	return nil
+}
+
+pub fn (t *TxApp) list_records(col_name str, auth AuthContext, opts ListOptions) (ListResult, error) {
+	return t.app.list_records_tx(t.tx, col_name, auth, opts, true)
+}
+
+pub fn (t *TxApp) get_record(col_name str, id str, auth AuthContext, expand []str, fields []str) (Record, error) {
+	return t.app.get_record_tx(t.tx, col_name, id, auth, expand, fields)
+}
+
+pub fn (t *TxApp) find_first_record(col_name str, auth AuthContext, filter str, params map[str]any) (Record, error) {
+	return t.app.find_first_record_tx(t.tx, col_name, auth, filter, params)
+}
+
+pub fn (t *TxApp) find_all_records(col_name str, auth AuthContext, filter str, params map[str]any, sort str) ([]Record, error) {
+	return t.app.find_all_records_tx(t.tx, col_name, auth, filter, params, sort)
+}
+
+pub fn (t *TxApp) count_records(col_name str, auth AuthContext, filter str, params map[str]any) (i64, error) {
+	return t.app.count_records_tx(t.tx, col_name, auth, filter, params)
+}
+
+pub fn (t *TxApp) create_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, error) {
+	rec, ev, err := t.app.create_record_tx(t.tx, col_name, input, auth)
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	if ev != nil {
+		t.pending_events = append(t.pending_events, ev)
+	}
+	return rec, nil
+}
+
+pub fn (t *TxApp) update_record(col_name str, id str, input map[str]json.Value, auth AuthContext) (Record, error) {
+	rec, ev, err := t.app.update_record_tx(t.tx, col_name, id, input, auth)
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	if ev != nil {
+		t.pending_events = append(t.pending_events, ev)
+	}
+	return rec, nil
+}
+
+pub fn (t *TxApp) delete_record(col_name str, id str, auth AuthContext) error {
+	ev, err := t.app.delete_record_tx(t.tx, col_name, id, auth)
+	if err != nil {
+		return translate_db_error(err)
+	}
+	if ev != nil {
+		t.pending_events = append(t.pending_events, ev)
+	}
+	return nil
+}
+
+pub fn (t *TxApp) upsert_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
+	rec, ev, is_new, err := t.app.upsert_record_tx(t.tx, col_name, input, auth)
+	if err != nil {
+		return nil, false, translate_db_error(err)
+	}
+	if ev != nil {
+		t.pending_events = append(t.pending_events, ev)
+	}
+	return rec, is_new, nil
+}
+
 // --- Record CRUD ---
 
 pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (ListResult, error) {
+	var res ListResult
+	err := a.db.read(tx => {
+		r, lerr := a.list_records_tx(tx, col_name, auth, opts, true)
+		if lerr != nil {
+			return lerr
+		}
+		res = r
+		return nil
+	})
+	if err != nil {
+		return ListResult{}, translate_db_error(err)
+	}
+	return res, nil
+}
+
+// Returns the first record matching filter (with optional {:name} params), or a 404 ApiError if none matches.
+pub fn (a *App) find_first_record(col_name str, auth AuthContext, filter str, params map[str]any) (Record, error) {
+	var out Record
+	err := a.db.read(tx => {
+		r, ferr := a.find_first_record_tx(tx, col_name, auth, filter, params)
+		if ferr != nil {
+			return ferr
+		}
+		out = r
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return out, nil
+}
+
+fn (a *App) find_first_record_tx(tx *emsql.Tx, col_name str, auth AuthContext, filter str, params map[str]any) (Record, error) {
+	res := try a.list_records_tx(tx, col_name, auth, ListOptions{
+		filter: filter,
+		params: params,
+		per_page: 1,
+	}, false)
+	if len(res.items) == 0 {
+		return nil, not_found("record not found")
+	}
+	return res.items[0], nil
+}
+
+// Returns every record matching filter (with optional {:name} params) using internal cursor pagination
+// inside a single read snapshot, avoiding the 500-row list_records page cap.
+pub fn (a *App) find_all_records(col_name str, auth AuthContext, filter str, params map[str]any, sort str) ([]Record, error) {
+	var out []Record
+	err := a.db.read(tx => {
+		items, ferr := a.find_all_records_tx(tx, col_name, auth, filter, params, sort)
+		if ferr != nil {
+			return ferr
+		}
+		out = items
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return out, nil
+}
+
+fn (a *App) find_all_records_tx(tx *emsql.Tx, col_name str, auth AuthContext, filter str, params map[str]any, sort str) ([]Record, error) {
+	all := []Record{}
+	cursor := ""
+	for {
+		res := try a.list_records_tx(tx, col_name, auth, ListOptions{
+			filter: filter,
+			params: params,
+			sort: sort,
+			per_page: 500,
+			cursor: cursor,
+		}, false)
+		if len(res.items) == 0 {
+			break
+		}
+		all = append(all, ...res.items)
+		if res.next_cursor == "" {
+			break
+		}
+		cursor = res.next_cursor
+	}
+	return all, nil
+}
+
+// Counts records matching filter (with optional {:name} params) while enforcing collection list rules.
+pub fn (a *App) count_records(col_name str, auth AuthContext, filter str, params map[str]any) (i64, error) {
+	var total i64 = 0
+	err := a.db.read(tx => {
+		cnt, cerr := a.count_records_tx(tx, col_name, auth, filter, params)
+		if cerr != nil {
+			return cerr
+		}
+		total = cnt
+		return nil
+	})
+	if err != nil {
+		return 0, translate_db_error(err)
+	}
+	return total, nil
+}
+
+fn (a *App) count_records_tx(tx *emsql.Tx, col_name str, auth AuthContext, filter str, params map[str]any) (i64, error) {
+	col := try a.get_collection(col_name)
+	bypass := try check_collection_access(col, "list", col.rules.list, auth)
+
+	where_parts := []str{}
+	args := []any{}
+	joins := []str{}
+	join_map := map[str]str{}
+
+	if !bypass && col.rules.list != nil && *col.rules.list != "" {
+		cf := try compile_filter_expr(a.schemas, col, *col.rules.list, auth, nil, "t0", args, joins, join_map)
+		if cf.where_sql != "TRUE" {
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		}
+		args = cf.args
+		joins = cf.joins
+	}
+	if strings.trim_space(filter) != "" {
+		cf := try compile_client_filter_with(a.schemas, col, filter, auth, params, "t0", args, joins, join_map)
+		if cf.where_sql != "TRUE" {
+			where_parts = append(where_parts, "(" + cf.where_sql + ")")
+		}
+		args = cf.args
+		joins = cf.joins
+	}
+	join_sql := ""
+	if len(joins) > 0 {
+		join_sql = " " + strings.join(joins, " ")
+	}
+	where_sql := ""
+	if len(where_parts) > 0 {
+		where_sql = " WHERE " + strings.join(where_parts, " AND ")
+	}
+	count_sql := "SELECT COUNT(*) AS cnt FROM " + col.source_sql() + " t0" + join_sql + where_sql
+	var total i64 = 0
+	try for row := range tx.query(count_sql, ...args) {
+		total = try row.get<i64>("cnt")
+	}
+	return total, nil
+}
+
+fn (a *App) list_records_tx(tx *emsql.Tx, col_name str, auth AuthContext, opts ListOptions, with_count bool) (ListResult, error) {
 	col := try a.get_collection(col_name)
 	bypass := try check_collection_access(col, "list", col.rules.list, auth)
 
@@ -448,7 +696,7 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		joins = cf.joins
 	}
 	if strings.trim_space(opts.filter) != "" {
-		cf := try compile_client_filter(a.schemas, col, opts.filter, auth, "t0", args, joins, join_map)
+		cf := try compile_client_filter_with(a.schemas, col, opts.filter, auth, opts.params, "t0", args, joins, join_map)
 		if cf.where_sql != "TRUE" {
 			where_parts = append(where_parts, "(" + cf.where_sql + ")")
 		}
@@ -480,8 +728,11 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	if len(where_parts) > 0 {
 		count_where = " WHERE " + strings.join(where_parts, " AND ")
 	}
-	count_args := make([]any, len(args))
-	copy(count_args, args)
+	var count_args []any
+	if with_count {
+		count_args = make([]any, len(args))
+		copy(count_args, args)
+	}
 
 	if use_cursor {
 		after, cursor_args, cerr := cursor_condition(col, sort_keys, opts.cursor, args, "t0")
@@ -518,10 +769,13 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		data_join_sql += " " + strings.join(exp_plan.extra_joins, " ")
 	}
 
+	peek_next := use_cursor || (!with_count && !by_score)
 	limit := per_page
 	offset := (page - 1) * per_page
-	if use_cursor {
+	if peek_next {
 		limit = per_page + 1
+	}
+	if use_cursor {
 		offset = 0
 	}
 
@@ -537,36 +791,32 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 	var total i64 = 0
 	need_multi := len(base_multi) > 0
 
-	err := a.db.read(tx => {
+	if with_count {
 		try for row := range tx.query(count_sql, ...count_args) {
 			total = try row.get<i64>("cnt")
 		}
-		if len(exp_plan.joined) > 0 {
-			try for row := range tx.query(data_sql, ...args) {
-				items = append(items, row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth))
-			}
-		} else {
-			try for row := range tx.query(data_sql, ...args) {
-				items = append(items, slice_to_record(col, sel_cols, row.values, auth, base_multi, len(opts.expand) > 0))
-			}
+	}
+	if len(exp_plan.joined) > 0 {
+		try for row := range tx.query(data_sql, ...args) {
+			items = append(items, row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth))
 		}
-		if need_multi {
-			try hydrate_multi_fields(tx, col, items, auth)
+	} else {
+		try for row := range tx.query(data_sql, ...args) {
+			items = append(items, slice_to_record(col, sel_cols, row.values, auth, base_multi, len(opts.expand) > 0))
 		}
-		if len(opts.expand) > 0 {
-			try finish_inline_expands(tx, a.schemas, col, items, exp_plan, auth)
-		}
-		return nil
-	})
-	if err != nil {
-		return ListResult{}, translate_db_error(err)
+	}
+	if need_multi {
+		try hydrate_multi_fields(tx, col, items, auth)
+	}
+	if len(opts.expand) > 0 {
+		try finish_inline_expands(tx, a.schemas, col, items, exp_plan, auth)
 	}
 
 	next_cursor := ""
-	if use_cursor && len(items) > per_page {
+	if peek_next && len(items) > per_page {
 		items = items[:per_page]
 		next_cursor = encode_cursor(sort_keys, items[len(items) - 1])
-	} else if !use_cursor && !by_score && len(items) == per_page && offset + per_page < total {
+	} else if with_count && !use_cursor && !by_score && len(items) == per_page && offset + per_page < total {
 		next_cursor = encode_cursor(sort_keys, items[len(items) - 1])
 	}
 
@@ -576,7 +826,10 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 		}
 	}
 
-	total_pages := (total + per_page - 1) / per_page
+	total_pages := i64(0)
+	if with_count {
+		total_pages = (total + per_page - 1) / per_page
+	}
 	return ListResult{
 		items: items,
 		page: page,
@@ -588,6 +841,22 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 }
 
 pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str, fields []str) (Record, error) {
+	var found Record
+	err := a.db.read(tx => {
+		r, gerr := a.get_record_tx(tx, col_name, id, auth, expand, fields)
+		if gerr != nil {
+			return gerr
+		}
+		found = r
+		return nil
+	})
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	return found, nil
+}
+
+fn (a *App) get_record_tx(tx *emsql.Tx, col_name str, id str, auth AuthContext, expand []str, fields []str) (Record, error) {
 	col := try a.get_collection(col_name)
 	bypass := try check_collection_access(col, "view", col.rules.view, auth)
 
@@ -631,31 +900,25 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 	has_row := false
 	need_multi := len(base_multi) > 0
 
-	err := a.db.read(tx => {
-		if len(exp_plan.joined) > 0 {
-			try for row := range tx.query(q, ...args) {
-				found = row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth)
-				has_row = true
-			}
-		} else {
-			try for row := range tx.query(q, ...args) {
-				found = slice_to_record(col, sel_cols, row.values, auth, base_multi, len(expand) > 0)
-				has_row = true
-			}
+	if len(exp_plan.joined) > 0 {
+		try for row := range tx.query(q, ...args) {
+			found = row_to_record_with_expands(col, sel_cols, base_multi, row, exp_plan.joined, auth)
+			has_row = true
 		}
-		if has_row {
-			batch := []Record{found}
-			if need_multi {
-				try hydrate_multi_fields(tx, col, batch, auth)
-			}
-			if len(expand) > 0 {
-				try finish_inline_expands(tx, a.schemas, col, batch, exp_plan, auth)
-			}
+	} else {
+		try for row := range tx.query(q, ...args) {
+			found = slice_to_record(col, sel_cols, row.values, auth, base_multi, len(expand) > 0)
+			has_row = true
 		}
-		return nil
-	})
-	if err != nil {
-		return nil, translate_db_error(err)
+	}
+	if has_row {
+		batch := []Record{found}
+		if need_multi {
+			try hydrate_multi_fields(tx, col, batch, auth)
+		}
+		if len(expand) > 0 {
+			try finish_inline_expands(tx, a.schemas, col, batch, exp_plan, auth)
+		}
 	}
 	if !has_row {
 		return nil, not_found("record not found")
@@ -686,7 +949,30 @@ pub fn (a *App) create_record(col_name str, input map[str]json.Value, auth AuthC
 	return created, nil
 }
 
+// Creates a record and stores uploaded files atomically before firing after-hooks, webhooks, or realtime events.
+// Entries not produced by read_record_body are validated (size/MIME) and sanitized, and their filenames are merged into input.
+pub fn (a *App) create_record_with_files(col_name str, input map[str]json.Value, uploads []UploadedFile, auth AuthContext) (Record, error) {
+	if len(uploads) == 0 {
+		return a.create_record(col_name, input, auth)
+	}
+	col := try a.get_collection(col_name)
+	prepared_input, prepared_uploads, uerr := prepare_uploaded_files(col, input, uploads)
+	if uerr != nil {
+		return nil, uerr
+	}
+	created, ev, err := a.create_alone_with_files(col_name, prepared_input, prepared_uploads, auth)
+	if err != nil {
+		return nil, translate_db_error(err)
+	}
+	a.emit_after_event(ev)
+	return created, nil
+}
+
 fn (a *App) create_alone(col_name str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, error) {
+	return a.create_alone_with_files(col_name, input, nil, auth)
+}
+
+fn (a *App) create_alone_with_files(col_name str, input map[str]json.Value, uploads []UploadedFile, auth AuthContext) (Record, *RecordEvent, error) {
 	var p *PreparedCreate
 	// Hooks run one at a time, inside of the transaction.
 	if !a.hooks.has_before(a.hooks.before_create, col_name) {
@@ -700,6 +986,9 @@ fn (a *App) create_alone(col_name str, input map[str]json.Value, auth AuthContex
 			p = try a.prepare_create(col_name, input, auth)
 		}
 		id, now = try a.insert_record(tx, p)
+		if len(uploads) > 0 {
+			try a.store_uploaded_files_for(p.col, id, uploads)
+		}
 		return nil
 	})
 	created, ev := finish_create(p, id, now)
@@ -809,12 +1098,34 @@ fn finish_create(p *PreparedCreate, id str, now time.Time) (Record, *RecordEvent
 }
 
 pub fn (a *App) update_record(col_name str, id str, input map[str]json.Value, auth AuthContext) (Record, error) {
+	return a.update_record_with_files(col_name, id, input, nil, auth)
+}
+
+// Updates a record and stores uploaded files atomically before firing after-hooks, orphan cleanup, webhooks, or realtime events.
+// Entries not produced by read_record_body are validated (size/MIME) and sanitized, and their filenames are merged into input.
+pub fn (a *App) update_record_with_files(col_name str, id str, input map[str]json.Value, uploads []UploadedFile, auth AuthContext) (Record, error) {
+	prepared_input := input
+	prepared_uploads := uploads
+	if len(uploads) > 0 {
+		col := try a.get_collection(col_name)
+		pi, pu, uerr := prepare_uploaded_files(col, input, uploads)
+		if uerr != nil {
+			return nil, uerr
+		}
+		prepared_input = pi
+		prepared_uploads = pu
+	}
 	var updated Record
 	var ev *RecordEvent
 	err := a.db.write(tx => {
-		rec, e, err := a.update_record_tx(tx, col_name, id, input, auth)
+		rec, e, err := a.update_record_tx(tx, col_name, id, prepared_input, auth)
 		if err != nil {
 			return err
+		}
+		if len(prepared_uploads) > 0 {
+			if col := a.schemas.get(col_name); col != nil {
+				try a.store_uploaded_files_for(col, id, prepared_uploads)
+			}
 		}
 		updated = rec
 		ev = e
@@ -1045,13 +1356,34 @@ fn (a *App) delete_record_tx(tx *emsql.Tx, col_name str, id str, auth AuthContex
 // Updates the record whose id is in input, or creates it if there is none. As in PocketBase, the
 // update rule applies to the first and the create rule to the second. Returns whether it is new.
 pub fn (a *App) upsert_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
+	return a.upsert_record_with_files(col_name, input, nil, auth)
+}
+
+// Like upsert_record, validating and storing uploaded files atomically before emitting after-events.
+pub fn (a *App) upsert_record_with_files(col_name str, input map[str]json.Value, uploads []UploadedFile, auth AuthContext) (Record, bool, error) {
+	prepared_input := input
+	prepared_uploads := uploads
+	if len(uploads) > 0 {
+		col := try a.get_collection(col_name)
+		pi, pu, uerr := prepare_uploaded_files(col, input, uploads)
+		if uerr != nil {
+			return nil, false, uerr
+		}
+		prepared_input = pi
+		prepared_uploads = pu
+	}
 	var out Record
 	var ev *RecordEvent
 	is_new := false
 	err := a.db.write(tx => {
-		rec, e, created, uerr := a.upsert_record_tx(tx, col_name, input, auth)
+		rec, e, created, uerr := a.upsert_record_tx(tx, col_name, prepared_input, auth)
 		if uerr != nil {
 			return uerr
+		}
+		if len(prepared_uploads) > 0 {
+			if col := a.schemas.get(col_name); col != nil {
+				try a.store_uploaded_files_for(col, rec["id"].s, prepared_uploads)
+			}
 		}
 		out = rec
 		ev = e

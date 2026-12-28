@@ -237,6 +237,9 @@ pub type IndexDef struct {
 	pub columns []str
 	@json.omit_empty()
 	pub unique bool
+	// Optional SQL WHERE predicate for a partial/conditional index (e.g. "custom_domain != ''").
+	@json.omit_empty()
+	pub where str
 }
 
 pub type Collection struct {
@@ -638,7 +641,12 @@ fn create_user_index(tx *emsql.Tx, col_name str, idx IndexDef) error {
 	}
 	sql_name := "idx_" + col_name + "_" + idx.name
 	ddl := "CREATE " + uniq + "INDEX " + sql_name + " ON " + col_name + " (" + strings.join(idx.columns, ", ") + ")"
-	_ = try tx.exec(ddl)
+	if w := strings.trim_space(idx.where); w != "" {
+		ddl += " WHERE " + w
+	}
+	_ = tx.exec(ddl) catch err {
+		return validation_error("invalid index definition", map[str]str{"indexes." + idx.name: err.error()})
+	}
 	return nil
 }
 

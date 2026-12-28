@@ -182,6 +182,7 @@ pub type UploadedFile struct {
 	pub filename     str
 	pub content_type str
 	pub data         []u8
+	prepared         bool
 }
 
 fn sanitize_filename(orig str) str {
@@ -319,6 +320,7 @@ fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.
 				filename: safe_name,
 				content_type: detected,
 				data: data,
+				prepared: true,
 			})
 			if fdef.is_multi() {
 				if existing, ok := fields[part.name]; ok && existing.kind == .array {
@@ -379,13 +381,103 @@ fn parse_multipart_record(r *http.ServerRequest, col *Collection) (map[str]json.
 	return fields, uploads, nil
 }
 
-fn (a *App) store_uploaded_files(col_name str, record_id str, uploads []UploadedFile) error {
-	prefix := (try a.get_collection(col_name)).files_prefix()
+// Validates and sanitizes any UploadedFile entries that were not already prepared by read_record_body,
+// merging their generated filenames into a copy of input.
+fn prepare_uploaded_files(col *Collection, input map[str]json.Value, uploads []UploadedFile) (map[str]json.Value, []UploadedFile, error) {
+	if len(uploads) == 0 {
+		return input, nil, nil
+	}
+	needs_merge := false
+	for _, u := range uploads {
+		if !u.prepared {
+			needs_merge = true
+			break
+		}
+	}
+	if !needs_merge {
+		return input, uploads, nil
+	}
+
+	fields := clone_record_map(input)
+	out := make([]UploadedFile, 0, len(uploads))
+	errs := map[str]str{}
+	for _, u := range uploads {
+		if u.prepared {
+			out = append(out, u)
+			continue
+		}
+		field_name := u.field
+		if m, ok := parse_modifier(u.field); ok {
+			field_name = m.field
+		}
+		fdef := col.find_field(field_name)
+		if fdef == nil || fdef.kind != .file {
+			errs[u.field] = "not a file field"
+			continue
+		}
+		limit := fdef.max_size
+		if limit <= 0 {
+			limit = default_max_upload_bytes
+		}
+		if len(u.data) > limit {
+			errs[u.field] = "request body exceeds limit"
+			continue
+		}
+		detected := detect_content_type(u.filename, u.data, u.content_type)
+		if !mime_allowed(detected, fdef.mime_types) {
+			errs[u.field] = "disallowed file type: " + detected
+			continue
+		}
+		safe_name := sanitize_filename(u.filename)
+		out = append(out, UploadedFile{
+			field: u.field,
+			filename: safe_name,
+			content_type: detected,
+			data: u.data,
+			prepared: true,
+		})
+		if fdef.is_multi() {
+			if existing, ok := fields[u.field]; ok && existing.kind == .array {
+				arr := make([]json.Value, len(existing.arr), len(existing.arr) + 1)
+				copy(arr, existing.arr)
+				arr = append(arr, json.string_val(safe_name))
+				fields[u.field] = json.array_val(arr)
+			} else {
+				fields[u.field] = json.array_val([]json.Value{json.string_val(safe_name)})
+			}
+		} else {
+			fields[u.field] = json.string_val(safe_name)
+		}
+	}
+	if len(errs) > 0 {
+		return nil, nil, validation_error("file upload validation failed", errs)
+	}
+	return fields, out, nil
+}
+
+fn (a *App) store_uploaded_files_for(col *Collection, record_id str, uploads []UploadedFile) error {
+	if len(uploads) == 0 {
+		return nil
+	}
+	prefix := col.files_prefix()
+	written := make([]str, 0, len(uploads))
 	for _, u := range uploads {
 		key := prefix + "/" + record_id + "/" + u.filename
-		try a.storage.put(key, u.data)
+		if err := a.storage.put(key, u.data); err != nil {
+			for _, wkey := range written {
+				_ = a.storage.delete(wkey)
+			}
+			return err
+		}
+		written = append(written, key)
 	}
 	return nil
+}
+
+// Writes uploaded files to storage under col_name/record_id/.
+// Prefer create_record_with_files / update_record_with_files to validate and store files atomically with the record write.
+pub fn (a *App) store_uploaded_files(col_name str, record_id str, uploads []UploadedFile) error {
+	return a.store_uploaded_files_for(try a.get_collection(col_name), record_id, uploads)
 }
 
 // Parses thumb spec like "200x200", "200x200f" (fit), "200x200c" (cover), "200x0" (scale width).
@@ -563,13 +655,12 @@ fn (a *App) serve_record_file(w http.ResponseWriter, r *http.ServerRequest) void
 	if ftok := strings.trim_space(q.get("token")); ftok != "" {
 		auth, err = a.auth_context_from_token(ftok, "file")
 	} else {
-		auth, err = a.resolve_auth_from_request(r)
+		auth, err = a.auth_from_request(r)
 	}
 	if err != nil {
 		write_error(w, err)
 		return
 	}
-	auth.ip = a.client_ip(r)
 	// Enforce collection view rule on the owning record
 	rec := a.get_record(col_name, record_id, auth, nil, nil) catch err {
 		write_error(w, err)

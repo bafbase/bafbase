@@ -1,0 +1,517 @@
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+fn test_exported_auth_cookie_and_tls_helpers(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_ = must_create(t, app, Collection{name: "users", kind: .auth, rules: open_rules()})
+	_ = must_create(t, app, Collection{name: "staff", kind: .auth, rules: open_rules()})
+
+	_ = must_insert(t, app, "users", `{"email":"u@example.com","password":"password1234"}`)
+	_ = must_insert(t, app, "staff", `{"email":"s@example.com","password":"password1234"}`)
+	_, err := app.create_admin("admin@example.com", "password1234")
+	if err != nil {
+		fail_now(t, err.error())
+	}
+
+	user_res, uerr := app.login_auth_record("users", "u@example.com", "password1234", "ua", "1.2.3.4")
+	if uerr != nil {
+		fail_now(t, uerr.error())
+	}
+	staff_res, serr := app.login_auth_record("staff", "s@example.com", "password1234", "ua", "1.2.3.4")
+	if serr != nil {
+		fail_now(t, serr.error())
+	}
+	adm_res, aerr := app.login_admin("admin@example.com", "password1234", "ua", "1.2.3.4")
+	if aerr != nil {
+		fail_now(t, aerr.error())
+	}
+	key, kerr := app.create_api_key("k", []ApiKeyScope{{collection: "users", actions: []str{"list"}}}, nil)
+	if kerr != nil {
+		fail_now(t, kerr.error())
+	}
+
+	// auth_from_request resolves user Bearer token and client IP
+	req, _ := httptest.new_request("GET", "/custom", nil)
+	req.header.set("Authorization", "Bearer " + user_res.access_token)
+	auth, err := app.auth_from_request(req)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, !auth.is_admin && auth.collection == "users" && auth.record_id != "" && auth.ip != "", "user auth_from_request")
+
+	// auth_from_request_for isolates _admins, other auth collections, and API keys
+	for label, tok := range map[str]str{
+		"admin": adm_res.access_token,
+		"staff": staff_res.access_token,
+		"apikey": key.key,
+	} {
+		r, _ := httptest.new_request("GET", "/custom", nil)
+		r.header.set("Authorization", "Bearer " + tok)
+		got, gerr := app.auth_from_request_for(r, "users")
+		if gerr != nil {
+			fail_now(t, label + ": " + gerr.error())
+		}
+		expect(t, !got.is_admin && got.record_id == "" && got.collection == "" && got.api_key_id == "" && got.ip != "", label + " should be treated as guest for users")
+	}
+
+	// Cookie auth + CSRF Origin check + uses_tls Secure flag
+	app.uses_tls = true
+	rec := httptest.new_recorder()
+	plain_req, _ := httptest.new_request("GET", "/login", nil)
+	app.set_auth_cookies(rec, plain_req, user_res)
+	set_res := rec.result()
+	set_cookies := set_res.header.values("Set-Cookie")
+	expect(t, len(set_cookies) == 2, "expected 2 auth cookies")
+	for _, sc := range set_cookies {
+		expect(t, strings.contains(sc, "Secure") && strings.contains(sc, "HttpOnly"), "cookie missing Secure/HttpOnly: " + sc)
+	}
+
+	// Cross-origin mutating cookie request blocked
+	csrf_req, _ := httptest.new_request("POST", "/custom", nil)
+	csrf_req.host = "app.example.com"
+	csrf_req.header.set("Origin", "https://evil.example.com")
+	csrf_req.header.set("Cookie", access_cookie_name + "=" + user_res.access_token)
+	_, cerr := app.auth_from_request_for(csrf_req, "users")
+	expect(t, cerr != nil && as_api_error(cerr).status == 403, "expected 403 CSRF error")
+
+	// Same-origin mutating cookie request allowed
+	ok_req, _ := httptest.new_request("POST", "/custom", nil)
+	ok_req.host = "app.example.com"
+	ok_req.header.set("Origin", "https://app.example.com")
+	ok_req.header.set("Cookie", access_cookie_name + "=" + user_res.access_token)
+	ok_auth, oerr := app.auth_from_request_for(ok_req, "users")
+	expect(t, oerr == nil && ok_auth.collection == "users" && ok_auth.record_id != "", "same-origin cookie auth should succeed")
+
+	// clear_auth_cookies clears both cookies
+	clear_rec := httptest.new_recorder()
+	app.clear_auth_cookies(clear_rec)
+	clear_res := clear_rec.result()
+	cleared := clear_res.header.values("Set-Cookie")
+	expect(t, len(cleared) == 2, "expected 2 cleared cookies")
+	for _, sc := range cleared {
+		expect(t, strings.contains(sc, "Max-Age=0") || strings.contains(sc, "Max-Age=-1"), "expected cookie deletion: " + sc)
+	}
+
+	// verify_access_token exported
+	claims, verr := app.verify_access_token(user_res.access_token)
+	expect(t, verr == nil && claims.col == "users" && claims.sub == ok_auth.record_id, "verify_access_token")
+}
+
+fn test_parameterized_filters_and_query_helpers(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_ = must_create(t, app, Collection{
+		name: "sites",
+		fields: []Field{{name: "name", kind: .text}},
+		rules: open_rules(),
+	})
+	_ = must_create(t, app, Collection{
+		name: "pages",
+		fields: []Field{
+			{name: "site", kind: .relation, target: "sites"},
+			{name: "slug", kind: .text},
+			{name: "title", kind: .text},
+			{name: "rank", kind: .int},
+			{name: "published", kind: .bool},
+			{name: "tags", kind: .select, values: []str{"news", "sermon", "event"}, max_select: 3},
+		},
+		rules: Rules{
+			list: rule("published = true"),
+			view: rule("published = true"),
+			create: rule(""),
+			update: rule(""),
+			delete: rule(""),
+		},
+	})
+
+	s1 := must_insert(t, app, "sites", `{"name":"Grace"}`)
+	s2 := must_insert(t, app, "sites", `{"name":"Hope"}`)
+	_ = must_insert(t, app, "pages", `{"site":"` + s1 + `","slug":"home","title":"Welcome Home","rank":1,"published":true,"tags":["news","event"]}`)
+	_ = must_insert(t, app, "pages", `{"site":"` + s1 + `","slug":"about","title":"About Grace","rank":2,"published":true,"tags":["sermon"]}`)
+	_ = must_insert(t, app, "pages", `{"site":"` + s1 + `","slug":"draft","title":"Hidden Draft","rank":3,"published":false,"tags":["news"]}`)
+	_ = must_insert(t, app, "pages", `{"site":"` + s2 + `","slug":"home","title":"Hope Home","rank":1,"published":true,"tags":["event"]}`)
+
+	// Parameterized filter + relation dot-path + json.Value param
+	p, err := app.find_first_record("pages", guest_auth(), "site = {:site} && slug = {:slug}", map[str]any{
+		"site": json.string_val(s1),
+		"slug": "home",
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, get_str(p, "title") == "Welcome Home", "find_first_record title")
+
+	// Injection attempt stays safely bound as a literal value
+	_, nerr := app.find_first_record("pages", guest_auth(), "slug = {:slug}", map[str]any{
+		"slug": "' OR '1'='1",
+	})
+	expect(t, nerr != nil && as_api_error(nerr).status == 404, "injection string must not match")
+
+	// Empty string param on id folds to FALSE
+	cnt_empty, cerr := app.count_records("pages", guest_auth(), "id = {:id}", map[str]any{"id": ""})
+	expect(t, cerr == nil && cnt_empty == 0, "empty id param should match 0")
+
+	// LIKE with string param wraps with %...%
+	like_res, lerr := app.list_records("pages", guest_auth(), ListOptions{
+		filter: "title ~ {:q}",
+		params: map[str]any{"q": "welcome"},
+	})
+	expect(t, lerr == nil && like_res.total_items == 1, "scalar ~ with param")
+
+	// Multi-value field ~ and in with params
+	tag_like, tlerr := app.count_records("pages", guest_auth(), "tags ~ {:q}", map[str]any{"q": "serm"})
+	expect(t, tlerr == nil && tag_like == 1, "multi-value ~ with param")
+	tag_in, tierr := app.count_records("pages", guest_auth(), "tags in {:tags}", map[str]any{"tags": []str{"sermon", "event"}})
+	expect(t, tierr == nil && tag_in == 3, "multi-value in with []str param")
+
+	// Scalar in with []str param and empty slice param
+	slug_in, sierr := app.count_records("pages", guest_auth(), "slug in {:slugs}", map[str]any{"slugs": []str{"home", "about"}})
+	expect(t, sierr == nil && slug_in == 3, "scalar in with []str param")
+	slug_empty, seerr := app.count_records("pages", guest_auth(), "slug in {:slugs}", map[str]any{"slugs": []str{}})
+	expect(t, seerr == nil && slug_empty == 0, "scalar in with empty slice param")
+
+	// Relation dot-path with param
+	rel_cnt, rerr := app.count_records("pages", guest_auth(), "site.name = {:name}", map[str]any{"name": "Grace"})
+	expect(t, rerr == nil && rel_cnt == 2, "count_records respects list rule and relation param")
+	adm_cnt, aerr := app.count_records("pages", admin_auth(), "site.name = {:name}", map[str]any{"name": "Grace"})
+	expect(t, aerr == nil && adm_cnt == 3, "admin count_records includes unpublished")
+
+	// Constant fold with param
+	true_cnt, terr := app.count_records("pages", guest_auth(), "{:flag} = true", map[str]any{"flag": true})
+	expect(t, terr == nil && true_cnt == 3, "constant fold true param")
+	false_cnt, ferr := app.count_records("pages", guest_auth(), "{:flag} = true", map[str]any{"flag": false})
+	expect(t, ferr == nil && false_cnt == 0, "constant fold false param")
+
+	// Missing parameter is rejected (both library and HTTP)
+	_, merr := app.count_records("pages", guest_auth(), "slug = {:missing}", nil)
+	expect(t, merr != nil && as_api_error(merr).status == 400, "missing param must fail with 400")
+	_ = call(t, app, "", "GET", "/api/v1/c/pages?filter=slug%3D%7B:slug%7D", "", 400)
+
+	// Access rules cannot use unbound {:param}
+	_, bad_rule := app.create_collection(Collection{
+		name: "bad_rule_col",
+		rules: Rules{list: rule("id = {:x}")},
+	})
+	expect(t, bad_rule != nil, "access rule with {:param} must be rejected")
+
+	// find_all_records crosses the 500-row cap with cursor paging and no truncation
+	_ = must_create(t, app, Collection{
+		name: "rows",
+		fields: []Field{{name: "n", kind: .int}},
+		rules: open_rules(),
+	})
+	err = app.run_in_tx(tx => {
+		for i := i64(0); i < 520; i++ {
+			_, cerr := tx.create_record("rows", map[str]json.Value{"n": json.number_val(f64(i))}, admin_auth())
+			if cerr != nil {
+				return cerr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	all, all_err := app.find_all_records("rows", guest_auth(), "n >= {:min}", map[str]any{"min": i64(0)}, "n")
+	if all_err != nil {
+		fail_now(t, all_err.error())
+	}
+	expect(t, len(all) == 520, "expected 520 rows from find_all_records, got " + strconv.itoa(len(all)))
+	expect(t, get_int(all[0], "n") == 0 && get_int(all[519], "n") == 519, "find_all_records ordering")
+}
+
+fn test_typed_record_getters(t *testing.T) void {
+	rec := map[str]json.Value{
+		"name": json.string_val("Steeple"),
+		"count": json.number_val(42),
+		"ratio": json.number_val(3.5),
+		"active": json.bool_val(true),
+		"when": json.string_val("2026-12-28T10:15:30Z"),
+		"tags": json.array_val([]json.Value{json.string_val("a"), json.number_val(1), json.string_val("b")}),
+	}
+	expect(t, get_str(rec, "name") == "Steeple" && get_str(rec, "missing") == "" && get_str(rec, "count") == "", "get_str")
+	expect(t, get_int(rec, "count") == 42 && get_int(rec, "name") == 0 && get_int(rec, "missing") == 0, "get_int")
+	expect(t, get_float(rec, "ratio") == 3.5 && get_float(rec, "name") == 0.0, "get_float")
+	expect(t, get_bool(rec, "active") && !get_bool(rec, "missing") && !get_bool(rec, "name"), "get_bool")
+	dt, ok := get_datetime(rec, "when")
+	expect(t, ok && dt.unix() > 0, "get_datetime valid")
+	_, ok_bad := get_datetime(rec, "name")
+	expect(t, !ok_bad, "get_datetime invalid")
+	tags := get_strings(rec, "tags")
+	expect(t, len(tags) == 2 && tags[0] == "a" && tags[1] == "b", "get_strings")
+	expect(t, get_val(rec, "missing").kind == .null && get_val(nil, "name").kind == .null, "get_val")
+}
+
+fn test_run_in_tx_commit_rollback_and_hooks(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_ = must_create(t, app, Collection{
+		name: "accounts",
+		fields: []Field{
+			{name: "name", kind: .text, required: true, unique: true},
+			{name: "balance", kind: .int},
+		},
+		rules: open_rules(),
+	})
+
+	after_creates := 0
+	after_updates := 0
+	app.on_after_create("accounts", (ev *RecordEvent) void => {
+		_ = ev
+		after_creates++
+	})
+	app.on_after_update("accounts", (ev *RecordEvent) void => {
+		_ = ev
+		after_updates++
+	})
+
+	// Commit path: after-hooks fire only AFTER run_in_tx commits
+	var a_id str
+	err := app.run_in_tx(tx => {
+		a := try tx.create_record("accounts", map[str]json.Value{"name": json.string_val("A"), "balance": json.number_val(100)}, admin_auth())
+		a_id = get_str(a, "id")
+		_ = try tx.update_record("accounts", a_id, map[str]json.Value{"balance": json.number_val(150)}, admin_auth())
+		got := try tx.get_record("accounts", a_id, admin_auth(), nil, nil)
+		expect(t, get_int(got, "balance") == 150, "read-your-own-writes inside tx")
+		found := try tx.find_first_record("accounts", admin_auth(), "name = {:name}", map[str]any{"name": "A"})
+		expect(t, get_str(found, "id") == a_id, "find_first_record inside tx")
+		cnt := try tx.count_records("accounts", admin_auth(), "", nil)
+		expect(t, cnt == 1, "count_records inside tx")
+		expect(t, after_creates == 0 && after_updates == 0, "after-hooks must not fire before commit")
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, after_creates == 1 && after_updates == 1, "after-hooks should fire once after commit")
+
+	// Rollback path: returning error undoes all writes and suppresses after-hooks
+	rerr := app.run_in_tx(tx => {
+		_ = try tx.create_record("accounts", map[str]json.Value{"name": json.string_val("B"), "balance": json.number_val(50)}, admin_auth())
+		return errors.new("boom")
+	})
+	expect(t, rerr != nil, "expected rollback error")
+	cnt_after, _ := app.count_records("accounts", admin_auth(), "", nil)
+	expect(t, cnt_after == 1, "rollback must undo created record")
+	expect(t, after_creates == 1, "after-hooks must not fire on rollback")
+
+	// Delete inside tx
+	derr := app.run_in_tx(tx => {
+		return tx.delete_record("accounts", a_id, admin_auth())
+	})
+	expect(t, derr == nil, "delete inside tx")
+	cnt_final, _ := app.count_records("accounts", admin_auth(), "", nil)
+	expect(t, cnt_final == 0, "expected 0 records after tx delete")
+}
+
+type EchoPayload struct {
+	pub msg str
+}
+
+fn test_exported_http_helpers(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	body, err := read_body_limited(bytes.new_buffer_string("hello"), 5)
+	expect(t, err == nil && str(body) == "hello", "read_body_limited exact")
+	_, terr := read_body_limited(bytes.new_buffer_string("hello!"), 5)
+	expect(t, terr != nil && as_api_error(terr).status == 413, "read_body_limited overflow")
+
+	obj_req, _ := httptest.new_request("POST", "/x", bytes.new_buffer_string(`{"msg":"hi"}`))
+	obj, oerr := read_json_object(obj_req)
+	expect(t, oerr == nil && obj["msg"].s == "hi", "read_json_object")
+
+	var p EchoPayload
+	into_req, _ := httptest.new_request("POST", "/x", bytes.new_buffer_string(`{"msg":"typed"}`))
+	ierr := read_json_into(into_req, &p)
+	expect(t, ierr == nil && p.msg == "typed", "read_json_into")
+
+	w1 := httptest.new_recorder()
+	write_value(w1, 201, &p)
+	r1 := w1.result()
+	expect(t, r1.status_code == 201 && strings.contains(r1.body.string(), `"msg":"typed"`), "write_value")
+
+	w2 := httptest.new_recorder()
+	write_error(w2, bad_request("bad", "nope"))
+	r2 := w2.result()
+	expect(t, r2.status_code == 400 && strings.contains(r2.body.string(), `"code":"bad"`), "write_error")
+
+	w3 := httptest.new_recorder()
+	write_json(w3, 200, []u8(`{"ok":true}`))
+	r3 := w3.result()
+	expect(t, r3.status_code == 200 && strings.contains(r3.header.get("Content-Type"), "application/json"), "write_json")
+
+	ip_req, _ := httptest.new_request("GET", "/x", nil)
+	ip_req.remote_addr = "203.0.113.9:5555"
+	expect(t, app.client_ip(ip_req) == "203.0.113.9", "client_ip")
+}
+
+fn test_library_file_uploads_and_atomicity(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_ = must_create(t, app, Collection{
+		name: "sites",
+		fields: []Field{
+			{name: "slug", kind: .text, required: true, unique: true},
+			{name: "logo", kind: .file, max_size: 1024, mime_types: []str{"image/png", "image/jpeg"}},
+		},
+		rules: open_rules(),
+	})
+
+	// Minimal valid PNG signature bytes
+	png_bytes := []u8{0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D}
+	saw_file_in_hook := false
+	app.on_after_create("sites", (ev *RecordEvent) void => {
+		fname := get_str(ev.record, "logo")
+		if fname != "" && app.storage.exists("sites/" + ev.record_id + "/" + fname) {
+			saw_file_in_hook = true
+		}
+	})
+
+	// Direct create_record_with_files validates MIME, sanitizes filename, and stores before after-hook
+	site, err := app.create_record_with_files(
+		"sites",
+		map[str]json.Value{"slug": json.string_val("grace")},
+		[]UploadedFile{{field: "logo", filename: "../../my logo.png", data: png_bytes}},
+		guest_auth(),
+	)
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	logo1 := get_str(site, "logo")
+	expect(t, logo1 != "" && !strings.contains(logo1, "..") && !strings.contains(logo1, "/"), "filename sanitized: " + logo1)
+	expect(t, saw_file_in_hook, "file must exist in storage when on_after_create runs")
+
+	// Reject disallowed MIME type
+	_, bad_mime := app.create_record_with_files(
+		"sites",
+		map[str]json.Value{"slug": json.string_val("bad")},
+		[]UploadedFile{{field: "logo", filename: "evil.txt", data: []u8("not an image")}},
+		guest_auth(),
+	)
+	expect(t, bad_mime != nil && as_api_error(bad_mime).status == 422, "bad MIME rejected")
+
+	// Failed DB write (duplicate unique slug) leaves no orphaned file
+	_, dup_err := app.create_record_with_files(
+		"sites",
+		map[str]json.Value{"slug": json.string_val("grace")},
+		[]UploadedFile{{field: "logo", filename: "dup.png", data: png_bytes}},
+		guest_auth(),
+	)
+	expect(t, dup_err != nil && as_api_error(dup_err).status == 409, "duplicate slug returns 409")
+	mem, ok_mem := unbox<*MemoryStorage>(app.storage)
+	expect(t, ok_mem && len(mem.files) == 1, "failed create must not leave orphan files")
+
+	// Replace via update_record_with_files with nil input cleans up old file
+	site_id := get_str(site, "id")
+	updated, uerr := app.update_record_with_files(
+		"sites",
+		site_id,
+		nil,
+		[]UploadedFile{{field: "logo", filename: "logo2.png", data: png_bytes}},
+		guest_auth(),
+	)
+	if uerr != nil {
+		fail_now(t, uerr.error())
+	}
+	logo2 := get_str(updated, "logo")
+	expect(t, logo2 != "" && logo2 != logo1, "updated logo filename")
+	expect(t, !app.storage.exists("sites/" + site_id + "/" + logo1), "old logo cleaned up")
+	expect(t, app.storage.exists("sites/" + site_id + "/" + logo2), "new logo stored")
+
+	// Custom route using exported read_record_body
+	boundary := "custombound"
+	var buf bytes.Buffer
+	_, _ = buf.write_string("--" + boundary + "\r\nContent-Disposition: form-data; name=\"slug\"\r\n\r\nhope\r\n")
+	_, _ = buf.write_string("--" + boundary + "\r\nContent-Disposition: form-data; name=\"logo\"; filename=\"h.png\"\r\nContent-Type: image/png\r\n\r\n")
+	_, _ = buf.write(png_bytes)
+	_, _ = buf.write_string("\r\n--" + boundary + "--\r\n")
+	req, _ := httptest.new_request("POST", "/custom-sites", bytes.new_buffer(buf.bytes()))
+	req.header.set("Content-Type", "multipart/form-data; boundary=" + boundary)
+	fields, uploads, rerr := app.read_record_body(req, "sites")
+	if rerr != nil {
+		fail_now(t, rerr.error())
+	}
+	rec3, c3err := app.create_record_with_files("sites", fields, uploads, guest_auth())
+	if c3err != nil {
+		fail_now(t, c3err.error())
+	}
+	expect(t, app.storage.exists("sites/" + get_str(rec3, "id") + "/" + get_str(rec3, "logo")), "read_record_body + create_record_with_files")
+}
+
+fn test_partial_unique_index(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	col := must_create(t, app, Collection{
+		name: "sites",
+		fields: []Field{
+			{id: "f_domain", name: "custom_domain", kind: .text},
+			{name: "custom_domain_label", kind: .text},
+		},
+		indexes: []IndexDef{
+			{name: "domain_uq", columns: []str{"custom_domain"}, unique: true, where: "custom_domain != ''"},
+		},
+		rules: open_rules(),
+	})
+
+	// Multiple rows with "" are allowed by the partial index
+	_ = must_insert(t, app, "sites", `{"custom_domain":""}`)
+	s2 := must_insert(t, app, "sites", `{"custom_domain":""}`)
+	_ = must_insert(t, app, "sites", `{"custom_domain":"grace.org"}`)
+
+	// Duplicate non-empty value fails with 409 unique_violation
+	_, dup_err := app.create_record("sites", map[str]json.Value{"custom_domain": json.string_val("grace.org")}, guest_auth())
+	expect(t, dup_err != nil && as_api_error(dup_err).status == 409, "duplicate non-empty custom_domain must fail")
+
+	_, upd_err := app.update_record("sites", s2, map[str]json.Value{"custom_domain": json.string_val("grace.org")}, guest_auth())
+	expect(t, upd_err != nil && as_api_error(upd_err).status == 409, "update to duplicate non-empty custom_domain must fail")
+
+	// Renaming the column updates both idx.columns and idx.where cleanly
+	next := *col
+	next.fields = []Field{
+		{id: "f_domain", name: "domain", kind: .text},
+		{name: "custom_domain_label", kind: .text},
+	}
+	updated_col, uerr := app.update_collection("sites", next)
+	if uerr != nil {
+		fail_now(t, uerr.error())
+	}
+	expect(t, len(updated_col.indexes) == 1 && updated_col.indexes[0].where == "domain != ''", "renamed where: " + updated_col.indexes[0].where)
+	_ = must_insert(t, app, "sites", `{"domain":""}`)
+	_, dup_after := app.create_record("sites", map[str]json.Value{"domain": json.string_val("grace.org")}, guest_auth())
+	expect(t, dup_after != nil && as_api_error(dup_after).status == 409, "partial index still enforces uniqueness after rename")
+
+	// Invalid WHERE expression returns 422
+	_, bad_err := app.create_collection(Collection{
+		name: "bad_idx",
+		fields: []Field{{name: "x", kind: .text}},
+		indexes: []IndexDef{{name: "bad_uq", columns: []str{"x"}, unique: true, where: "no_such_col != ''"}},
+	})
+	expect(t, bad_err != nil && as_api_error(bad_err).status == 422, "invalid index where should return 422")
+}
+
+fn test_serve_graceful_handler_error(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	custom := http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+		_ = r
+		write_json(w, 200, []u8(`{"custom":true}`))
+	})
+	err := app.serve_graceful_handler("not-a-valid-addr", custom)
+	expect(t, err != nil, "expected listen error for invalid address")
+}

@@ -30,6 +30,7 @@ type TokKind enum {
 	eof
 	ident
 	ctx_var
+	param
 	string_lit
 	int_lit
 	float_lit
@@ -209,6 +210,25 @@ fn (l *Lexer) next() (Token, error) {
 			return Token{}, bad_request("invalid_filter", "unterminated string literal at position " + strconv.itoa(start))
 		}
 		return Token{kind: .string_lit, text: b.string(), pos: start}, nil
+	case '{':
+		l.pos++
+		if l.pos >= len(l.src) || l.src[l.pos] != ':' {
+			return Token{}, bad_request("invalid_filter", "expected '{:param}' at position " + strconv.itoa(start))
+		}
+		l.pos++
+		name_start := l.pos
+		if l.pos >= len(l.src) || !is_ident_start(l.src[l.pos]) {
+			return Token{}, bad_request("invalid_filter", "invalid parameter name at position " + strconv.itoa(start))
+		}
+		for l.pos < len(l.src) && (is_ident_start(l.src[l.pos]) || is_digit(l.src[l.pos])) {
+			l.pos++
+		}
+		name := l.src[name_start:l.pos]
+		if l.pos >= len(l.src) || l.src[l.pos] != '}' {
+			return Token{}, bad_request("invalid_filter", "unterminated parameter placeholder at position " + strconv.itoa(start))
+		}
+		l.pos++
+		return Token{kind: .param, text: name, pos: start}, nil
 	case '@':
 		l.pos++
 		if l.pos >= len(l.src) || !is_ident_start(l.src[l.pos]) {
@@ -274,6 +294,7 @@ type ExprKind enum {
 	literal
 	field_ref
 	ctx_ref
+	param_ref
 	list_lit
 }
 
@@ -419,6 +440,8 @@ fn (p *Parser) parse_atom() (*ExprNode, error) {
 		return &ExprNode{kind: .field_ref, ident: tok.text}, nil
 	case .ctx_var:
 		return &ExprNode{kind: .ctx_ref, ident: tok.text}, nil
+	case .param:
+		return &ExprNode{kind: .param_ref, ident: tok.text}, nil
 	case .string_lit:
 		return &ExprNode{kind: .literal, lit_val: json.string_val(tok.text)}, nil
 	case .int_lit:
@@ -467,6 +490,7 @@ type SqlCompileCtx struct {
 	store      *SchemaStore
 	auth       AuthContext
 	body       map[str]json.Value
+	params     map[str]any
 	base_alias str
 	args       []any
 	joins      []str
@@ -536,6 +560,84 @@ fn json_val_to_sql_arg(v json.Value) any {
 		return v.s
 	default:
 		return nil
+	}
+}
+
+fn normalize_param_val(v any) any {
+	if v == nil {
+		return nil
+	}
+	switch type x := v {
+	case json.Value:
+		return json_val_to_sql_arg(x)
+	default:
+		return v
+	}
+}
+
+fn resolve_param_val(params map[str]any, name str) (any, error) {
+	if params == nil {
+		return nil, bad_request("invalid_filter", "missing filter parameter: " + name)
+	}
+	v, ok := params[name]
+	if !ok {
+		return nil, bad_request("invalid_filter", "missing filter parameter: " + name)
+	}
+	return normalize_param_val(v), nil
+}
+
+fn param_to_list_items(v any) ([]any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	switch type x := v {
+	case []str:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, item)
+		}
+		return out, true
+	case []i64:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, item)
+		}
+		return out, true
+	case []f64:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, item)
+		}
+		return out, true
+	case []bool:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, item)
+		}
+		return out, true
+	case []json.Value:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, json_val_to_sql_arg(item))
+		}
+		return out, true
+	case []any:
+		out := make([]any, 0, len(x))
+		for _, item := range x {
+			out = append(out, normalize_param_val(item))
+		}
+		return out, true
+	case json.Value:
+		if x.kind != .array {
+			return nil, false
+		}
+		out := make([]any, 0, len(x.arr))
+		for _, item := range x.arr {
+			out = append(out, json_val_to_sql_arg(item))
+		}
+		return out, true
+	default:
+		return nil, false
 	}
 }
 
@@ -610,6 +712,7 @@ fn (c *SqlCompileCtx) sub_context(col *Collection, alias str) SqlCompileCtx {
 		store: c.store,
 		auth: c.auth,
 		body: c.body,
+		params: c.params,
 		base_alias: alias,
 		args: c.args,
 		joins: []str{},
@@ -948,6 +1051,12 @@ fn (c *SqlCompileCtx) compile_scalar_operand(n *ExprNode, target_field *Field, t
 			return "NULL", true, nil
 		}
 		return c.add_arg(coerce_arg_for_field(v, target_field, target_col)), false, nil
+	case .param_ref:
+		v := try resolve_param_val(c.params, n.ident)
+		if v == nil {
+			return "NULL", true, nil
+		}
+		return c.add_arg(coerce_arg_for_field(v, target_field, target_col)), false, nil
 	case .literal:
 		if n.lit_val.kind == .null {
 			return "NULL", true, nil
@@ -974,6 +1083,17 @@ fn (c *SqlCompileCtx) is_empty_string_const(n *ExprNode) bool {
 		default:
 			return false
 		}
+	case .param_ref:
+		v, err := resolve_param_val(c.params, n.ident)
+		if err != nil || v == nil {
+			return false
+		}
+		switch type s := v {
+		case str:
+			return s == ""
+		default:
+			return false
+		}
 	default:
 		return false
 	}
@@ -986,7 +1106,7 @@ fn is_nonempty_id_column(col_name str, f *Field) bool {
 fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 	// Constant-fold comparisons with no field_ref (e.g. @auth.id != '' or @auth.id = '')
 	if n.left.kind != .field_ref && n.right.kind != .field_ref && n.cmp_op != .in_op {
-		ok := try eval_expr_in_memory(n, nil, c.auth, c.body)
+		ok := try eval_expr_with_params(n, nil, c.auth, c.body, c.params)
 		if ok {
 			return "TRUE", nil
 		}
@@ -1059,10 +1179,21 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 				}
 				return "NOT EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value = " + val_sql + ")", nil
 			case .like, .nlike:
-				if n.right.kind != .literal || n.right.lit_val.kind != .string {
+				pat := ""
+				if n.right.kind == .literal && n.right.lit_val.kind == .string {
+					pat = n.right.lit_val.s
+				} else if n.right.kind == .param_ref {
+					pv := try resolve_param_val(c.params, n.right.ident)
+					switch type ps := pv {
+					case str:
+						pat = ps
+					default:
+						return "", bad_request("invalid_filter", "~ operator requires a string pattern")
+					}
+				} else {
 					return "", bad_request("invalid_filter", "~ operator requires a string pattern")
 				}
-				ph := c.add_arg(like_pattern(n.right.lit_val.s))
+				ph := c.add_arg(like_pattern(pat))
 				prefix := "EXISTS"
 				if n.cmp_op == .nlike {
 					if n.any {
@@ -1072,19 +1203,44 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 				}
 				return prefix + " (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value ILIKE " + ph + ")", nil
 			case .in_op:
-				if n.right.kind != .list_lit {
-					return "", bad_request("invalid_filter", "'in' operator requires a list literal")
-				}
-				if len(n.right.list_vals) == 0 {
-					return "FALSE", nil
-				}
-				phs := make([]str, 0, len(n.right.list_vals))
-				for _, item := range n.right.list_vals {
-					s, _, err := c.compile_scalar_operand(item, nil, "")
-					if err != nil {
-						return "", err
+				phs := []str{}
+				if n.right.kind == .list_lit {
+					if len(n.right.list_vals) == 0 {
+						return "FALSE", nil
 					}
-					phs = append(phs, s)
+					phs = make([]str, 0, len(n.right.list_vals))
+					for _, item := range n.right.list_vals {
+						s, _, err := c.compile_scalar_operand(item, nil, "")
+						if err != nil {
+							return "", err
+						}
+						phs = append(phs, s)
+					}
+				} else if n.right.kind == .param_ref {
+					if c.params == nil {
+						return "", bad_request("invalid_filter", "missing filter parameter: " + n.right.ident)
+					}
+					raw_param, ok := c.params[n.right.ident]
+					if !ok {
+						return "", bad_request("invalid_filter", "missing filter parameter: " + n.right.ident)
+					}
+					list_items, is_list := param_to_list_items(raw_param)
+					if !is_list {
+						return "", bad_request("invalid_filter", "'in' parameter '" + n.right.ident + "' must be a slice or array")
+					}
+					if len(list_items) == 0 {
+						return "FALSE", nil
+					}
+					phs = make([]str, 0, len(list_items))
+					for _, item := range list_items {
+						if item == nil {
+							phs = append(phs, "NULL")
+						} else {
+							phs = append(phs, c.add_arg(item))
+						}
+					}
+				} else {
+					return "", bad_request("invalid_filter", "'in' operator requires a list literal")
 				}
 				return "EXISTS (SELECT 1 FROM " + jname + " _j WHERE _j.record_id = " + rf.owner_al + ".id AND _j.value IN (" + strings.join(phs, ", ") + "))", nil
 			default:
@@ -1093,9 +1249,9 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		}
 	}
 
-	// Case 3: scalar_field in [...]
+	// Case 3: scalar_field in [...] or {:list}
 	if n.cmp_op == .in_op {
-		if n.right.kind != .list_lit {
+		if n.right.kind != .list_lit && n.right.kind != .param_ref {
 			return "", bad_request("invalid_filter", "'in' right operand must be a list or multi-value field")
 		}
 		var target_f *Field
@@ -1109,16 +1265,42 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		if err != nil {
 			return "", err
 		}
-		if len(n.right.list_vals) == 0 {
-			return "FALSE", nil
-		}
-		phs := make([]str, 0, len(n.right.list_vals))
-		for _, item := range n.right.list_vals {
-			s, _, ierr := c.compile_scalar_operand(item, target_f, target_col)
-			if ierr != nil {
-				return "", ierr
+		phs := []str{}
+		if n.right.kind == .list_lit {
+			if len(n.right.list_vals) == 0 {
+				return "FALSE", nil
 			}
-			phs = append(phs, s)
+			phs = make([]str, 0, len(n.right.list_vals))
+			for _, item := range n.right.list_vals {
+				s, _, ierr := c.compile_scalar_operand(item, target_f, target_col)
+				if ierr != nil {
+					return "", ierr
+				}
+				phs = append(phs, s)
+			}
+		} else {
+			if c.params == nil {
+				return "", bad_request("invalid_filter", "missing filter parameter: " + n.right.ident)
+			}
+			raw_param, ok := c.params[n.right.ident]
+			if !ok {
+				return "", bad_request("invalid_filter", "missing filter parameter: " + n.right.ident)
+			}
+			list_items, is_list := param_to_list_items(raw_param)
+			if !is_list {
+				return "", bad_request("invalid_filter", "'in' parameter '" + n.right.ident + "' must be a slice or array")
+			}
+			if len(list_items) == 0 {
+				return "FALSE", nil
+			}
+			phs = make([]str, 0, len(list_items))
+			for _, item := range list_items {
+				if item == nil {
+					phs = append(phs, "NULL")
+				} else {
+					phs = append(phs, c.add_arg(coerce_arg_for_field(item, target_f, target_col)))
+				}
+			}
 		}
 		return lhs + " IN (" + strings.join(phs, ", ") + ")", nil
 	}
@@ -1151,11 +1333,23 @@ fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
 		return "", lerr
 	}
 
-	// Handle LIKE / NOT LIKE pattern wrapping when right side is string literal
+	// Handle LIKE / NOT LIKE pattern wrapping when right side is string literal or string param
 	if n.cmp_op == .like || n.cmp_op == .nlike {
 		var rhs str
 		if n.right.kind == .literal && n.right.lit_val.kind == .string {
 			rhs = c.add_arg(like_pattern(n.right.lit_val.s))
+		} else if n.right.kind == .param_ref {
+			pv := try resolve_param_val(c.params, n.right.ident)
+			if pv == nil {
+				rhs = "NULL"
+			} else {
+				switch type ps := pv {
+				case str:
+					rhs = c.add_arg(like_pattern(ps))
+				default:
+					rhs = c.add_arg(coerce_arg_for_field(pv, lf, lcol))
+				}
+			}
 		} else {
 			r_sql, _, rerr := c.compile_scalar_operand(n.right, lf, lcol)
 			if rerr != nil {
@@ -1242,6 +1436,20 @@ fn compile_client_filter(
 	return compile_expr(store, col, expr, auth, nil, base_alias, existing_args, existing_joins, join_map, auth.is_admin)
 }
 
+fn compile_client_filter_with(
+	store *SchemaStore,
+	col *Collection,
+	expr str,
+	auth AuthContext,
+	params map[str]any,
+	base_alias str,
+	existing_args []any,
+	existing_joins []str,
+	join_map map[str]str,
+) (CompiledFilter, error) {
+	return compile_expr_with(store, col, expr, auth, nil, params, base_alias, existing_args, existing_joins, join_map, auth.is_admin)
+}
+
 fn compile_expr(
 	store *SchemaStore,
 	col *Collection,
@@ -1254,12 +1462,29 @@ fn compile_expr(
 	join_map map[str]str,
 	trusted bool,
 ) (CompiledFilter, error) {
+	return compile_expr_with(store, col, expr, auth, body, nil, base_alias, existing_args, existing_joins, join_map, trusted)
+}
+
+fn compile_expr_with(
+	store *SchemaStore,
+	col *Collection,
+	expr str,
+	auth AuthContext,
+	body map[str]json.Value,
+	params map[str]any,
+	base_alias str,
+	existing_args []any,
+	existing_joins []str,
+	join_map map[str]str,
+	trusted bool,
+) (CompiledFilter, error) {
 	node := try store.parse_expr_cached(expr)
 	ctx := SqlCompileCtx{
 		col: col,
 		store: store,
 		auth: auth,
 		body: body,
+		params: params,
 		base_alias: base_alias,
 		args: existing_args,
 		joins: existing_joins,
@@ -1284,38 +1509,42 @@ fn compile_expr(
 // Evaluates an expression without the database. Relation paths are null here, so it only suits
 // expressions without fields, such as '@auth.id != \'\''.
 fn eval_expr_in_memory(node *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value) (bool, error) {
+	return eval_expr_with_params(node, record, auth, body, nil)
+}
+
+fn eval_expr_with_params(node *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value, params map[str]any) (bool, error) {
 	switch node.kind {
 	case .or_op:
-		if try eval_expr_in_memory(node.left, record, auth, body) {
+		if try eval_expr_with_params(node.left, record, auth, body, params) {
 			return true, nil
 		}
-		return eval_expr_in_memory(node.right, record, auth, body)
+		return eval_expr_with_params(node.right, record, auth, body, params)
 	case .and_op:
-		if !try eval_expr_in_memory(node.left, record, auth, body) {
+		if !try eval_expr_with_params(node.left, record, auth, body, params) {
 			return false, nil
 		}
-		return eval_expr_in_memory(node.right, record, auth, body)
+		return eval_expr_with_params(node.right, record, auth, body, params)
 	case .not_op:
-		res := try eval_expr_in_memory(node.left, record, auth, body)
+		res := try eval_expr_with_params(node.left, record, auth, body, params)
 		return !res, nil
 	case .literal:
 		return node.lit_val.kind == .bool && node.lit_val.b, nil
 	case .field_ref:
-		v := resolve_mem_val(node, record, auth, body)
+		v := try resolve_mem_val(node, record, auth, body, params)
 		return v.kind == .bool && v.b, nil
 	case .cmp:
-		lv := resolve_mem_val(node.left, record, auth, body)
+		lv := try resolve_mem_val(node.left, record, auth, body, params)
 		if node.cmp_op == .in_op {
 			if node.right.kind == .list_lit {
 				for _, item := range node.right.list_vals {
-					iv := resolve_mem_val(item, record, auth, body)
+					iv := try resolve_mem_val(item, record, auth, body, params)
 					if mem_vals_equal(lv, iv) {
 						return true, nil
 					}
 				}
 				return false, nil
 			}
-			rv := resolve_mem_val(node.right, record, auth, body)
+			rv := try resolve_mem_val(node.right, record, auth, body, params)
 			if rv.kind == .array {
 				for _, elem := range rv.arr {
 					if mem_vals_equal(lv, elem) {
@@ -1326,7 +1555,7 @@ fn eval_expr_in_memory(node *ExprNode, record map[str]json.Value, auth AuthConte
 			}
 			return false, nil
 		}
-		rv := resolve_mem_val(node.right, record, auth, body)
+		rv := try resolve_mem_val(node.right, record, auth, body, params)
 		if lv.kind == .array {
 			if node.cmp_op == .eq {
 				for _, elem := range lv.arr {
@@ -1377,43 +1606,46 @@ fn eval_expr_in_memory(node *ExprNode, record map[str]json.Value, auth AuthConte
 	}
 }
 
-fn resolve_mem_val(n *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value) json.Value {
+fn resolve_mem_val(n *ExprNode, record map[str]json.Value, auth AuthContext, body map[str]json.Value, params map[str]any) (json.Value, error) {
 	switch n.kind {
 	case .literal:
-		return n.lit_val
+		return n.lit_val, nil
+	case .param_ref:
+		v := try resolve_param_val(params, n.ident)
+		return sql_arg_to_json(v), nil
 	case .field_ref:
 		if record != nil {
 			if v, ok := record[n.ident]; ok {
-				return v
+				return v, nil
 			}
 		}
-		return json.null_val()
+		return json.null_val(), nil
 	case .ctx_ref:
 		if n.ident == "@auth.id" {
-			return json.string_val(auth.record_id)
+			return json.string_val(auth.record_id), nil
 		}
 		if n.ident == "@auth.collection" {
-			return json.string_val(auth.collection)
+			return json.string_val(auth.collection), nil
 		}
 		if n.ident == "@channel" && body != nil {
-			return body["channel"] or json.null_val()
+			return body["channel"] or json.null_val(), nil
 		}
 		if n.ident == "@now" {
-			return json.string_val(time.format_rfc3339(time.now()))
+			return json.string_val(time.format_rfc3339(time.now())), nil
 		}
 		if strings.has_prefix(n.ident, "@auth.") && auth.record != nil {
 			if v, ok := auth.record[n.ident[6:]]; ok {
-				return v
+				return v, nil
 			}
 		}
 		if strings.has_prefix(n.ident, "@body.") && body != nil {
 			if v, ok := body[n.ident[6:]]; ok {
-				return v
+				return v, nil
 			}
 		}
-		return json.null_val()
+		return json.null_val(), nil
 	default:
-		return json.null_val()
+		return json.null_val(), nil
 	}
 }
 

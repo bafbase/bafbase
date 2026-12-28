@@ -313,6 +313,51 @@ fn pair_fields(old *Collection, next *Collection) []i64 {
 	return out
 }
 
+fn replace_sql_idents(expr str, renamed map[str]str) str {
+	if len(renamed) == 0 || expr == "" {
+		return expr
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(expr) {
+		c := expr[i]
+		if c == '\'' {
+			b.write_byte(c)
+			i++
+			for i < len(expr) {
+				ch := expr[i]
+				b.write_byte(ch)
+				i++
+				if ch == '\'' {
+					if i < len(expr) && expr[i] == '\'' {
+						b.write_byte('\'')
+						i++
+						continue
+					}
+					break
+				}
+			}
+			continue
+		}
+		if is_ident_start(c) {
+			start := i
+			for i < len(expr) && (is_ident_start(expr[i]) || is_digit(expr[i])) {
+				i++
+			}
+			word := expr[start:i]
+			if next_name, ok := renamed[word]; ok {
+				b.write_string(next_name)
+			} else {
+				b.write_string(word)
+			}
+			continue
+		}
+		b.write_byte(c)
+		i++
+	}
+	return b.string()
+}
+
 // Indexes that still name a renamed field get its new name.
 fn rename_index_columns(indexes []IndexDef, old *Collection, next *Collection, pairs []i64) []IndexDef {
 	renamed := map[str]str{}
@@ -330,7 +375,12 @@ fn rename_index_columns(indexes []IndexDef, old *Collection, next *Collection, p
 			}
 			cols = append(cols, c)
 		}
-		out = append(out, IndexDef{name: idx.name, columns: cols, unique: idx.unique})
+		out = append(out, IndexDef{
+			name: idx.name,
+			columns: cols,
+			unique: idx.unique,
+			where: replace_sql_idents(idx.where, renamed),
+		})
 	}
 	return out
 }

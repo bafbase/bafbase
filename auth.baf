@@ -65,7 +65,7 @@ type JwtHeader struct {
 	pub typ str
 }
 
-type JwtClaims struct {
+pub type JwtClaims struct {
 	pub sub str
 	pub col str
 	pub adm bool
@@ -191,7 +191,7 @@ fn (c *TokenCache) add(key *ed25519.PrivateKey, sum [32]u8, claims JwtClaims) vo
 	c.claims[sum] = claims
 }
 
-fn (a *App) verify_access_token(token str) (JwtClaims, error) {
+pub fn (a *App) verify_access_token(token str) (JwtClaims, error) {
 	key := a.signing_key
 	sum := sha256.sum256([]u8(token))
 	claims, found := a.verified_tokens.get(key, sum)
@@ -707,9 +707,21 @@ pub fn (ctx AuthContext) allows_scope(col_name str, action str) bool {
 	return false
 }
 
-fn (a *App) resolve_auth_from_request(r *http.ServerRequest) (AuthContext, error) {
+// Resolves AuthContext (including client IP) from Bearer token, X-API-Key header, or HttpOnly cookie.
+// Enforces Origin/Sec-Fetch-Site CSRF checks on mutating cookie-authenticated requests.
+pub fn (a *App) auth_from_request(r *http.ServerRequest) (AuthContext, error) {
 	auth := try a.auth_from_credentials(r)
 	auth.ip = a.client_ip(r)
+	return auth, nil
+}
+
+// Like auth_from_request, but only accepts sessions belonging to col_name.
+// Admin sessions, API keys, and sessions from other collections are returned as guests.
+pub fn (a *App) auth_from_request_for(r *http.ServerRequest, col_name str) (AuthContext, error) {
+	auth := try a.auth_from_request(r)
+	if auth.is_admin || auth.api_key_id != "" || (auth.collection != "" && auth.collection != col_name) {
+		return AuthContext{ip: auth.ip}, nil
+	}
 	return auth, nil
 }
 
@@ -746,7 +758,7 @@ fn is_mutating_method(m str) bool {
 	return m == http.method_post || m == http.method_put || m == http.method_patch || m == http.method_delete
 }
 
-fn verify_cookie_csrf(r *http.ServerRequest) error {
+pub fn verify_cookie_csrf(r *http.ServerRequest) error {
 	sfs := strings.to_lower(strings.trim_space(r.header.get("Sec-Fetch-Site")))
 	if sfs == "cross-site" {
 		return forbidden("cross-site cookie request blocked")
@@ -808,7 +820,7 @@ fn (a *App) auth_context_from_token(tok str, use str) (AuthContext, error) {
 	}, nil
 }
 
-fn (a *App) set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult) void {
+pub fn (a *App) set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult) void {
 	secure := a.uses_tls || r.header.get("X-Forwarded-Proto") == "https"
 	_ = http.set_cookie(w, &http.Cookie{
 		name: access_cookie_name,
@@ -830,7 +842,7 @@ fn (a *App) set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res A
 	})
 }
 
-fn clear_auth_cookies(w http.ResponseWriter) void {
+pub fn (a *App) clear_auth_cookies(w http.ResponseWriter) void {
 	_ = http.set_cookie(w, &http.Cookie{
 		name: access_cookie_name,
 		value: "",
@@ -864,7 +876,7 @@ fn host_of_address(addr str) str {
 
 // Any client can send X-Forwarded-For, so headers only count if the settings name them. That is
 // right when a reverse proxy sets them.
-fn (a *App) client_ip(r *http.ServerRequest) str {
+pub fn (a *App) client_ip(r *http.ServerRequest) str {
 	proxy := a.get_settings().trusted_proxy
 	for _, name := range proxy.headers {
 		value := strings.trim_space(r.header.get(name))

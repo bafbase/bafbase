@@ -476,7 +476,7 @@ fn (a *App) replay(c *WsClient, sub *WsSubscription, since str) bool {
 }
 
 fn (a *App) handle_ws(w http.ResponseWriter, r *http.ServerRequest) void {
-	init_auth, aerr := a.resolve_auth_from_request(r)
+	init_auth, aerr := a.auth_from_request(r)
 	if aerr != nil {
 		init_auth = guest_auth()
 	}

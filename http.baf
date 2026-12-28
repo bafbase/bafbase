@@ -10,7 +10,7 @@ import (
 
 const max_json_body_bytes i64 = 2 * 1024 * 1024
 
-fn read_body_limited(r io.Reader, max_bytes i64) ([]u8, error) {
+pub fn read_body_limited(r io.Reader, max_bytes i64) ([]u8, error) {
 	out := make([]u8, 0, 512)
 	var chunk [4096]u8
 	for {
@@ -31,18 +31,18 @@ fn read_body_limited(r io.Reader, max_bytes i64) ([]u8, error) {
 	return out, nil
 }
 
-fn write_json(w http.ResponseWriter, status i64, payload []u8) void {
+pub fn write_json(w http.ResponseWriter, status i64, payload []u8) void {
 	w.header().set("Content-Type", "application/json; charset=utf-8")
 	w.write_header(status)
 	_, _ = w.write(payload)
 }
 
-fn write_error(w http.ResponseWriter, err error) void {
+pub fn write_error(w http.ResponseWriter, err error) void {
 	api_err := as_api_error(err)
 	write_json(w, api_err.status, api_err.to_json())
 }
 
-fn write_value<T>(w http.ResponseWriter, status i64, v *T) void {
+pub fn write_value<T>(w http.ResponseWriter, status i64, v *T) void {
 	b := json.marshal(v) catch err {
 		write_error(w, internal_error(err.error()))
 		return
@@ -50,7 +50,7 @@ fn write_value<T>(w http.ResponseWriter, status i64, v *T) void {
 	write_json(w, status, b)
 }
 
-fn read_json_object(r *http.ServerRequest) (map[str]json.Value, error) {
+pub fn read_json_object(r *http.ServerRequest) (map[str]json.Value, error) {
 	if r.body == nil {
 		return nil, bad_request("invalid_json", "empty request body")
 	}
@@ -64,7 +64,7 @@ fn read_json_object(r *http.ServerRequest) (map[str]json.Value, error) {
 	return v.obj, nil
 }
 
-fn read_json_into<T>(r *http.ServerRequest, out *T) error {
+pub fn read_json_into<T>(r *http.ServerRequest, out *T) error {
 	if r.body == nil {
 		return bad_request("invalid_json", "empty request body")
 	}
@@ -75,9 +75,12 @@ fn read_json_into<T>(r *http.ServerRequest, out *T) error {
 	return nil
 }
 
-// Reads a record from a JSON body, or from a form that can have files.
-fn (a *App) read_record_body(r *http.ServerRequest, col_name str) (map[str]json.Value, []UploadedFile, error) {
+// Reads a record from a JSON body, or from a multipart form that can include uploaded files.
+pub fn (a *App) read_record_body(r *http.ServerRequest, col_name str) (map[str]json.Value, []UploadedFile, error) {
 	if strings.has_prefix(strings.to_lower(r.header.get("Content-Type")), "multipart/form-data") {
+		if r.body == nil {
+			return nil, nil, bad_request("invalid_multipart", "empty request body")
+		}
 		return parse_multipart_record(r, try a.get_collection(col_name))
 	}
 	return try read_json_object(r), nil, nil
@@ -118,7 +121,7 @@ fn (a *App) check_rate_limit(w http.ResponseWriter, r *http.ServerRequest, limit
 }
 
 fn (a *App) require_admin(w http.ResponseWriter, r *http.ServerRequest) (AuthContext, bool) {
-	auth := a.resolve_auth_from_request(r) catch err {
+	auth := a.auth_from_request(r) catch err {
 		write_error(w, err)
 		return AuthContext{}, false
 	}
@@ -298,7 +301,7 @@ fn (a *App) register_routes() error {
 			write_error(w, bad_request("not_auth_collection", "collection '" + col_name + "' is not an auth collection"))
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -307,15 +310,9 @@ fn (a *App) register_routes() error {
 			write_error(w, berr)
 			return
 		}
-		rec := a.create_record(col_name, body, auth) catch err {
+		rec := a.create_record_with_files(col_name, body, uploads, auth) catch err {
 			write_error(w, err)
 			return
-		}
-		if len(uploads) > 0 {
-			a.store_uploaded_files(col_name, rec["id"].s, uploads) catch err {
-				write_error(w, internal_error(err.error()))
-				return
-			}
 		}
 		write_value(w, http.status_created, &rec)
 	})
@@ -381,12 +378,12 @@ fn (a *App) register_routes() error {
 			}
 		}
 		_ = a.logout_session(refresh_tok)
-		clear_auth_cookies(w)
+		a.clear_auth_cookies(w)
 		w.write_header(http.status_no_content)
 	})
 
 	try a.mux.post("/api/v1/auth/logout-all", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -398,12 +395,12 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		clear_auth_cookies(w)
+		a.clear_auth_cookies(w)
 		w.write_header(http.status_no_content)
 	})
 
 	try a.mux.get("/api/v1/auth/me", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -558,7 +555,7 @@ fn (a *App) register_routes() error {
 	// --- Short-Lived File Tokens ---
 
 	try a.mux.post("/api/v1/files/token", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -968,7 +965,7 @@ fn (a *App) register_routes() error {
 	})
 
 	try a.mux.get("/api/v1/metrics", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -998,7 +995,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1020,7 +1017,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1065,7 +1062,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1098,7 +1095,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1108,13 +1105,9 @@ fn (a *App) register_routes() error {
 			write_error(w, berr)
 			return
 		}
-		rec, is_new, uerr := a.upsert_record(col_name, body, auth)
+		rec, is_new, uerr := a.upsert_record_with_files(col_name, body, uploads, auth)
 		if uerr != nil {
 			write_error(w, uerr)
-			return
-		}
-		a.store_uploaded_files(col_name, rec["id"].s, uploads) catch err {
-			write_error(w, internal_error(err.error()))
 			return
 		}
 		status := http.status_ok
@@ -1128,7 +1121,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1153,7 +1146,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1163,15 +1156,9 @@ fn (a *App) register_routes() error {
 			write_error(w, berr)
 			return
 		}
-		rec := a.create_record(col_name, body, auth) catch err {
+		rec := a.create_record_with_files(col_name, body, uploads, auth) catch err {
 			write_error(w, err)
 			return
-		}
-		if len(uploads) > 0 {
-			a.store_uploaded_files(col_name, rec["id"].s, uploads) catch err {
-				write_error(w, internal_error(err.error()))
-				return
-			}
 		}
 		write_value(w, http.status_created, &rec)
 	})
@@ -1180,7 +1167,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1191,15 +1178,9 @@ fn (a *App) register_routes() error {
 			write_error(w, berr)
 			return
 		}
-		rec := a.update_record(col_name, rec_id, body, auth) catch err {
+		rec := a.update_record_with_files(col_name, rec_id, body, uploads, auth) catch err {
 			write_error(w, err)
 			return
-		}
-		if len(uploads) > 0 {
-			a.store_uploaded_files(col_name, rec_id, uploads) catch err {
-				write_error(w, internal_error(err.error()))
-				return
-			}
 		}
 		write_value(w, http.status_ok, &rec)
 	})
@@ -1208,7 +1189,7 @@ fn (a *App) register_routes() error {
 		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1268,7 +1249,7 @@ fn (a *App) register_sign_in_routes() error {
 		if !a.check_rate_limit(w, r, a.auth_limiter, "email_req") {
 			return
 		}
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1325,7 +1306,7 @@ fn (a *App) register_sign_in_routes() error {
 	// --- Passkeys ---
 
 	try a.mux.post("/api/v1/auth/{col}/passkeys/register/begin", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1337,7 +1318,7 @@ fn (a *App) register_sign_in_routes() error {
 	})
 
 	try a.mux.post("/api/v1/auth/{col}/passkeys/register/finish", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1382,7 +1363,7 @@ fn (a *App) register_sign_in_routes() error {
 	})
 
 	try a.mux.get("/api/v1/auth/{col}/passkeys", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}
@@ -1394,7 +1375,7 @@ fn (a *App) register_sign_in_routes() error {
 	})
 
 	try a.mux.delete("/api/v1/auth/{col}/passkeys/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		auth := a.resolve_auth_from_request(r) catch err {
+		auth := a.auth_from_request(r) catch err {
 			write_error(w, err)
 			return
 		}

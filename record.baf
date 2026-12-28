@@ -14,8 +14,84 @@ import (
 // Record is a dynamic collection row represented as a map of field name to JSON value.
 pub type Record = map[str]json.Value
 
+// Returns the raw JSON value for key, or json.null_val() if absent or rec is nil.
+pub fn get_val(rec Record, key str) json.Value {
+	if rec == nil {
+		return json.null_val()
+	}
+	if v, ok := rec[key]; ok {
+		return v
+	}
+	return json.null_val()
+}
+
+// Returns the string value for key, or "" if absent or not a string.
+pub fn get_str(rec Record, key str) str {
+	v := get_val(rec, key)
+	if v.kind == .string {
+		return v.s
+	}
+	return ""
+}
+
+// Returns the integer value for key, or 0 if absent or not a number.
+pub fn get_int(rec Record, key str) i64 {
+	v := get_val(rec, key)
+	if v.kind == .number {
+		return i64(v.num)
+	}
+	return 0
+}
+
+// Returns the floating-point value for key, or 0.0 if absent or not a number.
+pub fn get_float(rec Record, key str) f64 {
+	v := get_val(rec, key)
+	if v.kind == .number {
+		return v.num
+	}
+	return 0.0
+}
+
+// Returns the boolean value for key, or false if absent or not a boolean.
+pub fn get_bool(rec Record, key str) bool {
+	v := get_val(rec, key)
+	if v.kind == .bool {
+		return v.b
+	}
+	return false
+}
+
+// Parses an RFC3339 datetime field for key. Returns (zero, false) if absent or invalid.
+pub fn get_datetime(rec Record, key str) (time.Time, bool) {
+	s := get_str(rec, key)
+	if s == "" {
+		return time.Time{}, false
+	}
+	t := time.parse_rfc3339(s) catch {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// Returns string elements of an array field (multi-select, multi-relation, multi-file).
+pub fn get_strings(rec Record, key str) []str {
+	v := get_val(rec, key)
+	if v.kind != .array {
+		return []str{}
+	}
+	out := make([]str, 0, len(v.arr))
+	for _, elem := range v.arr {
+		if elem.kind == .string {
+			out = append(out, elem.s)
+		}
+	}
+	return out
+}
+
 pub type ListOptions struct {
 	pub filter   str
+	// Named parameter bindings for {:name} placeholders in filter.
+	pub params   map[str]any
 	pub sort     str
 	pub page     i64
 	pub per_page i64

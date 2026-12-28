@@ -1,0 +1,407 @@
+import (
+	"github.com/twharmon/emsql"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// What access rules can say about plans.
+//
+// _billing is about a payer. In a rule of the payers themselves it comes first, and in others after
+// the relation to the payer, as in org._billing.plan. It has:
+//   plan, option, status, seats, trial_end, period_start, period_end, cancel_at
+//   active            whether the payer has a plan that is paid for, or in its trial
+//   features          compared as a whole, as in org._billing.features ?= 'export'
+//   limits.projects   from the plan; unlimited is a very large number, and unknown names are 0
+//   used.projects     a count of the payer, or the usage of a meter in this period
+//
+// @billing.plans and @billing.features are about the caller: what any payer gives them that has them
+// as a member. They fit what belongs to no payer. For records of an organization, use its _billing,
+// or else members of one that pays could use the plan in another.
+
+const billing_segment str = "_billing"
+
+// Larger than any count, and exact in JSON.
+const billing_unlimited i64 = 9007199254740991
+
+fn billing_part(parts []str) i64 {
+	for i, part := range parts {
+		if part == billing_segment {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (c *SqlCompileCtx) billing_or_empty() *BillingSettings {
+	b := c.store.billing_settings()
+	if b == nil {
+		return &BillingSettings{}
+	}
+	return b
+}
+
+// Joins the account of the payer that the path before _billing leads to.
+fn (c *SqlCompileCtx) join_billing(parts []str, at i64, path str) (*Collection, str, str, error) {
+	owner, owner_alias, err := c.join_relations(parts[:at], path)
+	if err != nil {
+		return nil, "", "", err
+	}
+	key := "$" + strings.join(parts[:at], ".")
+	if alias, ok := c.join_map[key]; ok {
+		return owner, owner_alias, alias, nil
+	}
+	c.next_join++
+	alias := "b" + strconv.itoa(c.next_join)
+	c.join_map[key] = alias
+	c.joins = append(c.joins, "LEFT JOIN _billing_accounts " + alias + " ON " + billing_account_of(c.billing_or_empty(), alias, owner.name, owner_alias))
+	return owner, owner_alias, alias, nil
+}
+
+fn billing_account_of(b *BillingSettings, alias str, collection str, record_alias str) str {
+	mode := "FALSE"
+	if b.is_live() {
+		mode = "TRUE"
+	}
+	return alias + ".livemode = " + mode + " AND " + alias + ".collection = " + sql_quote_str(collection) + " AND " + alias + ".record_id = " + record_alias + ".id"
+}
+
+// The plan of an account, or the default plan.
+fn effective_plan_sql(b *BillingSettings, alias str) str {
+	return "(CASE WHEN COALESCE(" + alias + ".plan, '') = '' THEN " + sql_quote_str(b.default_plan) + " ELSE " + alias + ".plan END)"
+}
+
+fn (c *SqlCompileCtx) resolve_billing_path(parts []str, at i64, path str) (ResolvedField, error) {
+	if !c.trusted {
+		// Clients could find out who pays for what.
+		return ResolvedField{}, c.unknown_field(path)
+	}
+	if known, ok := c.billing[path]; ok {
+		return known, nil
+	}
+	owner, owner_alias, alias, err := c.join_billing(parts, at, path)
+	if err != nil {
+		return ResolvedField{}, err
+	}
+	b := c.billing_or_empty()
+	rest := parts[at + 1:]
+	out := ResolvedField{owner_col: owner, owner_al: owner_alias, col_name: strings.join(rest, ".")}
+	if len(rest) == 1 {
+		switch rest[0] {
+		case "plan":
+			out.sql_expr = effective_plan_sql(b, alias)
+		case "option":
+			out.sql_expr = "COALESCE(" + alias + ".option_key, '')"
+		case "status":
+			out.sql_expr = "COALESCE(" + alias + ".status, '')"
+		case "seats":
+			out.sql_expr = "COALESCE(" + alias + ".seats, 0)"
+		case "active":
+			out.sql_expr = "(COALESCE(" + alias + ".plan, '') != '')"
+		case "trial_end", "period_start", "period_end", "cancel_at":
+			out.sql_expr = alias + "." + rest[0]
+			out.field = &Field{name: rest[0], kind: .datetime}
+		case "features":
+			return out, bad_request("invalid_filter", "'" + path + "' can only be compared with a feature, as in " + path + " ?= 'export'")
+		default:
+			return out, c.unknown_field(path)
+		}
+	} else if len(rest) == 2 && rest[0] == "limits" {
+		out.sql_expr = b.limit_sql(alias, rest[1])
+	} else if len(rest) == 2 && rest[0] == "used" {
+		out.sql_expr = try c.used_sql(b, owner, owner_alias, alias, rest[1])
+	} else {
+		return out, c.unknown_field(path)
+	}
+	if c.billing == nil {
+		c.billing = map[str]ResolvedField{}
+	}
+	c.billing[path] = out
+	return out, nil
+}
+
+fn (b *BillingSettings) limit_sql(alias str, name str) str {
+	cases := ""
+	for _, p := range b.plans {
+		limit := p.limits[name] or 0
+		if limit < 0 {
+			limit = billing_unlimited
+		}
+		cases += " WHEN " + sql_quote_str(p.key) + " THEN " + strconv.itoa(limit)
+	}
+	if cases == "" {
+		return "0"
+	}
+	return "(CASE " + effective_plan_sql(b, alias) + cases + " ELSE 0 END)"
+}
+
+fn start_of_month(now time.Time) time.Time {
+	_, _, day := now.utc_date()
+	hour, minute, second := now.clock()
+	return time.unix(now.unix() - ((day - 1) * 24 + hour) * 3600 - minute * 60 - second, 0)
+}
+
+fn (c *SqlCompileCtx) used_sql(b *BillingSettings, owner *Collection, owner_alias str, alias str, name str) (str, error) {
+	c.next_join++
+	rows := "u" + strconv.itoa(c.next_join)
+	if payer := b.find_payer(owner.name); payer != nil {
+		if count, ok := payer.counts[name]; ok {
+			source := c.store.get(count.collection)
+			if source == nil || source.find_field(count.field) == nil {
+				return "", bad_request("invalid_filter", "the count '" + name + "' in the billing settings no longer fits the collections")
+			}
+			sub := c.sub_context(source, rows)
+			sub.body = nil
+			cond := ""
+			if strings.trim_space(count.filter) != "" {
+				where_sql := try sub.compile_node(try c.store.parse_expr_cached(count.filter))
+				cond = " AND (" + where_sql + ")"
+			}
+			c.take_from(&sub)
+			return "(SELECT COUNT(*) FROM " + source.name + " " + rows + joins_sql(sub.joins) + " WHERE " + rows + "." + count.field + " = " + owner_alias + ".id" + cond + ")", nil
+		}
+	}
+	for _, m := range b.meters {
+		if m == name {
+			mode := "FALSE"
+			if b.is_live() {
+				mode = "TRUE"
+			}
+			since := "COALESCE(" + alias + ".period_start, TIMESTAMP '" + time.format_rfc3339(start_of_month(c.now)) + "')"
+			return "(SELECT COALESCE(SUM(" + rows + ".quantity), 0) FROM _billing_usage " + rows + " WHERE " + rows + ".livemode = " + mode +
+				" AND " + rows + ".collection = " + sql_quote_str(owner.name) + " AND " + rows + ".record_id = " + owner_alias + ".id AND " +
+				rows + ".meter = " + sql_quote_str(name) + " AND " + rows + ".created_at >= " + since + ")", nil
+		}
+	}
+	// Schemas can come before the settings. Unknown names evaluate to NULL so comparisons fail closed.
+	return "NULL", nil
+}
+
+// --- Features and the plans of the caller ---
+
+fn (b *BillingSettings) plans_with(feature str) []str {
+	out := []str{}
+	for _, p := range b.plans {
+		if is_in_list(feature, p.features) {
+			out = append(out, p.key)
+		}
+	}
+	return out
+}
+
+fn (b *BillingSettings) all_features() []str {
+	all := []str{}
+	for _, p := range b.plans {
+		all = append(all, ...p.features)
+	}
+	return dedupe_strings(all)
+}
+
+fn quoted_list(values []str) str {
+	out := []str{}
+	for _, v := range values {
+		out = append(out, sql_quote_str(v))
+	}
+	return strings.join(out, ", ")
+}
+
+fn is_billing_list(n *ExprNode) bool {
+	if n.kind == .ctx_ref {
+		return strings.has_prefix(n.ident, "@billing")
+	}
+	return n.kind == .field_ref && (n.ident == billing_segment + ".features" || strings.has_suffix(n.ident, "." + billing_segment + ".features"))
+}
+
+// Compiles comparisons with the lists of features and plans. Returns "" for all others.
+fn (c *SqlCompileCtx) compile_billing_cmp(n *ExprNode) (str, error) {
+	list := n.left
+	other := n.right
+	is_left := is_billing_list(n.left)
+	if !is_left {
+		if !is_billing_list(n.right) {
+			return "", nil
+		}
+		list = n.right
+		other = n.left
+	}
+	if list.kind == .field_ref && c.multi_hop(list.ident) >= 0 {
+		// compile_multi_hop comes back with the rest of the path.
+		return "", nil
+	}
+	if !(n.cmp_op == .eq || n.cmp_op == .neq || (n.cmp_op == .in_op && !is_left)) {
+		return "", bad_request("invalid_filter", "'" + list.ident + "' can only be used with =, ?=, != and 'in'")
+	}
+	sql := try c.compile_billing_has(list, other)
+	if n.cmp_op == .neq {
+		switch sql {
+		case "TRUE":
+			return "FALSE", nil
+		case "FALSE":
+			return "TRUE", nil
+		default:
+			return "(NOT " + sql + ")", nil
+		}
+	}
+	return sql, nil
+}
+
+fn (c *SqlCompileCtx) compile_billing_has(list *ExprNode, other *ExprNode) (str, error) {
+	b := c.billing_or_empty()
+	is_plan := false
+	known := b.all_features()
+	var has fn(str) (str, error)
+	if list.kind == .ctx_ref {
+		switch list.ident {
+		case "@billing.plans":
+			is_plan = true
+			known = []str{}
+			for _, p := range b.plans {
+				known = append(known, p.key)
+			}
+		case "@billing.features":
+		default:
+			return "", bad_request("invalid_filter", "unknown context variable: " + list.ident)
+		}
+		has = (value str) (str, error) => {
+			if is_plan {
+				return c.caller_has_plan(b, []str{value})
+			}
+			return c.caller_has_plan(b, b.plans_with(value))
+		}
+	} else {
+		if !c.trusted {
+			return "", c.unknown_field(list.ident)
+		}
+		parts := strings.split(list.ident, ".")
+		_, _, alias, err := c.join_billing(parts, len(parts) - 2, list.ident)
+		if err != nil {
+			return "", err
+		}
+		has = (value str) (str, error) => {
+			with := b.plans_with(value)
+			if len(with) == 0 {
+				return "FALSE", nil
+			}
+			return "(" + effective_plan_sql(b, alias) + " IN (" + quoted_list(with) + "))", nil
+		}
+	}
+	if other.kind != .field_ref {
+		if other.kind == .list_lit || is_billing_list(other) {
+			return "", bad_request("invalid_filter", "'" + list.ident + "' can only be compared with one value")
+		}
+		v := try resolve_mem_val(other, nil, c.auth, c.body, c.params)
+		if v.kind != .string || !is_in_list(v.s, known) {
+			return "FALSE", nil
+		}
+		return has(v.s)
+	}
+	// The value comes from the record, as in plan_needed in @billing.plans.
+	value_sql, _, err := c.compile_scalar_operand(other, nil, "")
+	if err != nil {
+		return "", err
+	}
+	choices := []str{}
+	for _, value := range known {
+		cond := try has(value)
+		if cond == "FALSE" {
+			continue
+		}
+		same := value_sql + " = " + sql_quote_str(value)
+		if cond == "TRUE" {
+			choices = append(choices, same)
+		} else {
+			choices = append(choices, "(" + same + " AND " + cond + ")")
+		}
+	}
+	if len(choices) == 0 {
+		return "FALSE", nil
+	}
+	// Records without a value have none of them.
+	return "COALESCE((" + strings.join(choices, " OR ") + "), FALSE)", nil
+}
+
+// A condition for whether any payer that has the caller as a member has one of the plans.
+fn (c *SqlCompileCtx) caller_has_plan(b *BillingSettings, plans []str) (str, error) {
+	if len(plans) == 0 || c.auth.record_id == "" || c.auth.is_admin {
+		return "FALSE", nil
+	}
+	if is_in_list(b.default_plan, plans) {
+		return "TRUE", nil
+	}
+	found := []str{}
+	for i := 0; i < len(b.payers); i++ {
+		payer := &b.payers[i]
+		col := c.store.get(payer.collection)
+		if col == nil {
+			continue
+		}
+		c.next_join++
+		alias := "p" + strconv.itoa(c.next_join)
+		account := "a" + strconv.itoa(c.next_join)
+		sub := c.sub_context(col, alias)
+		sub.trusted = true
+		sub.body = nil
+		member := try sub.compile_node(try c.store.parse_expr_cached(payer.member_rule(col)))
+		c.take_from(&sub)
+		if member == "FALSE" {
+			continue
+		}
+		found = append(
+			found, "EXISTS (SELECT 1 FROM " + col.name + " " + alias + " JOIN _billing_accounts " + account + " ON " +
+			billing_account_of(b, account, col.name, alias) + joins_sql(sub.joins) +
+			" WHERE " + account + ".plan IN (" + quoted_list(plans) + ") AND (" + member + "))",
+		)
+	}
+	if len(found) == 0 {
+		return "FALSE", nil
+	}
+	return "(" + strings.join(found, " OR ") + ")", nil
+}
+
+// --- The same numbers for others than rules ---
+
+// Returns the counts of a payer, and its usage in this period.
+fn (a *App) billing_used(b *BillingSettings, collection str, record_id str) (map[str]i64, error) {
+	out := map[str]i64{}
+	err := a.db.read(tx => {
+		out = try a.billing_used_tx(tx, b, collection, record_id)
+		return nil
+	})
+	return out, translate_db_error(err)
+}
+
+fn (a *App) billing_used_tx(tx *emsql.Tx, b *BillingSettings, collection str, record_id str) (map[str]i64, error) {
+	out := map[str]i64{}
+	payer := try need_payer(b, collection)
+	col := try a.get_collection(collection)
+	names := []str{}
+	for name := range payer.counts {
+		names = append(names, name)
+	}
+	names = append(names, ...b.meters)
+	if len(names) == 0 {
+		return out, nil
+	}
+	ctx := SqlCompileCtx{
+		col: col,
+		store: a.schemas,
+		auth: admin_auth(),
+		base_alias: "t0",
+		args: []any{record_id},
+		joins: []str{},
+		join_map: map[str]str{},
+		now: time.now(),
+		trusted: true,
+	}
+	exprs := []str{}
+	for _, name := range names {
+		found := try ctx.resolve_field_path(billing_segment + ".used." + name)
+		exprs = append(exprs, found.sql_expr + " AS n_" + name)
+	}
+	try for row := range tx.query("SELECT " + strings.join(exprs, ", ") + " FROM " + col.name + " t0" + joins_sql(ctx.joins) + " WHERE t0.id = $1", ...ctx.args) {
+		for _, name := range names {
+			out[name] = try row.get<i64>("n_" + name)
+		}
+	}
+	return out, nil
+}

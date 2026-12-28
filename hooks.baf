@@ -153,6 +153,7 @@ fn (a *App) emit_after_event(ev *RecordEvent) void {
 		a.hooks.run_after(a.hooks.after_delete, ev)
 	default:
 	}
+	a.note_seat_change(ev)
 	if a.webhooks != nil {
 		a.webhooks.enqueue(ev)
 	}

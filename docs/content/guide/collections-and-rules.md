@@ -150,6 +150,7 @@ Every collection has five rules: `list`, `view`, `create`, `update`, and `delete
 - `@auth.id`, `@auth.email`, `@auth.collection`, `@auth.verified`, `@auth.<field>` — authenticated user claims
 - `@body.<field>` — incoming request field values (useful on `create` / `update` rules)
 - `@now` — current UTC timestamp
+- `@billing.plans`, `@billing.features`, and `_billing` after a relation — [plans of the caller and of others](../billing/#plans-in-access-rules)
 
 ## Filter & Query Syntax
 

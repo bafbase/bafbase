@@ -291,7 +291,7 @@ pub fn (a *App) restore_backup(name str) error {
 	try bootstrap_system_tables(new_db)
 	try a.schemas.load(new_db)
 	a.signing_key = try load_or_create_signing_key(new_db)
-	try a.settings.load(new_db)
+	try a.load_settings()
 	a.apply_mailer_settings(a.settings.get().mailer)
 	try a.webhooks.load(new_db)
 	a.schedule_backups()
@@ -299,6 +299,10 @@ pub fn (a *App) restore_backup(name str) error {
 	a.realtime.reset()
 	// The backup can be older than the last migration.
 	_ = try a.migrate_up()
+	if a.billing_is_on() {
+		// Payers may have subscribed or canceled since then.
+		try a.resync_billing(true)
+	}
 	return nil
 }
 

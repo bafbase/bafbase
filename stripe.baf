@@ -1,0 +1,357 @@
+import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+// What billing needs of the Stripe API. Requests are forms, and answers are JSON.
+
+const stripe_api_url str = "https://api.stripe.com"
+
+// Answers and events keep the shape of this version, whatever the default of the account is.
+const stripe_api_version str = "2026-12-16.endive"
+
+// How old a signed event can be, in seconds.
+const stripe_signature_tolerance i64 = 300
+
+// StripeError is a request that Stripe refused, or did not answer.
+type StripeError struct {
+	status  i64 // 0 if there was no answer
+	code    str
+	param   str
+	message str
+}
+
+fn (e *StripeError) error() str {
+	if e.status == 0 {
+		return "no answer from Stripe: " + e.message
+	}
+	return "Stripe answered with status " + strconv.itoa(e.status) + ": " + e.message
+}
+
+// Whether Stripe may have done what the request asked for in spite of the error.
+fn (e *StripeError) is_unclear() bool {
+	return e.status == 0 || e.status == 409 || e.status >= 500
+}
+
+fn (e *StripeError) can_retry() bool {
+	return e.is_unclear() || e.status == 429
+}
+
+fn as_stripe_error(err error) *StripeError {
+	if err == nil {
+		return nil
+	}
+	found, ok := errors.as<*StripeError>(err)
+	if ok {
+		return found
+	}
+	return nil
+}
+
+// What a client of the API gets to see. Card problems are for the user, and the rest for the log.
+fn public_stripe_error(err error) error {
+	se := as_stripe_error(err)
+	if se == nil {
+		return err
+	}
+	if se.status == 402 {
+		return &ApiError{status: 402, code: "payment_failed", message: se.message}
+	}
+	log_problem("billing", err)
+	return &ApiError{status: 502, code: "stripe_error", message: "the payment provider could not do this; please try again later"}
+}
+
+type StripeClient struct {
+	http *http.Client
+	url  str
+	key  str
+}
+
+fn (c *StripeClient) get(path str) (json.Value, error) {
+	return c.call(http.method_get, path, url.Values{}, "")
+}
+
+// Sends a form. Stripe does the same thing only once for each key, so this can try again.
+fn (c *StripeClient) post(path str, form url.Values, idempotency_key str) (json.Value, error) {
+	if idempotency_key == "" {
+		idempotency_key = random_hex(16)
+	}
+	return c.call(http.method_post, path, form, idempotency_key)
+}
+
+fn (c *StripeClient) call(method str, path str, form url.Values, idempotency_key str) (json.Value, error) {
+	res, retry_after, err := c.call_once(method, path, form, idempotency_key)
+	se := as_stripe_error(err)
+	if se == nil || !se.can_retry() {
+		return res, err
+	}
+	delay := time.milliseconds(500)
+	if retry_after > 5 {
+		// Let the background worker back off instead of stalling the caller.
+		return res, err
+	}
+	if retry_after > 0 {
+		delay = time.seconds(retry_after)
+	}
+	task.sleep(delay) catch {
+		return res, err
+	}
+	res, _, err = c.call_once(method, path, form, idempotency_key)
+	return res, err
+}
+
+fn parse_retry_after(header str) i64 {
+	s := strings.trim_space(header)
+	if s == "" {
+		return 0
+	}
+	n := strconv.atoi(s) catch {
+		return 0
+	}
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+fn (c *StripeClient) call_once(method str, path str, form url.Values, idempotency_key str) (json.Value, i64, error) {
+	var req *http.Request
+	if method == http.method_get {
+		req = try http.new_request(method, c.url + path, nil)
+	} else {
+		req = try http.new_request(method, c.url + path, bytes.new_buffer_string(form.encode()))
+		req.header.set("Content-Type", "application/x-www-form-urlencoded")
+		req.header.set("Idempotency-Key", idempotency_key)
+	}
+	req.header.set("Authorization", "Bearer " + c.key)
+	req.header.set("Stripe-Version", stripe_api_version)
+	req.header.set("User-Agent", "bafbase")
+	resp := c.http.do(req) catch err {
+		return json.null_val(), 0, &StripeError{message: err.error()}
+	}
+	body := resp.read_all(4 * 1024 * 1024) catch err {
+		return json.null_val(), 0, &StripeError{message: err.error()}
+	}
+	v := json.parse(body) catch json.null_val()
+	if resp.status_code >= 200 && resp.status_code < 300 {
+		if v.kind != .object {
+			return json.null_val(), 0, &StripeError{message: "the answer is not a JSON object"}
+		}
+		return v, 0, nil
+	}
+	problem := json_at(v, "error")
+	message := json_str(problem, "message")
+	if message == "" {
+		message = "no reason given"
+	}
+	return json.null_val(), parse_retry_after(resp.header.get("Retry-After")), &StripeError{
+		status: resp.status_code,
+		code: json_str(problem, "code"),
+		param: json_str(problem, "param"),
+		message: message,
+	}
+}
+
+// --- Reading JSON whose shape is not certain ---
+
+fn json_at(v json.Value, key str) json.Value {
+	if v.kind != .object {
+		return json.null_val()
+	}
+	return v.obj[key] or json.null_val()
+}
+
+fn json_str(v json.Value, key str) str {
+	found := json_at(v, key)
+	if found.kind != .string {
+		return ""
+	}
+	return found.s
+}
+
+fn json_int(v json.Value, key str) i64 {
+	found := json_at(v, key)
+	if found.kind != .number {
+		return 0
+	}
+	return i64(found.num)
+}
+
+// Stripe refers to other objects by id, or has them in place if they are expanded.
+fn json_ref(v json.Value, key str) str {
+	found := json_at(v, key)
+	if found.kind == .string {
+		return found.s
+	}
+	return json_str(found, "id")
+}
+
+// Returns nil for 0, which stands for no time.
+fn time_from_unix(sec i64) *time.Time {
+	if sec == 0 {
+		return nil
+	}
+	t := time.unix(sec, 0)
+	return &t
+}
+
+// --- Subscriptions ---
+
+type StripeItem struct {
+	pub id       str
+	pub price    str
+	pub quantity i64
+	period_start i64
+	period_end   i64
+}
+
+type StripeSubscription struct {
+	id        str
+	status    str
+	created   i64
+	cancel_at i64
+	trial_end i64
+	items     []StripeItem
+}
+
+fn parse_stripe_item(it json.Value) StripeItem {
+	return StripeItem{
+		id: json_str(it, "id"),
+		price: json_ref(it, "price"),
+		quantity: json_int(it, "quantity"),
+		period_start: json_int(it, "current_period_start"),
+		period_end: json_int(it, "current_period_end"),
+	}
+}
+
+fn finish_cancel_at(sub *StripeSubscription, v json.Value) void {
+	ends_then := json_at(v, "cancel_at_period_end")
+	if sub.cancel_at == 0 && ends_then.kind == .bool && ends_then.b {
+		for _, it := range sub.items {
+			if it.period_end > sub.cancel_at {
+				sub.cancel_at = it.period_end
+			}
+		}
+	}
+}
+
+fn parse_stripe_subscription(v json.Value) StripeSubscription {
+	sub := StripeSubscription{
+		id: json_str(v, "id"),
+		status: json_str(v, "status"),
+		created: json_int(v, "created"),
+		cancel_at: json_int(v, "cancel_at"),
+		trial_end: json_int(v, "trial_end"),
+		items: []StripeItem{},
+	}
+	for _, it := range json_at(json_at(v, "items"), "data").arr {
+		sub.items = append(sub.items, parse_stripe_item(it))
+	}
+	finish_cancel_at(&sub, v)
+	return sub
+}
+
+// Fetches remaining subscription items when Stripe truncated items.data (default limit is 10).
+fn (c *StripeClient) fill_subscription_items(sub *StripeSubscription, v json.Value) error {
+	items_obj := json_at(v, "items")
+	more := json_at(items_obj, "has_more")
+	if more.kind != .bool || !more.b || len(sub.items) == 0 {
+		return nil
+	}
+	after := sub.items[len(sub.items) - 1].id
+	for {
+		path := "/v1/subscription_items?limit=100&subscription=" + url.query_escape(sub.id) + "&starting_after=" + url.query_escape(after)
+		page := try c.get(path)
+		found := json_at(page, "data").arr
+		for _, it := range found {
+			sub.items = append(sub.items, parse_stripe_item(it))
+		}
+		more = json_at(page, "has_more")
+		if len(found) == 0 || more.kind != .bool || !more.b {
+			break
+		}
+		after = sub.items[len(sub.items) - 1].id
+	}
+	finish_cancel_at(sub, v)
+	return nil
+}
+
+// Returns the subscriptions of a customer that are not canceled.
+fn (c *StripeClient) list_subscriptions(customer_id str) ([]StripeSubscription, error) {
+	out := []StripeSubscription{}
+	after := ""
+	for {
+		path := "/v1/subscriptions?limit=100&customer=" + url.query_escape(customer_id)
+		if after != "" {
+			path += "&starting_after=" + url.query_escape(after)
+		}
+		page := try c.get(path)
+		found := json_at(page, "data").arr
+		for _, v := range found {
+			sub := parse_stripe_subscription(v)
+			try c.fill_subscription_items(&sub, v)
+			out = append(out, sub)
+		}
+		more := json_at(page, "has_more")
+		if len(found) == 0 || more.kind != .bool || !more.b {
+			return out, nil
+		}
+		after = out[len(out) - 1].id
+	}
+	return out, nil
+}
+
+// --- Events ---
+
+// Checks the Stripe-Signature header, which has a time and at least one signature of the time and
+// the body: t=1767225600,v1=5257a8...
+fn check_stripe_signature(secret str, header str, body []u8, now time.Time) error {
+	refused := bad_request("invalid_signature", "the signature of this event is not valid")
+	if secret == "" {
+		return refused
+	}
+	at := ""
+	given := []str{}
+	for _, part := range strings.split(header, ",") {
+		eq := strings.index(part, "=")
+		if eq < 0 {
+			continue
+		}
+		key := strings.trim_space(part[:eq])
+		value := strings.trim_space(part[eq + 1:])
+		if key == "t" {
+			at = value
+		} else if key == "v1" {
+			given = append(given, value)
+		}
+	}
+	sent := strconv.atoi(at) catch {
+		return refused
+	}
+	signed := append([]u8(at + "."), ...body)
+	want := hex.encode_to_string(hmac.sum(sha256.new, []u8(secret), signed))
+	matches := false
+	for _, sig := range given {
+		if hmac.equal([]u8(sig), []u8(want)) {
+			matches = true
+		}
+	}
+	if !matches {
+		return refused
+	}
+	age := now.unix() - sent
+	if age > stripe_signature_tolerance || age < -stripe_signature_tolerance {
+		return bad_request("invalid_signature", "this event is too old, or the clock of the server is wrong")
+	}
+	return nil
+}

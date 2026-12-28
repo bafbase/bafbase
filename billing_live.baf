@@ -1,0 +1,436 @@
+import (
+	"encoding/json"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// Moves billing from the test mode of Stripe to live mode. Nothing of the one exists in the other,
+// so the prices are made again, and then the key and all ids change at once.
+
+pub type GoLiveInput struct {
+	pub secret_key     str
+	pub webhook_secret str
+}
+
+// LivePrice is a price that going live will make.
+pub type LivePrice struct {
+	// The options that use it, such as "team.monthly".
+	pub options []str
+	pub kind    str
+	pub product str
+	// The amount, as in "29 USD, per month".
+	pub text    str
+}
+
+pub type LivePreview struct {
+	pub prices   []LivePrice
+	// Options that nobody can choose any more. They stay behind.
+	pub skipped  []str
+	// What has to be solved first.
+	pub problems []str
+}
+
+pub type GoLiveResult struct {
+	pub prices i64
+}
+
+// A price in test mode, and what makes the same one in live mode.
+type PriceToCopy struct {
+	id           str
+	form         url.Values
+	keyed        bool
+	product_id   str
+	product_form url.Values
+	// Event name of its meter, or "".
+	meter        str
+	info         LivePrice
+}
+
+fn is_json_null(v json.Value) bool {
+	return v.kind == .null
+}
+
+fn is_json_true(v json.Value) bool {
+	return v.kind == .bool && v.b
+}
+
+fn add_json_str(form *url.Values, key str, from json.Value, name str) void {
+	if v := json_str(from, name); v != "" {
+		form.add(key, v)
+	}
+}
+
+fn add_json_metadata(form *url.Values, from json.Value) void {
+	for k, v := range json_at(from, "metadata").obj {
+		if v.kind == .string {
+			form.add("metadata[" + k + "]", v.s)
+		}
+	}
+}
+
+// An amount in the smallest unit of a currency, for people.
+fn format_minor_units(units str, currency str) str {
+	decimals, problem := currency_decimals(currency)
+	if problem != "" {
+		return units + " (smallest unit of " + strings.to_upper(currency) + ")"
+	}
+	whole := units
+	rest := ""
+	if dot := strings.index(units, "."); dot >= 0 {
+		whole = units[:dot]
+		rest = units[dot + 1:]
+	}
+	for i64(len(whole)) <= decimals {
+		whole = "0" + whole
+	}
+	cut := i64(len(whole)) - decimals
+	fraction := strings.trim_right(whole[cut:] + rest, "0")
+	for fraction != "" && i64(len(fraction)) < decimals {
+		fraction += "0"
+	}
+	if fraction == "" {
+		return whole[:cut]
+	}
+	return whole[:cut] + "." + fraction
+}
+
+// Copies the amount of a price into form. Returns it for people, and what is wrong.
+fn copy_amount(form *url.Values, price json.Value) (str, str) {
+	currency := json_str(price, "currency")
+	code := " " + strings.to_upper(currency)
+	if json_str(price, "billing_scheme") != "tiered" {
+		units := json_str(price, "unit_amount_decimal")
+		if units == "" {
+			return "", "has no fixed amount"
+		}
+		form.add("unit_amount_decimal", units)
+		return format_minor_units(units, currency) + code, ""
+	}
+	tiers := json_at(price, "tiers").arr
+	if len(tiers) == 0 {
+		return "", "has tiers that Stripe does not show"
+	}
+	form.add("billing_scheme", "tiered")
+	form.add("tiers_mode", json_str(price, "tiers_mode"))
+	texts := []str{}
+	for i, tier := range tiers {
+		at := "tiers[" + strconv.itoa(i) + "]"
+		text := ""
+		if units := json_str(tier, "unit_amount_decimal"); units != "" {
+			form.add(at + "[unit_amount_decimal]", units)
+			text = format_minor_units(units, currency) + " each"
+		}
+		if units := json_str(tier, "flat_amount_decimal"); units != "" {
+			form.add(at + "[flat_amount_decimal]", units)
+			if text != "" {
+				text += " plus "
+			}
+			text += format_minor_units(units, currency)
+		}
+		if up_to := json_int(tier, "up_to"); up_to > 0 {
+			form.add(at + "[up_to]", strconv.itoa(up_to))
+			text += " up to " + strconv.itoa(up_to)
+		} else {
+			form.add(at + "[up_to]", "inf")
+			if i > 0 {
+				text = "then " + text
+			}
+		}
+		texts = append(texts, text)
+	}
+	return json_str(price, "tiers_mode") + code + ": " + strings.join(texts, ", "), ""
+}
+
+// Reads a price in test mode. The second value is why it cannot be copied as it is.
+fn (c *StripeClient) read_price_to_copy(it BillingItem, meters []str) (PriceToCopy, str, error) {
+	out := PriceToCopy{id: it.price, info: LivePrice{kind: it.kind}}
+	price, err := c.get("/v1/prices/" + url.path_escape(it.price) + "?expand%5B%5D=tiers&expand%5B%5D=currency_options&expand%5B%5D=product")
+	if err != nil {
+		if se := as_stripe_error(err); se != nil && se.status == 404 {
+			return out, "does not exist in test mode", nil
+		}
+		return out, "", err
+	}
+	product := json_at(price, "product")
+	recurring := json_at(price, "recurring")
+	out.product_id = json_str(product, "id")
+	out.info.product = json_str(product, "name")
+	if is_json_true(json_at(price, "livemode")) {
+		return out, "is a live price already", nil
+	}
+	if !is_json_true(json_at(price, "active")) {
+		return out, "is archived", nil
+	}
+	if recurring.kind != .object {
+		return out, "is not recurring", nil
+	}
+	if (json_str(recurring, "usage_type") == "metered") != (it.kind == "metered") {
+		return out, "is " + json_str(recurring, "usage_type") + " in Stripe, which does not fit '" + it.kind + "'", nil
+	}
+	if out.product_id == "" || !is_json_true(json_at(product, "active")) {
+		return out, "has a product that is archived", nil
+	}
+	if out.info.product == "" {
+		return out, "has a product with no name", nil
+	}
+	if !is_json_null(json_at(price, "custom_unit_amount")) {
+		return out, "lets customers choose the amount", nil
+	}
+	if json_int(recurring, "trial_period_days") > 0 {
+		return out, "has a trial of its own; use trial_days of the plan", nil
+	}
+	currency := json_str(price, "currency")
+	for other := range json_at(price, "currency_options").obj {
+		if other != currency {
+			return out, "has several currencies", nil
+		}
+	}
+	if !is_json_null(json_at(product, "package_dimensions")) {
+		return out, "has a product with package dimensions", nil
+	}
+	if !is_json_null(json_at(json_at(product, "tax_details"), "performance_location")) {
+		return out, "has a product with a performance location for taxes", nil
+	}
+
+	amount, problem := copy_amount(&out.form, price)
+	if problem != "" {
+		return out, problem, nil
+	}
+	out.form.add("currency", currency)
+	add_json_str(&out.form, "nickname", price, "nickname")
+	add_json_str(&out.form, "tax_behavior", price, "tax_behavior")
+	add_json_str(&out.form, "lookup_key", price, "lookup_key")
+	out.keyed = json_str(price, "lookup_key") != ""
+	add_json_metadata(&out.form, price)
+	transform := json_at(price, "transform_quantity")
+	if divide_by := json_int(transform, "divide_by"); divide_by > 0 {
+		out.form.add("transform_quantity[divide_by]", strconv.itoa(divide_by))
+		out.form.add("transform_quantity[round]", json_str(transform, "round"))
+		amount += " for every " + strconv.itoa(divide_by)
+	} else if it.kind != "flat" && json_str(price, "billing_scheme") != "tiered" {
+		amount += " each"
+	}
+	interval := json_str(recurring, "interval")
+	out.form.add("recurring[interval]", interval)
+	amount += ", per "
+	if n := json_int(recurring, "interval_count"); n > 1 {
+		out.form.add("recurring[interval_count]", strconv.itoa(n))
+		amount += strconv.itoa(n) + " " + interval + "s"
+	} else {
+		amount += interval
+	}
+	out.info.text = amount
+	if it.kind == "metered" {
+		meter_id := json_str(recurring, "meter")
+		if meter_id == "" {
+			return out, "has no meter", nil
+		}
+		meter := try c.get("/v1/billing/meters/" + url.path_escape(meter_id))
+		out.meter = json_str(meter, "event_name")
+		if !is_in_list(out.meter, meters) {
+			return out, "has the meter '" + out.meter + "', which is not in the settings", nil
+		}
+		if problem := check_stripe_meter(meter, out.meter); problem != "" {
+			return out, problem, nil
+		}
+		out.form.add("recurring[usage_type]", "metered")
+	}
+
+	out.product_form.add("name", out.info.product)
+	for _, name := range []str{"description", "statement_descriptor", "unit_label", "url"} {
+		add_json_str(&out.product_form, name, product, name)
+	}
+	if code := json_ref(product, "tax_code"); code != "" {
+		out.product_form.add("tax_code", code)
+	}
+	if is_json_true(json_at(product, "shippable")) {
+		out.product_form.add("shippable", "true")
+	}
+	for i, image := range json_at(product, "images").arr {
+		if image.kind == .string {
+			out.product_form.add("images[" + strconv.itoa(i) + "]", image.s)
+		}
+	}
+	for i, feature := range json_at(product, "marketing_features").arr {
+		out.product_form.add("marketing_features[" + strconv.itoa(i) + "][name]", json_str(feature, "name"))
+	}
+	add_json_metadata(&out.product_form, product)
+	return out, "", nil
+}
+
+// Reads all prices that can still be bought. Options can share a price, which is copied once.
+fn (c *StripeClient) read_prices_to_copy(b *BillingSettings) ([]PriceToCopy, LivePreview, error) {
+	found := []PriceToCopy{}
+	at := map[str]i64{}
+	out := LivePreview{prices: []LivePrice{}, skipped: []str{}, problems: []str{}}
+	for _, p := range b.plans {
+		for _, o := range p.options {
+			name := p.key + "." + o.key
+			if o.legacy {
+				out.skipped = append(out.skipped, name)
+				continue
+			}
+			for _, it := range o.items {
+				if i, ok := at[it.price]; ok {
+					if i >= 0 {
+						found[i].info.options = append(found[i].info.options, name)
+					}
+					continue
+				}
+				price, problem, err := c.read_price_to_copy(it, b.meters)
+				if err != nil {
+					return nil, out, err
+				}
+				if problem != "" {
+					at[it.price] = -1
+					out.problems = append(out.problems, name + ": " + it.price + " " + problem)
+					continue
+				}
+				price.info.options = []str{name}
+				at[it.price] = len(found)
+				found = append(found, price)
+			}
+		}
+	}
+	for _, price := range found {
+		out.prices = append(out.prices, price.info)
+	}
+	return found, out, nil
+}
+
+fn (a *App) need_test_billing() (*BillingSettings, error) {
+	b := a.schemas.billing_settings()
+	if b == nil || b.secret_key == "" {
+		return nil, conflict("no_stripe_key", "save an API key of Stripe first")
+	}
+	if b.is_live() {
+		return nil, conflict("already_live", "billing is live already")
+	}
+	return b, nil
+}
+
+// Returns what go_live will make, and what is in its way. It changes nothing.
+pub fn (a *App) preview_live() (LivePreview, error) {
+	b := try a.need_test_billing()
+	client := a.stripe(b)
+	_, preview, err := client.read_prices_to_copy(b)
+	return preview, admin_stripe_error(err)
+}
+
+// Makes the prices of all plans in live mode, and switches to them. If anything fails, billing
+// stays in test mode.
+pub fn (a *App) go_live(input GoLiveInput) (GoLiveResult, error) {
+	a.billing.config_mu.lock()
+	defer a.billing.config_mu.unlock()
+	b := try a.need_test_billing()
+	before_json := str(try json.marshal(b))
+	input.secret_key = strings.trim_space(input.secret_key)
+	input.webhook_secret = strings.trim_space(input.webhook_secret)
+	errs := map[str]str{}
+	if !is_live_stripe_key(input.secret_key) {
+		errs["secret_key"] = "must be a live key, which starts with sk_live_ or rk_live_"
+	}
+	if !strings.has_prefix(input.webhook_secret, "whsec_") {
+		errs["webhook_secret"] = "must be the secret of a webhook endpoint, which starts with whsec_"
+	} else if input.webhook_secret == b.webhook_secret {
+		errs["webhook_secret"] = "is that of test mode; add an endpoint in live mode, which has its own"
+	}
+	if len(errs) > 0 {
+		return GoLiveResult{}, validation_error("invalid keys", errs)
+	}
+	source := a.stripe(b)
+	prices, preview, rerr := source.read_prices_to_copy(b)
+	if rerr != nil {
+		return GoLiveResult{}, admin_stripe_error(rerr)
+	}
+	if len(preview.problems) > 0 {
+		return GoLiveResult{}, conflict("cannot_copy", strings.join(preview.problems, "; "))
+	}
+	live := *b
+	live.secret_key = input.secret_key
+	client := a.stripe(&live)
+	made := MadeInStripe{}
+	ids := map[str]str{}
+	err := client.copy_prices(prices, &made, ids)
+	if err == nil {
+		err = a.switch_to_live(before_json, &input, ids)
+	}
+	if err != nil {
+		client.archive(&made)
+		return GoLiveResult{}, admin_stripe_error(err)
+	}
+	return GoLiveResult{prices: len(prices)}, nil
+}
+
+fn (c *StripeClient) copy_prices(prices []PriceToCopy, made *MadeInStripe, ids map[str]str) error {
+	products := map[str]str{}
+	meters := map[str]str{}
+	for _, p := range prices {
+		product := products[p.product_id] or ""
+		if product == "" {
+			res := try c.post("/v1/products", p.product_form, "")
+			product = json_str(res, "id")
+			if product == "" {
+				return internal_error("Stripe made a product without an id")
+			}
+			products[p.product_id] = product
+			made.products = append(made.products, product)
+			if !is_json_true(json_at(res, "livemode")) {
+				return conflict("not_live", "Stripe made a product with this key, but not in live mode")
+			}
+		}
+		form := p.form
+		form.add("product", product)
+		if p.meter != "" {
+			meter_id := meters[p.meter] or ""
+			if meter_id == "" {
+				meter_id = try c.ensure_meter(p.meter)
+				meters[p.meter] = meter_id
+			}
+			form.add("recurring[meter]", meter_id)
+		}
+		id := json_str(try c.post("/v1/prices", form, ""), "id")
+		if id == "" {
+			return internal_error("Stripe made a price without an id")
+		}
+		made.prices = append(made.prices, MadePrice{id: id, keyed: p.keyed})
+		ids[p.id] = id
+	}
+	return nil
+}
+
+// Changes the keys and all ids of prices at once.
+fn (a *App) switch_to_live(before_json str, input *GoLiveInput, ids map[str]str) error {
+	s := a.get_settings()
+	if str(try json.marshal(&s.billing)) != before_json {
+		return conflict("settings_changed", "the billing settings were changed in the meantime")
+	}
+	plans := []BillingPlan{}
+	for _, p := range s.billing.plans {
+		options := []BillingOption{}
+		for _, o := range p.options {
+			if o.legacy {
+				// Only test customers have it.
+				continue
+			}
+			items := []BillingItem{}
+			for _, it := range o.items {
+				id := ids[it.price] or ""
+				if id == "" {
+					return conflict("settings_changed", "the plans were changed in the meantime")
+				}
+				items = append(items, BillingItem{price: id, kind: it.kind})
+			}
+			o.items = items
+			options = append(options, o)
+		}
+		p.options = options
+		plans = append(plans, p)
+	}
+	s.billing.plans = plans
+	s.billing.secret_key = input.secret_key
+	s.billing.webhook_secret = input.webhook_secret
+	_ = try a.update_settings(s)
+	return nil
+}

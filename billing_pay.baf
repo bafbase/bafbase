@@ -1,0 +1,803 @@
+import (
+	"encoding/json"
+	"github.com/twharmon/emsql"
+	"net/url"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+	"uuid"
+)
+
+// What payers do: subscribe, change their plan, and use what is metered.
+
+// BillingStatus is what the members of a payer see.
+pub type BillingStatus struct {
+	pub collection   str
+	pub record_id    str
+	// The plan in effect, which is the default plan for those who do not pay.
+	pub plan         str
+	pub option       str
+	// Whether the plan is paid for, or in its trial.
+	pub active       bool
+	pub status       str
+	pub features     []str
+	pub limits       map[str]i64
+	pub used         map[str]i64
+	pub seats        i64
+	pub trial_end    str
+	pub period_start str
+	pub period_end   str
+	pub cancel_at    str
+	pub can_manage   bool
+}
+
+pub type BillingChoice struct {
+	pub plan   str
+	pub option str
+	// How many seats to buy, if the payer chooses that.
+	pub seats  i64
+}
+
+fn (a *App) billing_payer_record(b *BillingSettings, collection str, record_id str) (*BillingPayer, Record, error) {
+	payer := try need_payer(b, collection)
+	rec := try a.get_record(collection, record_id, admin_auth(), nil, nil)
+	return payer, rec, nil
+}
+
+// Whether the caller may manage the billing of a payer, and whether it may see it.
+fn (a *App) billing_access(collection str, record_id str, auth AuthContext) (bool, bool, error) {
+	b := try a.need_billing()
+	payer := try need_payer(b, collection)
+	if auth.is_admin {
+		return true, true, nil
+	}
+	if auth.api_key_id != "" {
+		can_manage := auth.allows_scope(billing_segment, "manage")
+		return can_manage, can_manage || auth.allows_scope(billing_segment, "view"), nil
+	}
+	if auth.record_id == "" {
+		return false, false, unauthorized("sign in first")
+	}
+	col := try a.get_collection(collection)
+	can_manage := false
+	can_view := false
+	err := a.db.read(tx => {
+		can_manage = try record_matches(tx, a.schemas, col, record_id, payer.manage_rule(col), "", auth)
+		can_view = can_manage || try record_matches(tx, a.schemas, col, record_id, payer.member_rule(col), "", auth)
+		return nil
+	})
+	return can_manage, can_view, translate_db_error(err)
+}
+
+fn (a *App) need_billing_manager(collection str, record_id str, auth AuthContext) error {
+	can_manage, can_view, err := a.billing_access(collection, record_id, auth)
+	if err != nil {
+		return err
+	}
+	if !can_view {
+		return not_found("record not found")
+	}
+	if !can_manage {
+		return forbidden("you may not manage the billing of this record")
+	}
+	return nil
+}
+
+pub fn (a *App) billing_status(collection str, record_id str) (BillingStatus, error) {
+	b := try a.need_billing()
+	_, _, err := a.billing_payer_record(b, collection, record_id)
+	if err != nil {
+		return BillingStatus{}, err
+	}
+	out := BillingStatus{
+		collection: collection,
+		record_id: record_id,
+		plan: b.default_plan,
+		features: []str{},
+		limits: map[str]i64{},
+		used: try a.billing_used(b, collection, record_id),
+	}
+	if acc := try a.load_billing_account(collection, record_id); acc != nil {
+		out.status = acc.status
+		out.option = acc.option
+		out.seats = acc.seats
+		out.trial_end = acc.trial_end
+		out.period_start = acc.period_start
+		out.period_end = acc.period_end
+		out.cancel_at = acc.cancel_at
+		if acc.plan != "" {
+			out.plan = acc.plan
+			out.active = true
+		}
+	}
+	if p := b.find_plan(out.plan); p != nil {
+		out.features = append(out.features, ...p.features)
+		for name, limit := range p.limits {
+			out.limits[name] = limit
+		}
+	}
+	return out, nil
+}
+
+// --- Customers ---
+
+// Returns the account of a payer, and makes a customer in Stripe if there is none yet.
+fn (a *App) ensure_billing_account(b *BillingSettings, collection str, record_id str, rec Record, auth AuthContext) (*BillingAccount, error) {
+	if acc := try a.load_billing_account(collection, record_id); acc != nil {
+		return acc, nil
+	}
+	email := get_str(rec, "email")
+	if email == "" && auth.record != nil {
+		email = get_str(auth.record, "email")
+	}
+	var form url.Values
+	if email != "" {
+		form.add("email", email)
+	}
+	if name := get_str(rec, "name"); name != "" {
+		form.add("name", name)
+	}
+	form.add("metadata[bafbase_collection]", collection)
+	form.add("metadata[bafbase_record]", record_id)
+	// If two of these run at once, the first one to get into the database counts. The other customer
+	// stays empty.
+	made := try a.stripe(b).post("/v1/customers", form, "")
+	customer_id := json_str(made, "id")
+	if customer_id == "" {
+		return nil, internal_error("Stripe made a customer without an id")
+	}
+	now := time.now()
+	try translate_db_error(a.db.write(tx => {
+		_ = try tx.exec(
+			"INSERT INTO _billing_accounts (livemode, collection, record_id, customer_id, next_sync_at, created_at) VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (livemode, collection, record_id) DO NOTHING",
+			b.is_live(),
+			collection,
+			record_id,
+			customer_id,
+			now,
+		)
+		return nil
+	}))
+	acc := try a.load_billing_account(collection, record_id)
+	if acc == nil {
+		return nil, not_found("record not found")
+	}
+	return acc, nil
+}
+
+// Forgets a customer that is no longer in Stripe. Its subscriptions ended with it.
+fn (a *App) forget_billing_customer(livemode bool, customer_id str) error {
+	var gone *BillingAccount
+	try translate_db_error(a.db.write(tx => {
+		try for row := range tx.query("SELECT * FROM _billing_accounts WHERE livemode = $1 AND customer_id = $2", livemode, customer_id) {
+			acc := try read_billing_account(row)
+			gone = &acc
+		}
+		if gone == nil {
+			return nil
+		}
+		// What the old customer used is not for the bill of the next one.
+		_ = try tx.exec(
+			"UPDATE _billing_usage SET billable = FALSE WHERE billable AND batch_id = '' AND livemode = $1 AND collection = $2 AND record_id = $3",
+			livemode,
+			gone.collection,
+			gone.record_id,
+		)
+		_ = try tx.exec("DELETE FROM _billing_accounts WHERE livemode = $1 AND customer_id = $2", livemode, customer_id)
+		return nil
+	}))
+	if gone == nil {
+		return nil
+	}
+	if gone.live {
+		after := BillingAccount{collection: gone.collection, record_id: gone.record_id, status: "canceled"}
+		a.emit_billing_change(*gone, after)
+	}
+	return nil
+}
+
+// --- Checkout and portal ---
+
+fn (b *BillingSettings) choose(choice BillingChoice) (*BillingPlan, *BillingOption, error) {
+	plan := b.find_plan(choice.plan)
+	if plan == nil {
+		return nil, nil, validation_error("invalid choice", map[str]str{"plan": "there is no such plan"})
+	}
+	key := choice.option
+	if key == "" {
+		for _, o := range plan.options {
+			if !o.legacy {
+				key = o.key
+				break
+			}
+		}
+	}
+	option := plan.find_option(key)
+	if option == nil || option.legacy {
+		return nil, nil, validation_error("invalid choice", map[str]str{"option": "cannot be chosen for this plan"})
+	}
+	return plan, option, nil
+}
+
+// How many seats to bill for a choice. present is what the payer has now, or 0.
+fn (a *App) seats_to_buy(b *BillingSettings, payer *BillingPayer, record_id str, choice BillingChoice, present i64) (i64, error) {
+	used := i64(1)
+	if payer.seats != "" {
+		used = try a.wanted_seats(b, payer.collection, record_id)
+		if payer.counts_seats_itself() {
+			return used, nil
+		}
+	}
+	n := choice.seats
+	if n == 0 {
+		n = present
+	}
+	if n == 0 {
+		n = used
+	}
+	if n < used {
+		return 0, validation_error("invalid choice", map[str]str{"seats": "must be at least " + strconv.itoa(used) + ", which are in use"})
+	}
+	if n > 1000000 {
+		return 0, validation_error("invalid choice", map[str]str{"seats": "is too large"})
+	}
+	return n, nil
+}
+
+fn (a *App) check_return_url(field str, target str) (str, error) {
+	if target == "" || !a.is_own_url(target) {
+		return "", validation_error("invalid url", map[str]str{field: "must be a page of this app"})
+	}
+	if strings.has_prefix(target, "/") {
+		return strings.trim_suffix(a.get_settings().app_url, "/") + target, nil
+	}
+	return target, nil
+}
+
+// Returns the URL of a page of Stripe where the payer can subscribe.
+pub fn (a *App) start_checkout(collection str, record_id str, choice BillingChoice, success_url str, cancel_url str, auth AuthContext) (str, error) {
+	b := try a.need_billing()
+	payer, rec, err := a.billing_payer_record(b, collection, record_id)
+	if err != nil {
+		return "", err
+	}
+	plan, option, cerr := b.choose(choice)
+	if cerr != nil {
+		return "", cerr
+	}
+	success := try a.check_return_url("success_url", success_url)
+	cancel := try a.check_return_url("cancel_url", cancel_url)
+	page, perr := a.try_checkout(b, payer, rec, record_id, plan, option, choice, success, cancel, auth)
+	if se := as_stripe_error(perr); se != nil && se.code == "resource_missing" && se.param == "customer" {
+		if acc := try a.load_billing_account(collection, record_id); acc != nil {
+			try a.forget_billing_customer(b.is_live(), acc.customer_id)
+		}
+		page, perr = a.try_checkout(b, payer, rec, record_id, plan, option, choice, success, cancel, auth)
+	}
+	return page, public_stripe_error(perr)
+}
+
+fn (a *App) try_checkout(
+	b *BillingSettings,
+	payer *BillingPayer,
+	rec Record,
+	record_id str,
+	plan *BillingPlan,
+	option *BillingOption,
+	choice BillingChoice,
+	success_url str,
+	cancel_url str,
+	auth AuthContext,
+) (str, error) {
+	client := a.stripe(b)
+	acc := try a.ensure_billing_account(b, payer.collection, record_id, rec, auth)
+	// The last event may still be on its way.
+	try a.sync_billing_account(payer.collection, record_id)
+	acc = try a.load_billing_account(payer.collection, record_id)
+	if acc == nil {
+		return "", not_found("record not found")
+	}
+	if acc.subscription_id != "" {
+		return "", conflict("already_subscribed", "there is a subscription already; change its plan instead")
+	}
+	// Whoever pays in two open pages would have two subscriptions.
+	open := try client.get("/v1/checkout/sessions?limit=100&status=open&customer=" + url.query_escape(acc.customer_id))
+	for _, s := range json_at(open, "data").arr {
+		if json_str(s, "mode") != "subscription" {
+			continue
+		}
+		_ = try client.post("/v1/checkout/sessions/" + url.path_escape(json_str(s, "id")) + "/expire", url.Values{}, "")
+	}
+
+	var form url.Values
+	form.add("mode", "subscription")
+	form.add("customer", acc.customer_id)
+	form.add("client_reference_id", record_id)
+	form.add("success_url", success_url)
+	form.add("cancel_url", cancel_url)
+	for i, it := range option.items {
+		at := "line_items[" + strconv.itoa(i) + "]"
+		form.add(at + "[price]", it.price)
+		if it.kind == "flat" {
+			form.add(at + "[quantity]", "1")
+		} else if it.kind == "seats" {
+			form.add(at + "[quantity]", strconv.itoa(try a.seats_to_buy(b, payer, record_id, choice, 0)))
+		}
+	}
+	if b.allow_promotion_codes {
+		form.add("allow_promotion_codes", "true")
+	}
+	if plan.trial_days > 0 && !acc.had_subscription {
+		form.add("subscription_data[trial_period_days]", strconv.itoa(plan.trial_days))
+	}
+	form.add("subscription_data[metadata][bafbase_collection]", payer.collection)
+	form.add("subscription_data[metadata][bafbase_record]", record_id)
+	try translate_db_error(a.db.write(tx => {
+		_ = try tx.exec("UPDATE _billing_accounts SET checkout_at = $1 WHERE customer_id = $2", time.now(), acc.customer_id)
+		return nil
+	}))
+	session := try client.post("/v1/checkout/sessions", form, "")
+	page := json_str(session, "url")
+	if page == "" {
+		return "", internal_error("Stripe made a checkout without a page")
+	}
+	return page, nil
+}
+
+// Returns the URL of a page of Stripe where the payer can change its card, see invoices and cancel.
+pub fn (a *App) open_billing_portal(collection str, record_id str, return_url str) (str, error) {
+	b := try a.need_billing()
+	_ = try need_payer(b, collection)
+	back := try a.check_return_url("return_url", return_url)
+	acc := try a.load_billing_account(collection, record_id)
+	if acc == nil {
+		return "", conflict("no_customer", "there is nothing to manage before the first checkout")
+	}
+	var form url.Values
+	form.add("customer", acc.customer_id)
+	form.add("return_url", back)
+	session, err := a.stripe(b).post("/v1/billing_portal/sessions", form, "")
+	if err != nil {
+		if se := as_stripe_error(err); se != nil && se.code == "resource_missing" && se.param == "customer" {
+			try a.forget_billing_customer(b.is_live(), acc.customer_id)
+			return "", conflict("no_customer", "there is nothing to manage before the first checkout")
+		}
+		return "", public_stripe_error(err)
+	}
+	page := json_str(session, "url")
+	if page == "" {
+		return "", internal_error("Stripe made a billing portal without a page")
+	}
+	return page, nil
+}
+
+// --- Changing a subscription ---
+
+type ItemChange struct {
+	id           str
+	price        str
+	quantity     i64
+	set_quantity bool
+	remove       bool
+}
+
+// What turns the items of a subscription into those of an option. Prices that are in no plan stay.
+fn (b *BillingSettings) plan_item_changes(items []StripeItem, option *BillingOption, seats i64) []ItemChange {
+	kinds := map[str]str{}
+	for _, p := range b.plans {
+		for _, o := range p.options {
+			for _, it := range o.items {
+				kinds[it.price] = it.kind
+			}
+		}
+	}
+	taken := map[str]bool{}
+	missing := []BillingItem{}
+	out := []ItemChange{}
+	for _, want := range option.items {
+		have := find_item(items, want.price)
+		if have == nil {
+			missing = append(missing, want)
+			continue
+		}
+		taken[have.id] = true
+		if want.kind == "seats" && have.quantity != seats {
+			out = append(out, ItemChange{id: have.id, quantity: seats, set_quantity: true})
+		}
+	}
+	for _, want := range missing {
+		change := ItemChange{price: want.price, quantity: 1, set_quantity: want.kind != "metered"}
+		if want.kind == "seats" {
+			change.quantity = seats
+		}
+		if want.kind != "metered" {
+			// The same item with another price, so that Stripe credits what was paid for it.
+			for _, have := range items {
+				if !taken[have.id] && (kinds[have.price] or "") == want.kind {
+					change.id = have.id
+					taken[have.id] = true
+					break
+				}
+			}
+		}
+		out = append(out, change)
+	}
+	for _, have := range items {
+		if _, ours := kinds[have.price]; ours && !taken[have.id] {
+			out = append(out, ItemChange{id: have.id, remove: true})
+		}
+	}
+	return out
+}
+
+// Moves a subscription to another plan or option, or changes how many seats it has.
+pub fn (a *App) change_subscription(collection str, record_id str, choice BillingChoice) error {
+	return public_stripe_error(a.try_change_subscription(collection, record_id, choice))
+}
+
+fn (a *App) try_change_subscription(collection str, record_id str, choice BillingChoice) error {
+	b := try a.need_billing()
+	payer := try need_payer(b, collection)
+	// Do not adjust auto-seats before changing items; an always_invoice failure would block switching plans.
+	try a.sync_billing_account_opts(collection, record_id, false)
+	acc := try a.load_billing_account(collection, record_id)
+	if acc == nil || acc.subscription_id == "" {
+		return conflict("not_subscribed", "there is no subscription to change")
+	}
+	if acc.status != "active" && acc.status != "trialing" {
+		return conflict("payment_due", "settle the open invoice or resume the subscription first")
+	}
+	if choice.plan == "" {
+		choice.plan = acc.plan
+	}
+	if choice.plan == acc.plan && choice.option == "" {
+		choice.option = acc.option
+	}
+	if acc.cancel_at != "" && (choice.plan != acc.plan || choice.option != acc.option) {
+		return conflict("subscription_canceling", "resume the subscription in the billing portal before changing plans")
+	}
+	var option *BillingOption
+	if choice.plan == acc.plan && choice.option == acc.option {
+		// Those with a legacy option can still change their seats.
+		if plan := b.find_plan(acc.plan); plan != nil {
+			option = plan.find_option(acc.option)
+		}
+		if option == nil {
+			return conflict("plan_removed", "the current plan or option is no longer configured; choose a new plan and option")
+		}
+	} else {
+		_, chosen, err := b.choose(choice)
+		if err != nil {
+			return err
+		}
+		option = chosen
+	}
+	seats := try a.seats_to_buy(b, payer, record_id, choice, acc.seats)
+	changes := b.plan_item_changes(acc.items, option, seats)
+	if len(changes) == 0 {
+		return nil
+	}
+	var form url.Values
+	for i, c := range changes {
+		at := "items[" + strconv.itoa(i) + "]"
+		if c.id != "" {
+			form.add(at + "[id]", c.id)
+		}
+		if c.remove {
+			form.add(at + "[deleted]", "true")
+			continue
+		}
+		if c.price != "" {
+			form.add(at + "[price]", c.price)
+		}
+		if c.set_quantity {
+			form.add(at + "[quantity]", strconv.itoa(c.quantity))
+		}
+	}
+	form.add("proration_behavior", b.proration)
+	// Without the money, the plan stays as it is.
+	form.add("payment_behavior", "error_if_incomplete")
+	_ = try a.stripe(b).post("/v1/subscriptions/" + url.path_escape(acc.subscription_id), form, "")
+	return a.sync_billing_account(collection, record_id)
+}
+
+// --- Metered usage ---
+
+const max_usage_quantity i64 = 1000000000000
+
+// Records what a payer used of a meter. The same key counts only once for each payer and meter, so
+// it is safe to try again; an empty key is always new. Returns whether it was counted.
+pub fn (a *App) record_usage(collection str, record_id str, meter str, quantity i64, key str) (bool, error) {
+	counted := false
+	err := a.db.write(tx => {
+		counted = try a.record_usage_tx(tx, collection, record_id, meter, quantity, key)
+		return nil
+	})
+	return counted, translate_db_error(err)
+}
+
+// Like App.record_usage, in the transaction of what is being billed.
+pub fn (t *TxApp) record_usage(collection str, record_id str, meter str, quantity i64, key str) (bool, error) {
+	return t.app.record_usage_tx(t.tx, collection, record_id, meter, quantity, key)
+}
+
+fn (a *App) record_usage_tx(tx *emsql.Tx, collection str, record_id str, meter str, quantity i64, key str) (bool, error) {
+	b := try a.need_billing()
+	_ = try need_payer(b, collection)
+	errs := map[str]str{}
+	if !is_in_list(meter, b.meters) {
+		errs["meter"] = "there is no such meter"
+	}
+	if quantity < 1 || quantity > max_usage_quantity {
+		errs["quantity"] = "must be from 1 to " + strconv.itoa(max_usage_quantity)
+	}
+	if len(key) > 200 {
+		errs["key"] = "can have 200 characters at most"
+	}
+	if len(errs) > 0 {
+		return false, validation_error("invalid usage", errs)
+	}
+	exists := false
+	try for _ := range tx.query("SELECT 1 AS ok FROM " + collection + " WHERE id = $1", record_id) {
+		exists = true
+	}
+	if !exists {
+		return false, not_found("record not found")
+	}
+	id := uuid.new_v7().string()
+	if key == "" {
+		key = id
+	}
+	// What was used before the subscription started is not for the bill.
+	acc := try find_billing_account(tx, b.is_live(), collection, record_id)
+	now := time.now()
+	res := try tx.exec(
+		"INSERT INTO _billing_usage (id, livemode, collection, record_id, meter, idempotency_key, quantity, billable, hour, created_at) " +
+		"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (livemode, collection, record_id, meter, idempotency_key) DO NOTHING",
+		id,
+		b.is_live(),
+		collection,
+		record_id,
+		meter,
+		key,
+		quantity,
+		acc != nil && b.status_grants(acc.status),
+		now.unix() / 3600,
+		now,
+	)
+	return res.rows_affected > 0, nil
+}
+
+type UsageBatch struct {
+	id          str
+	customer_id str
+	meter       str
+	quantity    i64
+	used_at     time.Time
+	attempts    i64
+	maybe_sent  *time.Time
+}
+
+type UsageGroup struct {
+	collection  str
+	record_id   str
+	customer_id str
+	meter       str
+	hour        i64
+	quantity    i64
+	used_at     time.Time
+}
+
+// Adds up what each payer used in a completed hour, so that Stripe gets one event per hour.
+// Each batch has an id that Stripe counts only once.
+fn (a *App) batch_billing_usage(b *BillingSettings, all_hours bool) (i64, error) {
+	n := i64(0)
+	current_hour := time.now().unix() / 3600
+	err := a.db.write(tx => {
+		groups := []UsageGroup{}
+		sql := "SELECT u.collection AS collection, u.record_id AS record_id, a.customer_id AS customer_id, u.meter AS meter, u.hour AS hour, SUM(u.quantity) AS quantity, MAX(u.created_at) AS used_at " +
+			"FROM _billing_usage u JOIN _billing_accounts a ON a.livemode = u.livemode AND a.collection = u.collection AND a.record_id = u.record_id " +
+			"WHERE u.billable AND u.batch_id = '' AND u.livemode = $1 "
+		args := []any{b.is_live()}
+		if !all_hours {
+			sql += "AND u.hour < $2 "
+			args = append(args, current_hour)
+		}
+		sql += "GROUP BY u.collection, u.record_id, a.customer_id, u.meter, u.hour LIMIT 200"
+		try for row := range tx.query(sql, ...args) {
+			groups = append(groups, UsageGroup{
+				collection: try row.get<str>("collection"),
+				record_id: try row.get<str>("record_id"),
+				customer_id: try row.get<str>("customer_id"),
+				meter: try row.get<str>("meter"),
+				hour: try row.get<i64>("hour"),
+				quantity: try row.get<i64>("quantity"),
+				used_at: try row.get<time.Time>("used_at"),
+			})
+		}
+		now := time.now()
+		for _, g := range groups {
+			id := uuid.new_v7().string()
+			_ = try tx.exec(
+				"INSERT INTO _billing_batches (id, livemode, customer_id, meter, quantity, used_at, status, next_try_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $7)",
+				id,
+				b.is_live(),
+				g.customer_id,
+				g.meter,
+				g.quantity,
+				g.used_at,
+				now,
+			)
+			_ = try tx.exec(
+				"UPDATE _billing_usage SET batch_id = $1 WHERE billable AND batch_id = '' AND livemode = $2 AND collection = $3 AND record_id = $4 AND meter = $5 AND hour = $6",
+				id,
+				b.is_live(),
+				g.collection,
+				g.record_id,
+				g.meter,
+				g.hour,
+			)
+		}
+		n = len(groups)
+		return nil
+	})
+	return n, err
+}
+
+fn (a *App) send_billing_usage(all_hours bool) error {
+	b := try a.need_billing()
+	for (try a.batch_billing_usage(b, all_hours)) > 0 {
+		if task.canceled() {
+			return nil
+		}
+	}
+	client := a.stripe(b)
+	for !task.canceled() {
+		waiting := []UsageBatch{}
+		try a.db.read(tx => {
+			try for row := range tx.query(
+				"SELECT id, customer_id, meter, quantity, used_at, attempts, maybe_sent_at FROM _billing_batches WHERE status = 'pending' AND livemode = $1 AND next_try_at <= $2 ORDER BY next_try_at LIMIT 200",
+				b.is_live(),
+				time.now(),
+			) {
+				waiting = append(waiting, UsageBatch{
+					id: try row.get<str>("id"),
+					customer_id: try row.get<str>("customer_id"),
+					meter: try row.get<str>("meter"),
+					quantity: try row.get<i64>("quantity"),
+					used_at: try row.get<time.Time>("used_at"),
+					attempts: try row.get<i64>("attempts"),
+					maybe_sent: try row.get<*time.Time>("maybe_sent_at"),
+				})
+			}
+			return nil
+		})
+		if len(waiting) == 0 {
+			return nil
+		}
+		for i := 0; i < len(waiting); i++ {
+			if task.canceled() {
+				return nil
+			}
+			try a.send_usage_batch(client, &waiting[i])
+		}
+	}
+	return nil
+}
+
+fn (a *App) send_usage_batch(client *StripeClient, batch *UsageBatch) error {
+	now := time.now()
+	// Stripe remembers the ids of events for a day, and takes events that are up to 35 days old.
+	if batch.maybe_sent != nil && now.sub(*batch.maybe_sent).seconds() > 23.0 * 3600.0 {
+		return a.finish_usage_batch(batch, "failed", "Stripe may have counted this, and trying again could count it twice")
+	}
+	if now.sub(batch.used_at).seconds() > 34.0 * 24.0 * 3600.0 {
+		return a.finish_usage_batch(batch, "failed", "too old for Stripe")
+	}
+	was_unclear := batch.maybe_sent != nil
+	// If the server stops now, nobody knows whether Stripe got it.
+	try a.db.write(tx => {
+		_ = try tx.exec("UPDATE _billing_batches SET maybe_sent_at = COALESCE(maybe_sent_at, $1) WHERE id = $2", now, batch.id)
+		return nil
+	})
+	var form url.Values
+	form.add("event_name", batch.meter)
+	form.add("identifier", batch.id)
+	form.add("timestamp", strconv.itoa(batch.used_at.unix()))
+	form.add("payload[stripe_customer_id]", batch.customer_id)
+	form.add("payload[value]", strconv.itoa(batch.quantity))
+	// The identifier is what makes this safe to repeat. Stripe also keeps the answers to idempotency
+	// keys, even if that is an error of its own, so each try needs another one.
+	_, err := client.post("/v1/billing/meter_events", form, "")
+	if err == nil {
+		return a.finish_usage_batch(batch, "sent", "")
+	}
+	se := as_stripe_error(err)
+	if se == nil {
+		return err
+	}
+	if se.status == 400 || se.status == 404 {
+		if was_unclear && (se.param == "" || se.param == "identifier") && strings.contains(strings.to_lower(se.message), "already exists") {
+			return a.finish_usage_batch(batch, "sent", "")
+		}
+		log_problem("Stripe refused usage", err)
+		return a.finish_usage_batch(batch, "failed", se.message)
+	}
+	next := now.add(billing_retry_delay(batch.attempts))
+	return a.db.write(tx => {
+		_ = try tx.exec(
+			"UPDATE _billing_batches SET attempts = attempts + 1, next_try_at = $1, error = $2, maybe_sent_at = CASE WHEN $3 THEN maybe_sent_at ELSE NULL END WHERE id = $4",
+			next,
+			se.message,
+			was_unclear || se.is_unclear(),
+			batch.id,
+		)
+		return nil
+	})
+}
+
+fn (a *App) finish_usage_batch(batch *UsageBatch, status str, message str) error {
+	return a.db.write(tx => {
+		_ = try tx.exec("UPDATE _billing_batches SET status = $1, error = $2, attempts = attempts + 1 WHERE id = $3", status, message, batch.id)
+		return nil
+	})
+}
+
+// Usage stays for as long as a yearly period can ask for it.
+fn (a *App) prune_billing_usage() error {
+	before := time.now().add(time.hours(-24 * 400))
+	return a.db.write(tx => {
+		_ = try tx.exec("DELETE FROM _billing_usage WHERE created_at < $1 AND (batch_id != '' OR NOT billable)", before)
+		_ = try tx.exec("DELETE FROM _billing_batches WHERE created_at < $1 AND status != 'pending'", before)
+		return nil
+	})
+}
+
+// --- Events ---
+
+// Handles an event from Stripe. Only its signature makes it worth anything.
+fn (a *App) receive_stripe_event(signature str, body []u8) error {
+	b := try a.need_billing()
+	try check_stripe_signature(b.webhook_secret, signature, body, time.now())
+	event := json.parse(body) catch {
+		return bad_request("invalid_event", "the event is not JSON")
+	}
+	kind := json_str(event, "type")
+	if lv := json_at(event, "livemode"); lv.kind == .bool && lv.b != b.is_live() {
+		log_problem("billing", bad_request("wrong_mode", "ignored a Stripe event from the other mode: " + kind))
+		return nil
+	}
+	object := json_at(json_at(event, "data"), "object")
+	if kind == "customer.deleted" {
+		return a.forget_billing_customer(b.is_live(), json_str(object, "id"))
+	}
+	if !strings.has_prefix(kind, "customer.subscription.") && !strings.has_prefix(kind, "checkout.session.") && !strings.has_prefix(kind, "invoice.") {
+		return nil
+	}
+	customer_id := json_ref(object, "customer")
+	if customer_id == "" {
+		return nil
+	}
+	found := false
+	try translate_db_error(a.db.write(tx => {
+		res := try tx.exec("UPDATE _billing_accounts SET pending = pending + 1, attempts = 0, next_sync_at = $1 WHERE livemode = $2 AND customer_id = $3", time.now(), b.is_live(), customer_id)
+		found = res.rows_affected > 0
+		return nil
+	}))
+	if !found {
+		// The Stripe account can have customers that are not from here. But if someone paid in a page
+		// that was still open when the record was deleted, only a person can sort that out.
+		payer := json_str(json_at(object, "metadata"), "bafbase_record")
+		if kind == "customer.subscription.created" && payer != "" {
+			log_problem("billing", conflict("unknown_payer", customer_id + " subscribed for the record " + payer + ", which is gone; cancel it in Stripe"))
+		}
+		return nil
+	}
+	if a.billing.is_async() {
+		a.billing.poke()
+	} else {
+		a.run_billing_work()
+	}
+	return nil
+}

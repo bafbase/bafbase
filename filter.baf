@@ -500,6 +500,8 @@ type SqlCompileCtx struct {
 	// Access rules and admins may use hidden fields and read through any relation.
 	// Filters that clients send may not.
 	trusted    bool
+	// What the paths with _billing stand for, so that each has its parameters only once.
+	billing    map[str]ResolvedField
 }
 
 type CompiledFilter struct {
@@ -893,6 +895,9 @@ fn (c *SqlCompileCtx) compile_multi_hop(n *ExprNode, hop i64) (str, error) {
 
 fn (c *SqlCompileCtx) resolve_field_path(path str) (ResolvedField, error) {
 	parts := strings.split(path, ".")
+	if at := billing_part(parts); at >= 0 {
+		return c.resolve_billing_path(parts, at, path)
+	}
 	cur_col, cur_alias, jerr := c.join_relations(parts[:len(parts) - 1], path)
 	if jerr != nil {
 		return ResolvedField{}, jerr
@@ -957,6 +962,7 @@ fn (c *SqlCompileCtx) compile_node(n *ExprNode) (str, error) {
 	if sql == "TRUE" || sql == "FALSE" {
 		c.args = args
 		c.joins = joins
+		c.billing = nil
 		added := []str{}
 		for path := range c.join_map {
 			if !known[path] {
@@ -1104,6 +1110,10 @@ fn is_nonempty_id_column(col_name str, f *Field) bool {
 }
 
 fn (c *SqlCompileCtx) compile_cmp(n *ExprNode) (str, error) {
+	if sql := try c.compile_billing_cmp(n); sql != "" {
+		return sql, nil
+	}
+
 	// Constant-fold comparisons with no field_ref (e.g. @auth.id != '' or @auth.id = '')
 	if n.left.kind != .field_ref && n.right.kind != .field_ref && n.cmp_op != .in_op {
 		ok := try eval_expr_with_params(n, nil, c.auth, c.body, c.params)

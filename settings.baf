@@ -64,6 +64,7 @@ pub type AppSettings struct {
 	pub channels      []ChannelRule
 	pub trusted_proxy TrustedProxy
 	pub backups       BackupSettings
+	pub billing       BillingSettings
 }
 
 pub type SessionInfo struct {
@@ -85,6 +86,7 @@ fn default_settings() AppSettings {
 		mailer: MailerSettings{mode: "none"},
 		oauth_providers: map[str]OAuthProviderConfig{},
 		backups: BackupSettings{max_keep: 7},
+		billing: BillingSettings{proration: "create_prorations"},
 	}
 }
 
@@ -156,6 +158,10 @@ pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
 	if next.backups.max_keep < 0 {
 		return AppSettings{}, validation_error("invalid settings", map[str]str{"backups.max_keep": "cannot be negative"})
 	}
+	if next.billing.proration == "" {
+		next.billing.proration = "create_prorations"
+	}
+	try a.check_billing(&next.billing)
 	raw := try json.marshal(&next)
 	now := time.now()
 	err := a.db.write(tx => {
@@ -173,7 +179,21 @@ pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
 	a.settings.set(next)
 	a.apply_mailer_settings(next.mailer)
 	a.schedule_backups()
+	a.apply_billing_settings()
 	return next, nil
+}
+
+// Reads the settings from the database again.
+fn (a *App) load_settings() error {
+	try a.settings.load(a.db)
+	a.apply_billing_settings()
+	return nil
+}
+
+fn (a *App) apply_billing_settings() void {
+	b := a.settings.get().billing
+	a.schemas.set_billing(&b)
+	a.billing.poke()
 }
 
 // Changes only the settings that are in raw.
@@ -187,6 +207,19 @@ pub fn (a *App) patch_settings(raw map[str]json.Value) (AppSettings, error) {
 	}
 	if _, ok := raw["channels"]; ok {
 		next.channels = nil
+	}
+	if b, ok := raw["billing"]; ok && b.kind == .object {
+		for key := range b.obj {
+			switch key {
+			case "plans":
+				next.billing.plans = nil
+			case "payers":
+				next.billing.payers = nil
+			case "meters":
+				next.billing.meters = nil
+			default:
+			}
+		}
 	}
 	body := json.object_val(raw)
 	json.unmarshal(try json.marshal(&body), &next) catch err {

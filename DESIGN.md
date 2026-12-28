@@ -2,7 +2,7 @@
 
 A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/emsql` and the Baf `0.0.24+` standard library.
 
-`bafbase` runs out of the box as a standalone server (`bafbase serve`) with a bundled VanillaJS Admin UI — where an admin can log in, create collections, define access rules, manage records/files/users, and run a complete app without writing Baf code. Because the standalone binary is just a thin wrapper around the `bafbase` and `bafbase/admin` packages, apps that later need custom backend logic (webhooks, Stripe handlers, custom routes, hooks, cron jobs) can import `bafbase` directly in Baf without needing an embedded JS VM.
+`bafbase` runs out of the box as a standalone server (`bafbase serve`) with a bundled VanillaJS Admin UI — where an admin can log in, create collections, define access rules, manage records/files/users, and run a complete app without writing Baf code. Because the standalone binary is just a thin wrapper around the `bafbase` and `bafbase/admin` packages, apps that later need custom backend logic (custom routes, hooks, cron jobs) can import `bafbase` directly in Baf without needing an embedded JS VM.
 
 ---
 
@@ -20,7 +20,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 
 ## 2. Storage Architecture (`emsql`)
 
-- **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_action_tokens`, `_passkeys`, `_api_keys`, `_settings`, `_webhooks`), user collections, junction tables, and a `_search_{collection}` word table for collections with searchable fields.
+- **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_action_tokens`, `_passkeys`, `_api_keys`, `_settings`, `_webhooks`, `_billing_accounts`, `_billing_usage`, `_billing_batches`), user collections, junction tables, and a `_search_{collection}` word table for collections with searchable fields.
 - **`logs.emsql`**: Separate `emsql` database for HTTP request logs & webhook deliveries so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
 - **Durability**: `data.emsql` commits with `SyncMode.normal`, as PocketBase and TrailBase do, or with `.full` if `Options.full_sync` (`--full-sync`) is set.
 - **Strict SQL types**:
@@ -70,6 +70,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
   - `POST /api/v1/auth/refresh` / `logout` / `logout-all`, `GET /api/v1/auth/me`
 - **Admin API**: `/api/v1/admin/...` (collections CRUD, record import/export, migration status, request logs, backup create/download/restore, settings, API keys, webhooks & deliveries). `GET /api/v1/metrics` for Prometheus.
 - **Files**: `GET /api/v1/files/{col}/{record_id}/{filename}` — supports `ETag`, `Range`, auth check or signed file token, and **on-the-fly cached image thumbnails** (`?thumb=200x200`, `?thumb=200x200f` fit, `?thumb=200x200c` cover, EXIF upright via `std/image` + `image/jpeg` + `image/png`).
+- **Billing**: `/api/v1/billing/{col}/{id}` with `checkout`, `change`, `portal`, `sync` and `usage`; `GET /api/v1/billing/plans`; `POST /api/v1/billing/webhook` for Stripe.
 - **Errors**: Uniform JSON envelope:
   ```json
   {
@@ -128,7 +129,23 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 
 ---
 
-## 7. Bundled VanillaJS Admin UI (`bafbase/admin`)
+## 7. Billing
+
+Stripe is the source of truth for money, and the settings for what a plan means. `_billing_accounts` holds the state of each payer, which is a record of any collection that the settings name.
+
+- **Plans in the settings, not from Stripe Entitlements**: Features, limits and counts change together with the app, rules compile them into SQL, and tests need no Stripe account.
+- **Prices from the Admin UI**: Everything is checked before the first request. A price comes with its product in one request, and if a later one fails, those made so far are archived. Prices in Stripe never change, so another amount is another option.
+- **Going live**: Prices are read from test mode, made again in live mode, and then the keys and ids change in one write. Whatever cannot be copied exactly stops it. The settings hold one mode only, so that nobody has to ask which one is in use.
+- **Two scopes in rules**: `rel._billing.*` is about the payer that owns a record, `@billing.*` about what the caller has through any payer. Both compile to subqueries, so they are as fresh as the transaction. They are not for client filters.
+- **Events are only hints**: A signed event marks an account as pending in `data.emsql`. The worker then reads the subscriptions from Stripe, so order and duplicates do not matter. A daily check finds lost events.
+- **Seats**: Changes of the counted collection mark the payer as pending, and the worker sets the quantity in Stripe. An hourly check finds what has no events, such as cascades.
+- **Metered usage**: Stored in the transaction of the work, added up per hour into batches with a stable id, which Stripe counts once. A batch whose outcome stays unknown for a day fails, since billing too little is better than billing twice.
+- **No network in write transactions**: All requests to Stripe happen outside of them.
+- **Deleting**: A payer with a live subscription cannot be deleted, also not by a cascade.
+
+---
+
+## 8. Bundled VanillaJS Admin UI (`bafbase/admin`)
 
 - **Zero-framework VanillaJS + CSS SPA** embedded directly into the binary using Baf `0.0.24`'s **`embed.dir("ui")`** (`embed.FS`), with `--dev-ui <dir>` optional override for instant live edits.
 - **Screens**:
@@ -137,11 +154,12 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
   - Record explorer (table, filter bar, sort, create/edit drawer, relation picker, file upload & image preview)
   - Live WebSocket event stream inspector
   - Request logs viewer (`logs.emsql`)
+  - Billing: plans, payers, accounts and refused usage
   - Backups, API keys, webhooks & settings
 
 ---
 
-## 8. Explicitly Deferred (Post-v1)
+## 9. Explicitly Deferred (Post-v1)
 
 - Embedded JS runtime (Goja) — replaced by Baf library hooks + outbound webhooks
 - Native full-text search — wait for `emsql` FTS support; until then `?search=` uses word tables
@@ -151,7 +169,7 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 
 ---
 
-## 9. Milestones
+## 10. Milestones
 
 1. **M1 — Core Engine & Dynamic CRUD**: Project setup (`baf.toml` with `emsql`), schema manager (`_collections`, transactional DDL, junction tables), UUIDv7, record CRUD, filter/sort/pagination/expand, rule evaluator, tests.
 2. **M2 — Auth, Sessions, API Keys & Batch**: `_admins`, auth collections, Argon2id, Ed25519 access JWT + revocable `_sessions`, cookies + Bearer, scoped API keys, `/api/v1/batch`, rate limiter.

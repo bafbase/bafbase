@@ -705,7 +705,64 @@ fn bootstrap_system_tables(db *emsql.DB) error {
 			"enabled BOOLEAN NOT NULL DEFAULT TRUE, " +
 			"created_at TIMESTAMP NOT NULL, " +
 			"updated_at TIMESTAMP NOT NULL" +
-			");",
+			"); " +
+			"CREATE TABLE _billing_accounts (" +
+			"livemode BOOLEAN NOT NULL, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"customer_id TEXT NOT NULL UNIQUE, " +
+			"subscription_id TEXT NOT NULL DEFAULT '', " +
+			"plan TEXT NOT NULL DEFAULT '', " +
+			"option_key TEXT NOT NULL DEFAULT '', " +
+			"status TEXT NOT NULL DEFAULT '', " +
+			"seats INTEGER NOT NULL DEFAULT 0, " +
+			"trial_end TIMESTAMP, " +
+			"period_start TIMESTAMP, " +
+			"period_end TIMESTAMP, " +
+			"cancel_at TIMESTAMP, " +
+			"live BOOLEAN NOT NULL DEFAULT FALSE, " +
+			"items_json TEXT NOT NULL DEFAULT '[]', " +
+			"had_subscription BOOLEAN NOT NULL DEFAULT FALSE, " +
+			"checkout_at TIMESTAMP, " +
+			"synced_at TIMESTAMP, " +
+			"pending INTEGER NOT NULL DEFAULT 0, " +
+			"attempts INTEGER NOT NULL DEFAULT 0, " +
+			"next_sync_at TIMESTAMP NOT NULL, " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"PRIMARY KEY (livemode, collection, record_id)" +
+			"); " +
+			"CREATE INDEX idx_billing_accounts_pending ON _billing_accounts (next_sync_at) WHERE pending > 0; " +
+			"CREATE TABLE _billing_usage (" +
+			"id TEXT PRIMARY KEY, " +
+			"livemode BOOLEAN NOT NULL, " +
+			"collection TEXT NOT NULL, " +
+			"record_id TEXT NOT NULL, " +
+			"meter TEXT NOT NULL, " +
+			"idempotency_key TEXT NOT NULL, " +
+			"quantity INTEGER NOT NULL, " +
+			"billable BOOLEAN NOT NULL, " +
+			"hour INTEGER NOT NULL, " +
+			"batch_id TEXT NOT NULL DEFAULT '', " +
+			"created_at TIMESTAMP NOT NULL, " +
+			"UNIQUE (livemode, collection, record_id, meter, idempotency_key)" +
+			"); " +
+			"CREATE INDEX idx_billing_usage_period ON _billing_usage (collection, record_id, meter, created_at); " +
+			"CREATE INDEX idx_billing_usage_unsent ON _billing_usage (hour) WHERE billable AND batch_id = ''; " +
+			"CREATE TABLE _billing_batches (" +
+			"id TEXT PRIMARY KEY, " +
+			"livemode BOOLEAN NOT NULL, " +
+			"customer_id TEXT NOT NULL, " +
+			"meter TEXT NOT NULL, " +
+			"quantity INTEGER NOT NULL, " +
+			"used_at TIMESTAMP NOT NULL, " +
+			"status TEXT NOT NULL, " +
+			"error TEXT NOT NULL DEFAULT '', " +
+			"attempts INTEGER NOT NULL DEFAULT 0, " +
+			"next_try_at TIMESTAMP NOT NULL, " +
+			"maybe_sent_at TIMESTAMP, " +
+			"created_at TIMESTAMP NOT NULL" +
+			"); " +
+			"CREATE INDEX idx_billing_batches_pending ON _billing_batches (next_try_at) WHERE status = 'pending';",
 		},
 		{
 			name: "002_auth_flows_and_oauth",
@@ -778,6 +835,8 @@ type SchemaStore struct {
 	by_id       map[str]*Collection
 	ast_cache   map[str]*ExprNode
 	filter_lock sync.Mutex
+	// Rules can ask for the plan of a record or of the caller.
+	billing     *BillingSettings
 }
 
 fn new_schema_store() *SchemaStore {
@@ -844,6 +903,19 @@ fn (s *SchemaStore) get(name str) *Collection {
 		return nil
 	}
 	return col
+}
+
+// Returns nil if there are none.
+fn (s *SchemaStore) billing_settings() *BillingSettings {
+	s.mu.lock()
+	defer s.mu.unlock()
+	return s.billing
+}
+
+fn (s *SchemaStore) set_billing(b *BillingSettings) void {
+	s.mu.lock()
+	defer s.mu.unlock()
+	s.billing = b
 }
 
 fn (s *SchemaStore) snapshot() map[str]*Collection {

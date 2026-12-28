@@ -7,7 +7,7 @@ const state = {
   setupToken: '',
   token: localStorage.getItem('bb_admin_token') || '',
   collections: [],
-  view: 'collection', // collection | realtime | logs | sessions | apikeys | webhooks | backups | settings
+  view: 'collection', // collection | realtime | logs | sessions | apikeys | webhooks | billing | backups | settings
   selectedCol: '',
   records: { items: [], page: 1, per_page: 30, total_items: 0, total_pages: 0 },
   filter: '',
@@ -18,6 +18,8 @@ const state = {
   sessions: [],
   apiKeys: [],
   webhooks: [],
+  billing: null, // null if it is off
+  billingProblems: null,
   backups: [],
   settings: null,
   relationOptions: {}, // targetCol -> [{id, label}]
@@ -170,6 +172,10 @@ async function loadWebhooks() {
   state.webhooks = (await api('/admin/webhooks')) || [];
   state.deliveries = (await api('/admin/webhook-deliveries?limit=50')) || [];
 }
+async function loadBilling() {
+  await loadSettings();
+  state.billing = state.settings.billing?.enabled ? await api('/admin/billing') : null;
+}
 async function loadBackups() { state.backups = (await api('/admin/backups')) || []; }
 async function loadSettings() { state.settings = await api('/admin/settings'); }
 
@@ -259,6 +265,7 @@ function renderSidebar() {
         <button class="nav-item ${state.view === 'sessions' ? 'active' : ''}" data-nav-view="sessions"><span>Sessions</span></button>
         <button class="nav-item ${state.view === 'apikeys' ? 'active' : ''}" data-nav-view="apikeys"><span>API Keys</span></button>
         <button class="nav-item ${state.view === 'webhooks' ? 'active' : ''}" data-nav-view="webhooks"><span>Webhooks</span></button>
+        <button class="nav-item ${state.view === 'billing' ? 'active' : ''}" data-nav-view="billing"><span>Billing</span></button>
         <button class="nav-item ${state.view === 'backups' ? 'active' : ''}" data-nav-view="backups"><span>Backups</span></button>
         <button class="nav-item ${state.view === 'settings' ? 'active' : ''}" data-nav-view="settings"><span>Settings</span></button>
       </div>
@@ -504,6 +511,295 @@ function renderWebhooksView() {
       </div>
     </div>
   `;
+}
+
+// What of the billing settings is edited as JSON.
+const BILLING_JSON = ['default_plan', 'plans', 'payers', 'meters'];
+
+const BILLING_EXAMPLE = {
+  default_plan: 'free',
+  plans: [
+    { key: 'free', name: 'Free', features: [], limits: { projects: 1 }, options: [] },
+    { key: 'pro', name: 'Pro', features: ['export'], limits: { projects: -1 }, trial_days: 14, options: [
+      { key: 'monthly', items: [{ price: 'price_...', kind: 'flat' }] },
+    ] },
+  ],
+  payers: [{ collection: 'users' }],
+  meters: [],
+};
+
+function renderBillingView() {
+  const b = state.settings?.billing || {};
+  const json = Object.fromEntries(BILLING_JSON.map(k => [k, b[k] ?? BILLING_EXAMPLE[k]]));
+  const config = b.plans?.length || b.payers?.length ? json : BILLING_EXAMPLE;
+  const kinds = { active: 'ok', trialing: 'ok', past_due: 'warn', unpaid: 'err', canceled: '' };
+  const accounts = (state.billing?.accounts || []).map(a => `
+    <tr>
+      <td class="mono">${esc(a.collection)}/${esc(a.record_id)}</td>
+      <td>${a.plan ? `${esc(a.plan)} <span class="mono">${esc(a.option)}</span>` : '<span style="color:var(--muted)">none</span>'}</td>
+      <td>${a.status ? `<span class="badge ${kinds[a.status] || ''}">${esc(a.status)}</span>` : ''} ${a.pending ? '<span class="badge warn">syncing</span>' : ''}</td>
+      <td class="mono">${a.seats || ''}</td>
+      <td class="mono">${a.cancel_at ? 'ends ' + esc(a.cancel_at) : esc(a.period_end)}</td>
+      <td class="mono"><a href="https://dashboard.stripe.com/${state.billing.livemode ? '' : 'test/'}customers/${encodeURIComponent(a.customer_id)}" target="_blank" rel="noopener">${esc(a.customer_id)}</a></td>
+    </tr>
+  `).join('');
+  const failed = (state.billing?.failed_usage || []).map(u => `
+    <tr>
+      <td class="mono">${esc(u.used_at)}</td>
+      <td class="mono">${esc(u.customer_id)}</td>
+      <td class="mono">${esc(u.meter)}</td>
+      <td class="mono">${u.quantity}</td>
+      <td>${esc(u.error)}</td>
+    </tr>
+  `).join('');
+  const problems = state.billingProblems;
+  return `
+    <div class="topbar">
+      <h2>Billing ${state.billing ? `<span class="badge ${state.billing.livemode ? 'ok' : 'warn'}">${state.billing.livemode ? 'live' : 'test mode'}</span>` : ''}</h2>
+      <div style="display:flex;gap:8px;">
+        ${b.secret_key ? '<button class="btn" id="btn-new-prices">+ New Prices</button>' : ''}
+        ${state.billing ? '<button class="btn" id="btn-billing-check">Check Prices</button><button class="btn" id="btn-billing-sync">Sync All</button>' : ''}
+        ${b.secret_key && !isLiveKey(b.secret_key) ? '<button class="btn" id="btn-go-live">Go Live…</button>' : ''}
+        <button class="btn primary" form="billing-form" type="submit">Save</button>
+      </div>
+    </div>
+    <div class="content">
+      ${problems ? `<div class="card"><h3>${problems.length ? 'These prices do not fit' : 'All prices fit those in Stripe'}</h3>${problems.map(p => `<div class="mono">${esc(p)}</div>`).join('')}</div>` : ''}
+      <form id="billing-form">
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <h3 style="margin:0">Stripe</h3>
+            <label style="margin:0;display:flex;align-items:center;gap:6px;"><input type="checkbox" name="enabled" ${b.enabled ? 'checked' : ''}> Enabled</label>
+          </div>
+          <div class="grid-2 form-row">
+            <div><label>API Key (better a restricted one)</label><input type="password" name="secret_key" autocomplete="off" value="${esc(b.secret_key || '')}" placeholder="rk_test_..."></div>
+            <div><label>Webhook Secret</label><input type="password" name="webhook_secret" autocomplete="off" value="${esc(b.webhook_secret || '')}" placeholder="whsec_..."></div>
+          </div>
+          <div class="form-row"><label>Webhook URL to Add in Stripe</label><input type="text" readonly value="${esc(webhookUrl())}"></div>
+          <div class="grid-2 form-row">
+            <div><label>When Plans or Seats Change Within a Period</label>
+              <select name="proration">
+                ${[['create_prorations', 'Settle with the next invoice'], ['always_invoice', 'Invoice right away'], ['none', 'Do not settle']].map(([k, label]) => `<option value="${k}" ${b.proration === k ? 'selected' : ''}>${label}</option>`).join('')}
+              </select>
+            </div>
+            <div><label>&nbsp;</label>
+              <label style="margin:0;padding-top:8px;"><input type="checkbox" name="block_past_due" ${b.block_past_due ? 'checked' : ''}> Take the plan away as soon as a payment fails</label>
+              <label style="margin:0;"><input type="checkbox" name="allow_promotion_codes" ${b.allow_promotion_codes ? 'checked' : ''}> Accept promotion codes</label>
+            </div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Plans, Payers and Meters</h3>
+          <label>As JSON. Kinds of prices are flat, seats and metered. A limit of -1 is unlimited. ${b.secret_key ? 'New Prices makes prices in Stripe and adds them here.' : 'Save an API key to make prices from here.'}</label>
+          <textarea name="config" rows="24" spellcheck="false">${esc(JSON.stringify(config, null, 2))}</textarea>
+        </div>
+      </form>
+      ${state.billing ? `
+      <h3 style="margin:20px 0 10px;font-size:14px;">Accounts</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Payer</th><th>Plan</th><th>Status</th><th>Seats</th><th>Period Ends</th><th>Customer</th></tr></thead>
+          <tbody>${accounts || '<tr><td colspan="6" class="empty">Nobody went to a checkout yet.</td></tr>'}</tbody>
+        </table>
+      </div>` : ''}
+      ${failed ? `
+      <h3 style="margin:20px 0 10px;font-size:14px;">Usage That Stripe Did Not Take</h3>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Used</th><th>Customer</th><th>Meter</th><th>Quantity</th><th>Problem</th></tr></thead>
+          <tbody>${failed}</tbody>
+        </table>
+      </div>` : ''}
+    </div>
+  `;
+}
+
+const PRICE_KINDS = [
+  ['flat', 'Fixed Price', 'Once per period'],
+  ['seats', 'Per Seat', 'For each seat'],
+  ['metered', 'Metered Usage', 'For each unit that your server reports'],
+];
+
+function tierRow() {
+  return `
+    <div class="grid-3" data-tier style="margin-bottom:6px;align-items:center;">
+      <input type="number" min="1" step="1" data-tier-k="up_to" placeholder="and above" aria-label="Up to">
+      <input type="text" inputmode="decimal" data-tier-k="amount" placeholder="0" aria-label="For each unit">
+      <div style="display:flex;gap:6px;">
+        <input type="text" inputmode="decimal" data-tier-k="fixed" placeholder="0" aria-label="For the whole tier">
+        <button type="button" class="btn sm danger" data-tier-remove aria-label="Remove this tier">×</button>
+      </div>
+    </div>`;
+}
+
+function renderPricesModal() {
+  const b = state.settings.billing;
+  const plans = b.plans || [];
+  const live = isLiveKey(b.secret_key);
+  const sections = PRICE_KINDS.map(([kind, title, hint]) => `
+    <div class="card" data-price-kind="${kind}" style="margin-bottom:10px;">
+      <label style="margin:0;"><input type="checkbox" data-price-on ${kind === 'flat' ? 'checked' : ''}> <b>${title}</b> · ${hint}</label>
+      <div data-price-body style="margin-top:10px;" ${kind === 'flat' ? '' : 'hidden'}>
+        ${kind === 'metered' ? `<div class="form-row"><label>Meter (made in Stripe if it is new)</label><input type="text" data-price-k="meter" list="billing-meters" placeholder="api_calls"><datalist id="billing-meters">${(b.meters || []).map(m => `<option value="${esc(m)}">`).join('')}</datalist></div>` : ''}
+        ${kind === 'flat' ? '' : `
+        <div class="form-row"><label>Pricing</label>
+          <select data-price-k="tiers_mode">
+            <option value="">The same for each</option>
+            <option value="graduated">Graduated: each unit costs what its tier says</option>
+            <option value="volume">Volume: all units cost what the tier of the total says</option>
+          </select>
+        </div>`}
+        <div data-price-amount><label>Amount</label><input type="text" inputmode="decimal" data-price-k="amount" placeholder="${kind === 'metered' ? '0.002' : '29'}"></div>
+        ${kind === 'flat' ? '' : `
+        <div data-price-tiers hidden>
+          <div class="grid-3"><label>Up to</label><label>For each</label><label>Plus, for the tier</label></div>
+          <div data-tier-rows>${tierRow()}${tierRow()}</div>
+          <button type="button" class="btn sm" data-tier-add>+ Tier</button>
+        </div>`}
+      </div>
+    </div>
+  `).join('');
+  return `
+    <div class="modal-backdrop">
+      <form class="modal" id="prices-form">
+        <div class="modal-head"><h3>New Prices <span class="badge ${live ? 'ok' : 'warn'}">${live ? 'live' : 'test mode'}</span></h3><button type="button" class="btn sm" id="btn-close-modal">Close</button></div>
+        <div class="modal-body">
+          <div class="form-row"><label>Plan</label>
+            <select name="plan">
+              ${plans.map(p => `<option value="${esc(p.key)}">${esc(p.name || p.key)}</option>`).join('')}
+              <option value="">New plan…</option>
+            </select>
+          </div>
+          <div class="grid-2 form-row" id="new-plan" ${plans.length ? 'hidden' : ''}>
+            <div><label>Key of the Plan</label><input type="text" name="new_plan" placeholder="team"></div>
+            <div><label>Name of the Plan</label><input type="text" name="name" placeholder="Team"></div>
+          </div>
+          <div class="grid-3 form-row">
+            <div><label>Key of the Option</label><input type="text" name="option" value="monthly" required></div>
+            <div><label>Billed Every</label><select name="interval"><option>month</option><option>year</option><option>week</option><option>day</option></select></div>
+            <div><label>Currency</label><input type="text" name="currency" value="usd" maxlength="3" required></div>
+          </div>
+          ${sections}
+          <p style="color:var(--muted);font-size:12px;margin:0;">This makes products and prices in Stripe${live ? ', <b>which customers can buy</b>' : ''}. Amounts cannot be changed later. Write them as 29 or 0.002.</p>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="btn-close-modal-2">Cancel</button>
+          <button type="submit" class="btn primary">Create in Stripe</button>
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+// Changes only parts of the form, so that nothing that was typed gets lost.
+function bindPricesForm(form) {
+  const plan = form.elements.plan;
+  plan.onchange = () => { document.getElementById('new-plan').hidden = plan.value !== ''; };
+  form.elements.interval.onchange = (e) => {
+    const names = { day: 'daily', week: 'weekly', month: 'monthly', year: 'yearly' };
+    const option = form.elements.option;
+    if (!option.value || Object.values(names).includes(option.value)) option.value = names[e.target.value];
+  };
+  const sections = [...form.querySelectorAll('[data-price-kind]')];
+  for (const el of sections) {
+    el.querySelector('[data-price-on]').onchange = (e) => { el.querySelector('[data-price-body]').hidden = !e.target.checked; };
+    const mode = el.querySelector('[data-price-k=tiers_mode]');
+    if (!mode) continue;
+    mode.onchange = () => {
+      el.querySelector('[data-price-amount]').hidden = mode.value !== '';
+      el.querySelector('[data-price-tiers]').hidden = mode.value === '';
+    };
+    const rows = el.querySelector('[data-tier-rows]');
+    el.querySelector('[data-tier-add]').onclick = () => rows.insertAdjacentHTML('beforeend', tierRow());
+    rows.onclick = (e) => {
+      if (e.target.closest('[data-tier-remove]') && rows.children.length > 1) e.target.closest('[data-tier]').remove();
+    };
+  }
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    const text = (el, k) => (el.querySelector(k)?.value || '').trim();
+    const prices = sections.filter(el => el.querySelector('[data-price-on]').checked).map(el => {
+      const price = { kind: el.dataset.priceKind, meter: text(el, '[data-price-k=meter]'), tiers_mode: text(el, '[data-price-k=tiers_mode]') };
+      if (!price.tiers_mode) return { ...price, amount: text(el, '[data-price-k=amount]') };
+      price.tiers = [...el.querySelectorAll('[data-tier]')].map(row => ({
+        up_to: Number(text(row, '[data-tier-k=up_to]') || 0),
+        amount: text(row, '[data-tier-k=amount]'),
+        fixed: text(row, '[data-tier-k=fixed]'),
+      }));
+      return price;
+    });
+    const value = (k) => form.elements[k].value.trim();
+    const isNew = value('plan') === '';
+    const body = { plan: isNew ? value('new_plan') : value('plan'), name: isNew ? value('name') : '', option: value('option'), interval: value('interval'), currency: value('currency'), prices };
+    const button = form.querySelector('[type=submit]');
+    button.disabled = true;
+    try {
+      await api('/admin/billing/prices', { method: 'POST', body: JSON.stringify(body) });
+      state.modal = null;
+      state.billingProblems = null;
+      await loadBilling();
+      toast('Prices created in Stripe');
+      render();
+    } catch (err) {
+      button.disabled = false;
+      toast(errorText(err), 'err');
+    }
+  };
+}
+
+function isLiveKey(key) {
+  return key.includes('_live_');
+}
+
+function webhookUrl() {
+  return (state.settings?.app_url || '').replace(/\/$/, '') + API + '/billing/webhook';
+}
+
+function renderGoLiveModal({ prices, skipped, problems }) {
+  const rows = prices.map(p => `
+    <tr>
+      <td>${esc(p.product)}</td>
+      <td style="white-space:normal">${esc(p.text)}</td>
+      <td class="mono" style="white-space:normal">${p.options.map(esc).join(', ')}</td>
+    </tr>
+  `).join('');
+  return `
+    <div class="modal-backdrop">
+      <form class="modal" id="live-form">
+        <div class="modal-head"><h3>Go Live</h3><button type="button" class="btn sm" id="btn-close-modal">Close</button></div>
+        <div class="modal-body">
+          ${problems.length ? `
+          <div class="card">
+            <h3>Solve these first</h3>
+            <p style="margin-top:0">These prices cannot be copied as they are. Make others for these options, or set "legacy" on the options to leave them behind.</p>
+            ${problems.map(p => `<div class="mono">${esc(p)}</div>`).join('')}
+          </div>` : `
+          <p style="margin-top:0">This makes the prices below in the live mode of Stripe and switches to them, so that <b>customers pay with real money</b>. Plans, limits and payers stay. Test subscriptions no longer count. There is no way back from here to test mode.</p>`}
+          <div class="table-wrap form-row">
+            <table>
+              <thead><tr><th>Product</th><th>Price</th><th>Options</th></tr></thead>
+              <tbody>${rows || '<tr><td colspan="3" class="empty">No plan has prices yet.</td></tr>'}</tbody>
+            </table>
+          </div>
+          ${skipped.length ? `<p style="color:var(--muted);font-size:12px;">Left out, since they are legacy: <span class="mono">${skipped.map(esc).join(', ')}</span></p>` : ''}
+          ${problems.length ? '' : `
+          <div class="form-row"><label>Live API Key (better a restricted one)</label><input type="password" name="secret_key" autocomplete="off" required placeholder="rk_live_..."></div>
+          <div class="form-row"><label>Webhook URL to Add in the Live Mode of Stripe</label><input type="text" readonly value="${esc(webhookUrl())}"></div>
+          <div><label>Webhook Secret of That Endpoint</label><input type="password" name="webhook_secret" autocomplete="off" required placeholder="whsec_..."></div>`}
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="btn-close-modal-2">Cancel</button>
+          ${problems.length ? '' : '<button type="submit" class="btn primary">Create Prices and Go Live</button>'}
+        </div>
+      </form>
+    </div>
+  `;
+}
+
+function isEdited(form) {
+  return [...form.elements].some(el => el.type === 'checkbox' ? el.checked !== el.defaultChecked
+    : el.tagName === 'SELECT' ? [...el.options].some(o => o.selected !== o.defaultSelected)
+    : 'defaultValue' in el && el.value !== el.defaultValue);
 }
 
 function renderBackupsView() {
@@ -857,6 +1153,9 @@ function renderModal() {
     `;
   }
 
+  if (m.type === 'billing_prices') return renderPricesModal();
+  if (m.type === 'billing_live') return renderGoLiveModal(m.preview);
+
   if (m.type === 'token') {
     return `
       <div class="modal-backdrop">
@@ -957,6 +1256,7 @@ function render() {
   else if (state.view === 'sessions') mainHtml = renderSessionsView();
   else if (state.view === 'apikeys') mainHtml = renderApiKeysView();
   else if (state.view === 'webhooks') mainHtml = renderWebhooksView();
+  else if (state.view === 'billing') mainHtml = renderBillingView();
   else if (state.view === 'backups') mainHtml = renderBackupsView();
   else if (state.view === 'settings') mainHtml = renderSettingsView();
 
@@ -984,6 +1284,7 @@ function wireEvents() {
       if (state.view === 'sessions') await loadSessions();
       if (state.view === 'apikeys') await loadApiKeys();
       if (state.view === 'webhooks') await loadWebhooks();
+      if (state.view === 'billing') { state.billingProblems = null; await loadBilling(); }
       if (state.view === 'backups') await loadBackups();
       if (state.view === 'settings') await loadSettings();
       render();
@@ -1197,6 +1498,90 @@ function wireEvents() {
       render();
     };
   });
+
+  const billForm = document.getElementById('billing-form');
+  if (billForm) billForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const fd = new FormData(billForm);
+    try {
+      const config = JSON.parse(String(fd.get('config') || '{}'));
+      const billing = {
+        enabled: fd.has('enabled'),
+        secret_key: String(fd.get('secret_key') || '').trim(),
+        webhook_secret: String(fd.get('webhook_secret') || '').trim(),
+        proration: String(fd.get('proration')),
+        block_past_due: fd.has('block_past_due'),
+        allow_promotion_codes: fd.has('allow_promotion_codes'),
+      };
+      for (const k of BILLING_JSON) billing[k] = config[k] ?? (k === 'default_plan' ? '' : []);
+      await api('/admin/settings', { method: 'PATCH', body: JSON.stringify({ billing }) });
+      await loadBilling();
+      state.billingProblems = null;
+      toast('Billing saved');
+      render();
+    } catch (err) { toast(errorText(err), 'err'); }
+  };
+
+  const newPrices = document.getElementById('btn-new-prices');
+  if (newPrices) newPrices.onclick = () => {
+    if (isEdited(billForm)) { toast('Save your changes first', 'err'); return; }
+    state.modal = { type: 'billing_prices' };
+    render();
+  };
+  const pricesForm = document.getElementById('prices-form');
+  if (pricesForm) bindPricesForm(pricesForm);
+
+  const goLive = document.getElementById('btn-go-live');
+  if (goLive) goLive.onclick = async () => {
+    if (isEdited(billForm)) { toast('Save your changes first', 'err'); return; }
+    goLive.disabled = true;
+    try {
+      state.modal = { type: 'billing_live', preview: await api('/admin/billing/live/preview', { method: 'POST' }) };
+      render();
+    } catch (err) {
+      goLive.disabled = false;
+      toast(errorText(err), 'err');
+    }
+  };
+  const liveForm = document.getElementById('live-form');
+  if (liveForm) liveForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const button = liveForm.querySelector('[type=submit]');
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    button.textContent = 'Creating Prices…';
+    try {
+      const body = { secret_key: liveForm.elements.secret_key.value.trim(), webhook_secret: liveForm.elements.webhook_secret.value.trim() };
+      await api('/admin/billing/live', { method: 'POST', body: JSON.stringify(body) });
+      state.modal = null;
+      state.billingProblems = null;
+      await loadBilling();
+      toast('Billing is live');
+      render();
+    } catch (err) {
+      button.disabled = false;
+      button.textContent = 'Create Prices and Go Live';
+      toast(errorText(err), 'err');
+    }
+  };
+
+  const billCheck = document.getElementById('btn-billing-check');
+  if (billCheck) billCheck.onclick = async () => {
+    try {
+      state.billingProblems = (await api('/admin/billing/check', { method: 'POST' })).problems;
+      render();
+    } catch (err) { toast(errorText(err), 'err'); }
+  };
+
+  const billSync = document.getElementById('btn-billing-sync');
+  if (billSync) billSync.onclick = async () => {
+    try {
+      await api('/admin/billing/sync', { method: 'POST' });
+      toast('Reading all accounts from Stripe');
+      await loadBilling();
+      render();
+    } catch (err) { toast(errorText(err), 'err'); }
+  };
 
   const setForm = document.getElementById('settings-form');
   if (setForm) setForm.onsubmit = async (e) => {

@@ -1,0 +1,1395 @@
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// --- A small Stripe that keeps what it is told ---
+
+type FakeItem struct {
+	id       str
+	price    str
+	quantity i64
+}
+
+type FakeSub struct {
+	id        str
+	customer  str
+	status    str
+	cancel_at i64
+	items     []FakeItem
+}
+
+type FakePrice struct {
+	product str
+	meter   str
+	active  bool
+	form    url.Values
+}
+
+type FakeAnswer struct {
+	status i64
+	body   str
+}
+
+type FakeStripe struct {
+	mu          sync.Mutex
+	next_id     i64
+	customers   []str
+	subs        []*FakeSub
+	// Forms by path, and the paths of all requests.
+	forms       map[str]url.Values
+	calls       []str
+	// Usage by customer and meter, and the identifiers that were counted.
+	usage       map[str]i64
+	events      map[str]bool
+	open        []str
+	// Answers by idempotency key. Like Stripe, this keeps errors too.
+	kept        map[str]FakeAnswer
+	// Live mode, which shares nothing with this one, and whether this is it.
+	live        *FakeStripe
+	is_live     bool
+	// Prices and products as JSON, by path.
+	details     map[str]str
+	// Prices that were made here, and the meters as JSON by event name.
+	prices      map[str]FakePrice
+	meters      map[str]str
+	// Answers this status instead for the next requests to the path.
+	fail_path   str
+	fail_status i64
+	fail_times  i64
+	fail_after  bool // does it first, and then fails
+	retry_after str
+}
+
+fn new_fake_stripe() *FakeStripe {
+	return &FakeStripe{forms: map[str]url.Values{}, usage: map[str]i64{}, events: map[str]bool{}, calls: []str{}, open: []str{}, kept: map[str]FakeAnswer{}, prices: map[str]FakePrice{}, meters: map[str]str{}, details: map[str]str{}}
+}
+
+fn (f *FakeStripe) id(prefix str) str {
+	f.next_id++
+	return prefix + "_" + strconv.itoa(f.next_id)
+}
+
+fn (f *FakeStripe) count_calls(prefix str) i64 {
+	f.mu.lock()
+	defer f.mu.unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.has_prefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+fn (f *FakeStripe) form(path str) url.Values {
+	f.mu.lock()
+	defer f.mu.unlock()
+	return f.forms[path] or url.Values{}
+}
+
+fn (f *FakeStripe) fail(path str, status i64, times i64, after bool) void {
+	f.mu.lock()
+	defer f.mu.unlock()
+	f.fail_path = path
+	f.fail_status = status
+	f.fail_times = times
+	f.fail_after = after
+}
+
+fn (f *FakeStripe) subscribe(customer str, status str, items []FakeItem) *FakeSub {
+	f.mu.lock()
+	defer f.mu.unlock()
+	sub := &FakeSub{id: f.id("sub"), customer: customer, status: status, items: []FakeItem{}}
+	for _, it := range items {
+		it.id = f.id("si")
+		sub.items = append(sub.items, it)
+	}
+	f.subs = append(f.subs, sub)
+	return sub
+}
+
+fn sub_json(s *FakeSub) str {
+	items := []str{}
+	for _, it := range s.items {
+		items = append(items, `{"id":"` + it.id + `","quantity":` + strconv.itoa(it.quantity) + `,"price":{"id":"` + it.price + `"},"current_period_start":1700000000,"current_period_end":4100000000}`)
+	}
+	return `{"id":"` + s.id + `","status":"` + s.status + `","created":1700000000,"cancel_at_period_end":false,"cancel_at":` + strconv.itoa(s.cancel_at) + `,"items":{"data":[` + strings.join(items, ",") + `]}}`
+}
+
+fn (f *FakeStripe) answer(method str, path str, q url.Values, form url.Values) (i64, str) {
+	if path == "/v1/customers" {
+		id := f.id("cus")
+		f.customers = append(f.customers, id)
+		return 200, `{"id":"` + id + `"}`
+	}
+	if path == "/v1/subscriptions" {
+		found := []str{}
+		for _, s := range f.subs {
+			if s.customer == q.get("customer") && s.status != "canceled" {
+				found = append(found, sub_json(s))
+			}
+		}
+		return 200, `{"has_more":false,"data":[` + strings.join(found, ",") + `]}`
+	}
+	if path == "/v1/checkout/sessions" && method == "GET" {
+		found := []str{}
+		for _, id := range f.open {
+			found = append(found, `{"id":"` + id + `","mode":"subscription"}`)
+		}
+		return 200, `{"data":[` + strings.join(found, ",") + `]}`
+	}
+	if path == "/v1/checkout/sessions" {
+		if !is_in_list(form.get("customer"), f.customers) {
+			return 400, `{"error":{"code":"resource_missing","param":"customer","message":"No such customer"}}`
+		}
+		id := f.id("cs")
+		f.open = append(f.open, id)
+		return 200, `{"id":"` + id + `","url":"https://checkout.test/` + id + `"}`
+	}
+	if strings.has_suffix(path, "/expire") {
+		f.open = []str{}
+		return 200, `{}`
+	}
+	if path == "/v1/billing_portal/sessions" {
+		if !is_in_list(form.get("customer"), f.customers) {
+			return 400, `{"error":{"code":"resource_missing","param":"customer","message":"No such customer"}}`
+		}
+		return 200, `{"url":"https://portal.test/` + form.get("customer") + `"}`
+	}
+	if strings.has_prefix(path, "/v1/subscription_items/") {
+		for _, s := range f.subs {
+			for i := 0; i < len(s.items); i++ {
+				if s.items[i].id == path[len("/v1/subscription_items/"):] {
+					s.items[i].quantity = strconv.atoi(form.get("quantity")) catch 0
+				}
+			}
+		}
+		return 200, `{}`
+	}
+	if strings.has_prefix(path, "/v1/subscriptions/") {
+		for _, s := range f.subs {
+			if s.id == path[len("/v1/subscriptions/"):] {
+				f.change(s, form)
+			}
+		}
+		return 200, `{}`
+	}
+	if path == "/v1/billing/meter_events" {
+		if f.events[form.get("identifier")] or false {
+			return 400, `{"error":{"message":"An event already exists with identifier ` + form.get("identifier") + `."}}`
+		}
+		f.events[form.get("identifier")] = true
+		key := form.get("payload[stripe_customer_id]") + "/" + form.get("event_name")
+		n := strconv.atoi(form.get("payload[value]")) catch 0
+		f.usage[key] = (f.usage[key] or 0) + n
+		return 200, `{}`
+	}
+	if found := f.details[path] or ""; found != "" && method == "GET" {
+		return 200, found
+	}
+	if path == "/v1/products" {
+		id := f.id("prod")
+		f.forms[path + "/" + id] = form
+		return 200, `{"id":"` + id + `","livemode":` + (if_true(f.is_live)) + `}`
+	}
+	if path == "/v1/billing/meters" && method == "GET" {
+		found := []str{}
+		for _, m := range f.meters {
+			found = append(found, m)
+		}
+		return 200, `{"has_more":false,"data":[` + strings.join(found, ",") + `]}`
+	}
+	if path == "/v1/billing/meters" {
+		id := f.id("mtr")
+		f.meters[form.get("event_name")] = `{"id":"` + id + `","event_name":"` + form.get("event_name") + `","default_aggregation":{"formula":"` + form.get("default_aggregation[formula]") +
+			`"},"customer_mapping":{"event_payload_key":"stripe_customer_id"},"value_settings":{"event_payload_key":"value"}}`
+		return 200, `{"id":"` + id + `"}`
+	}
+	if path == "/v1/prices" {
+		product := form.get("product")
+		if product == "" {
+			product = f.id("prod")
+		}
+		id := f.id("price_made")
+		f.prices[id] = FakePrice{product: product, meter: form.get("recurring[meter]"), active: true, form: form}
+		return 200, `{"id":"` + id + `","product":"` + product + `"}`
+	}
+	if strings.has_prefix(path, "/v1/products/") {
+		return 200, `{}`
+	}
+	if price, ok := f.prices[path[strings.last_index(path, "/") + 1:]]; ok {
+		if method == "POST" {
+			price.active = form.get("active") != "false"
+			f.prices[path[strings.last_index(path, "/") + 1:]] = price
+			return 200, `{}`
+		}
+		usage_type := "licensed"
+		if price.meter != "" {
+			usage_type = "metered"
+		}
+		return 200, `{"active":true,"product":"` + price.product + `","recurring":{"interval":"` + price.form.get("recurring[interval]") + `","usage_type":"` + usage_type + `","meter":"` + price.meter + `"}}`
+	}
+	if strings.has_prefix(path, "/v1/prices/") {
+		usage_type := "licensed"
+		meter := ""
+		if strings.contains(path, "calls") {
+			usage_type = "metered"
+			meter = `,"meter":"mtr_calls"`
+		}
+		if strings.contains(path, "business") {
+			return 404, `{"error":{"code":"resource_missing","message":"No such price"}}`
+		}
+		return 200, `{"active":true,"currency":"usd","recurring":{"interval":"month","interval_count":1,"usage_type":"` + usage_type + `"` + meter + `}}`
+	}
+	if path == "/v1/billing/meters/mtr_calls" && method == "GET" {
+		return 200, `{"id":"mtr_calls","event_name":"api_calls","default_aggregation":{"formula":"sum"},"customer_mapping":{"event_payload_key":"stripe_customer_id"},"value_settings":{"event_payload_key":"value"}}`
+	}
+	if path == "/v1/subscription_items" && method == "GET" {
+		sub_id := q.get("subscription")
+		after := q.get("starting_after")
+		for _, s := range f.subs {
+			if s.id != sub_id {
+				continue
+			}
+			start := i64(0)
+			if after != "" {
+				start = len(s.items)
+				for i, it := range s.items {
+					if it.id == after {
+						start = i + 1
+						break
+					}
+				}
+			}
+			data := []str{}
+			for i := start; i < len(s.items); i++ {
+				it := s.items[i]
+				data = append(data, `{"id":"` + it.id + `","quantity":` + strconv.itoa(it.quantity) + `,"price":{"id":"` + it.price + `"},"current_period_start":1700000000,"current_period_end":4100000000}`)
+			}
+			return 200, `{"has_more":false,"data":[` + strings.join(data, ",") + `]}`
+		}
+		return 200, `{"has_more":false,"data":[]}`
+	}
+	return 404, `{"error":{"message":"unknown path"}}`
+}
+
+fn if_true(b bool) str {
+	if b {
+		return "true"
+	}
+	return "false"
+}
+
+fn (f *FakeStripe) change(s *FakeSub, form url.Values) void {
+	kept := s.items
+	for i := 0; i < 20; i++ {
+		at := "items[" + strconv.itoa(i) + "]"
+		id := form.get(at + "[id]")
+		price := form.get(at + "[price]")
+		quantity := strconv.atoi(form.get(at + "[quantity]")) catch 0
+		if id == "" && price == "" {
+			break
+		}
+		if id == "" {
+			kept = append(kept, FakeItem{id: f.id("si"), price: price, quantity: quantity})
+			continue
+		}
+		next := []FakeItem{}
+		for _, it := range kept {
+			if it.id == id {
+				if form.get(at + "[deleted]") == "true" {
+					continue
+				}
+				if price != "" {
+					it.price = price
+				}
+				if quantity > 0 {
+					it.quantity = quantity
+				}
+			}
+			next = append(next, it)
+		}
+		kept = next
+	}
+	s.items = kept
+}
+
+fn (f *FakeStripe) serve(w http.ResponseWriter, r *http.ServerRequest) void {
+	key_here := "sk_test_fake"
+	if f.is_live {
+		key_here = "sk_live_fake"
+	} else if f.live != nil && r.header.get("Authorization") == "Bearer sk_live_fake" {
+		f.live.serve(w, r)
+		return
+	}
+	body := read_body_limited(r.body, 65536) catch []u8{}
+	form := url.parse_query(str(body)) catch url.Values{}
+	q := r.url.query() catch url.Values{}
+	f.mu.lock()
+	defer f.mu.unlock()
+	path := r.url.path
+	f.calls = append(f.calls, r.method + " " + path)
+	status := i64(401)
+	out := `{"error":{"message":"wrong key"}}`
+	if r.header.get("Authorization") == "Bearer " + key_here && r.header.get("Stripe-Version") == stripe_api_version {
+		key := r.header.get("Idempotency-Key")
+		if kept, ok := f.kept[key]; ok && key != "" {
+			w.header().set("Content-Type", "application/json")
+			w.write_header(kept.status)
+			_, _ = w.write([]u8(kept.body))
+			return
+		}
+		fails := f.fail_times > 0 && strings.has_prefix(path, f.fail_path)
+		if !fails || f.fail_after {
+			f.forms[path] = form
+			status, out = f.answer(r.method, path, q, form)
+		}
+		if fails {
+			f.fail_times--
+			status = f.fail_status
+			out = `{"error":{"message":"asked to fail"}}`
+			if f.retry_after != "" {
+				w.header().set("Retry-After", f.retry_after)
+			}
+		}
+		if key != "" {
+			f.kept[key] = FakeAnswer{status: status, body: out}
+		}
+	}
+	w.header().set("Content-Type", "application/json")
+	w.write_header(status)
+	_, _ = w.write([]u8(out))
+}
+
+// --- An app with users, organizations and three plans ---
+
+type BillingFixture struct {
+	app    *App
+	stripe *FakeStripe
+	url    str
+}
+
+fn billing_test_settings(api_url str) str {
+	return `{"app_url":"https://app.test","billing":{
+		"enabled":true,"secret_key":"sk_test_fake","webhook_secret":"whsec_test","api_url":"` + api_url + `",
+		"default_plan":"free","meters":["api_calls"],
+		"plans":[
+			{"key":"free","name":"Free","features":[],"limits":{"projects":1,"api_calls":100}},
+			{"key":"pro","name":"Pro","features":["export"],"limits":{"projects":3,"api_calls":-1},"trial_days":14,"options":[
+				{"key":"monthly","items":[{"price":"price_pro_m","kind":"flat"},{"price":"price_seat","kind":"seats"},{"price":"price_calls","kind":"metered"}]},
+				{"key":"yearly","items":[{"price":"price_pro_y","kind":"flat"}]},
+				{"key":"old","legacy":true,"items":[{"price":"price_pro_old","kind":"flat"}]}]},
+			{"key":"business","name":"Business","features":["export","sso"],"limits":{"projects":-1},"options":[
+				{"key":"monthly","items":[{"price":"price_business_m","kind":"flat"},{"price":"price_seat","kind":"seats"}]}]}
+		],
+		"payers":[
+			{"collection":"users"},
+			{"collection":"orgs","manage":"members_via_org.user ?= @auth.id && owner = @auth.id","member":"members_via_org.user ?= @auth.id",
+			 "counts":{"seats":{"collection":"members","field":"org"},"projects":{"collection":"projects","field":"org","filter":"archived = false"}},"seats":"seats"}
+		]}}`
+}
+
+fn with_billing(t *testing.T, f fn(*BillingFixture) void) void {
+	app := must_open(t)
+	defer app.close()
+	users := Collection{name: "users", kind: .auth, fields: []Field{{name: "name", kind: .text}}, rules: open_rules()}
+	_ = must_create(t, app, users)
+	_ = must_create(t, app, Collection{name: "orgs", fields: []Field{
+		{name: "name", kind: .text},
+		{name: "owner", kind: .relation, target: "users", on_delete: .cascade},
+	}, rules: open_rules()})
+	_ = must_create(t, app, Collection{name: "members", fields: []Field{
+		{name: "org", kind: .relation, target: "orgs", on_delete: .cascade},
+		{name: "user", kind: .relation, target: "users", on_delete: .cascade},
+	}, rules: open_rules()})
+	project_rules := open_rules()
+	project_rules.create = rule("org.members_via_org.user ?= @auth.id && org._billing.used.projects <= org._billing.limits.projects")
+	project_rules.view = rule("org.members_via_org.user ?= @auth.id && org._billing.features ?= 'export'")
+	project_rules.list = project_rules.view
+	_ = must_create(t, app, Collection{name: "projects", fields: []Field{
+		{name: "org", kind: .relation, target: "orgs", on_delete: .cascade},
+		{name: "archived", kind: .bool},
+	}, rules: project_rules})
+	_ = must_create(t, app, Collection{name: "articles", fields: []Field{{name: "plan", kind: .text}}, rules: Rules{
+		list: rule("plan = '' || plan in @billing.plans"),
+		view: rule("@billing.features ?= 'export'"),
+	}})
+	fake := new_fake_stripe()
+	err := task.scope(s => {
+		srv := try httptest.new_server(s, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => fake.serve(w, r)))
+		defer srv.close()
+		_ = app.patch_settings(parse_obj(t, billing_test_settings(srv.url))) catch err {
+			fail_now(t, "settings: " + err.error() + describe_fields(err))
+			return nil
+		}
+		f(&BillingFixture{app: app, stripe: fake, url: srv.url})
+		return nil
+	})
+	if err != nil {
+		fail_now(t, err.error())
+	}
+}
+
+fn (x *BillingFixture) user(t *testing.T, name str) (str, str) {
+	id := must_insert(t, x.app, "users", `{"email":"` + name + `@example.com","password":"password123","name":"` + name + `"}`)
+	return id, login(t, x.app, "users", name + "@example.com", "password123")
+}
+
+fn (x *BillingFixture) org(t *testing.T, owner str) str {
+	id := must_insert(t, x.app, "orgs", `{"name":"Acme","owner":"` + owner + `"}`)
+	_ = x.member(t, id, owner)
+	return id
+}
+
+fn (x *BillingFixture) member(t *testing.T, org str, user str) str {
+	return must_insert(t, x.app, "members", `{"org":"` + org + `","user":"` + user + `"}`)
+}
+
+const checkout_urls str = `"success_url":"/done","cancel_url":"https://app.test/plans"`
+
+fn (x *BillingFixture) checkout(t *testing.T, token str, payer str, choice str, want i64) json.Value {
+	return call(t, x.app, token, "POST", "/api/v1/billing/" + payer + "/checkout", `{` + choice + `,` + checkout_urls + `}`, want)
+}
+
+fn (x *BillingFixture) customer(t *testing.T, collection str, id str) str {
+	acc := x.app.load_billing_account(collection, id) catch err {
+		fail_now(t, err.error())
+		return ""
+	}
+	if acc == nil {
+		fail_now(t, "no account of " + collection + "/" + id)
+		return ""
+	}
+	return acc.customer_id
+}
+
+fn (x *BillingFixture) event(t *testing.T, kind str, customer str, want i64) void {
+	body := `{"id":"evt_1","type":"` + kind + `","data":{"object":{"id":"` + customer + `","customer":"` + customer + `"}}}`
+	x.signed_event(t, body, "whsec_test", time.now().unix(), want)
+}
+
+fn (x *BillingFixture) signed_event(t *testing.T, body str, secret str, at i64, want i64) void {
+	stamp := strconv.itoa(at)
+	sig := hex.encode_to_string(hmac.sum(sha256.new, []u8(secret), []u8(stamp + "." + body)))
+	resp := do_http_hdr(t, x.app, "POST", "/api/v1/billing/webhook", body, map[str]str{"Stripe-Signature": "t=" + stamp + ",v0=nothing,v1=" + sig})
+	if resp.status_code != want {
+		fail_now(t, "event: got " + itoa(resp.status_code) + ", want " + itoa(want) + ": " + resp.body.string())
+	}
+}
+
+// Subscribes a payer through a checkout and the event after it.
+fn (x *BillingFixture) subscribe(t *testing.T, token str, collection str, id str, choice str, items []FakeItem) *FakeSub {
+	_ = x.checkout(t, token, collection + "/" + id, choice, 200)
+	customer := x.customer(t, collection, id)
+	sub := x.stripe.subscribe(customer, "active", items)
+	x.event(t, "checkout.session.completed", customer, 200)
+	return sub
+}
+
+fn pro_items(seats i64) []FakeItem {
+	return []FakeItem{{price: "price_pro_m", quantity: 1}, {price: "price_seat", quantity: seats}, {price: "price_calls"}}
+}
+
+fn (x *BillingFixture) count(t *testing.T, sql str) i64 {
+	n := i64(-1)
+	x.app.db.read(tx => {
+		try for row := range tx.query(sql) {
+			n = try row.get<i64>("n")
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+	return n
+}
+
+fn (x *BillingFixture) status(t *testing.T, token str, payer str) map[str]json.Value {
+	return call(t, x.app, token, "GET", "/api/v1/billing/" + payer, "", 200).obj
+}
+
+fn test_user_subscribes_and_cancels(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		_, bob_token := x.user(t, "bob")
+		me := "users/" + ada
+		before := x.status(t, ada_token, me)
+		expect(t, before["plan"].s == "free" && !before["active"].b, "a new user should be on the free plan")
+
+		_ = x.checkout(t, "", me, `"plan":"pro"`, 401)
+		_ = x.checkout(t, bob_token, me, `"plan":"pro"`, 404)
+		_ = x.checkout(t, ada_token, me, `"plan":"nothing"`, 422)
+		_ = x.checkout(t, ada_token, me, `"plan":"pro","option":"old"`, 422)
+		_ = x.checkout(t, ada_token, me, `"plan":"free"`, 422)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/" + me + "/checkout", `{"plan":"pro","success_url":"https://evil.test/","cancel_url":"/"}`, 422)
+		expect(t, x.stripe.count_calls("POST") == 0, "refused checkouts should not reach Stripe")
+
+		page := x.checkout(t, ada_token, me, `"plan":"pro","option":"yearly"`, 200)
+		expect(t, strings.has_prefix(page.obj["url"].s, "https://checkout.test/"), "expected the page of Stripe")
+		form := x.stripe.form("/v1/checkout/sessions")
+		expect(t, form.get("line_items[0][price]") == "price_pro_y" && form.get("line_items[0][quantity]") == "1", "wrong line item")
+		expect(t, form.get("success_url") == "https://app.test/done", "wrong success_url: " + form.get("success_url"))
+		expect(t, form.get("subscription_data[trial_period_days]") == "14", "expected a trial")
+		expect(t, x.stripe.form("/v1/customers").get("email") == "ada@example.com", "expected the email of the user")
+
+		// A second page closes the first one, and uses the same customer.
+		_ = x.checkout(t, ada_token, me, `"plan":"pro","option":"yearly"`, 200)
+		expect(t, len(x.stripe.customers) == 1 && len(x.stripe.open) == 1, "expected one customer with one open page")
+
+		customer := x.customer(t, "users", ada)
+		sub := x.stripe.subscribe(customer, "trialing", []FakeItem{{price: "price_pro_y", quantity: 1}})
+		x.event(t, "customer.subscription.created", customer, 200)
+		after := x.status(t, ada_token, me)
+		expect(t, after["plan"].s == "pro" && after["option"].s == "yearly" && after["active"].b && after["status"].s == "trialing", "expected the pro plan")
+		_ = x.checkout(t, ada_token, me, `"plan":"pro"`, 409)
+		_ = call(t, x.app, admin_token_of(t, x.app), "DELETE", "/api/v1/c/users/" + ada, "", 409)
+
+		sub.status = "canceled"
+		x.event(t, "customer.subscription.deleted", customer, 200)
+		ended := x.status(t, ada_token, me)
+		expect(t, ended["plan"].s == "free" && ended["status"].s == "canceled", "expected the free plan again")
+		_ = x.checkout(t, ada_token, me, `"plan":"pro"`, 200)
+		expect(t, x.stripe.form("/v1/checkout/sessions").get("subscription_data[trial_period_days]") == "", "only the first subscription has a trial")
+		_ = call(t, x.app, ada_token, "DELETE", "/api/v1/c/users/" + ada, "", 204)
+	})
+}
+
+fn admin_token_of(t *testing.T, app *App) str {
+	return setup_test_admin_token(t, app)
+}
+
+fn test_org_pays_for_its_members(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		bob, bob_token := x.user(t, "bob")
+		_, eve_token := x.user(t, "eve")
+		acme := x.org(t, ada)
+		_ = x.member(t, acme, bob)
+		free := x.org(t, bob)
+		payer := "orgs/" + acme
+
+		// Members see the plan, but only the owner manages it.
+		_ = call(t, x.app, eve_token, "GET", "/api/v1/billing/" + payer, "", 404)
+		expect(t, !x.status(t, bob_token, payer)["can_manage"].b && x.status(t, ada_token, payer)["can_manage"].b, "wrong can_manage")
+		_ = x.checkout(t, bob_token, payer, `"plan":"pro"`, 403)
+		_ = x.subscribe(t, ada_token, "orgs", acme, `"plan":"pro"`, pro_items(2))
+		form := x.stripe.form("/v1/checkout/sessions")
+		expect(t, form.get("line_items[1][quantity]") == "2", "expected two seats, got " + form.get("line_items[1][quantity]"))
+		expect(t, form.get("line_items[2][price]") == "price_calls" && form.get("line_items[2][quantity]") == "", "metered prices have no quantity")
+		expect(t, form.get("client_reference_id") == acme, "expected the id of the org")
+
+		// Rules for records of the org: bob is in both, but the plan of one does not count in the other.
+		paid := must_insert(t, x.app, "projects", `{"org":"` + acme + `","archived":false}`)
+		unpaid := must_insert(t, x.app, "projects", `{"org":"` + free + `","archived":false}`)
+		_ = call(t, x.app, bob_token, "GET", "/api/v1/c/projects/" + paid, "", 200)
+		_ = call(t, x.app, bob_token, "GET", "/api/v1/c/projects/" + unpaid, "", 404)
+		_ = call(t, x.app, eve_token, "GET", "/api/v1/c/projects/" + paid, "", 404)
+
+		// Rules for what the caller has through any payer.
+		for _, plan := range []str{"", "pro", "business"} {
+			_ = must_insert(t, x.app, "articles", `{"plan":"` + plan + `"}`)
+		}
+		expect(t, field_values(call(t, x.app, bob_token, "GET", "/api/v1/c/articles?sort=plan", "", 200), "plan") == ",pro", "bob has the pro plan of the org")
+		expect(t, field_values(call(t, x.app, eve_token, "GET", "/api/v1/c/articles?sort=plan", "", 200), "plan") == "", "eve has nothing")
+		expect(t, field_values(call(t, x.app, "", "GET", "/api/v1/c/articles?sort=plan", "", 200), "plan") == "", "guests have nothing")
+	})
+}
+
+fn test_limits_hold(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		body := `{"org":"` + org + `","archived":false}`
+		first := call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 201).obj["id"].s
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 403)
+		// Both of a batch are counted, and what the filter leaves out is not.
+		_ = x.app.update_record("projects", first, parse_obj(t, `{"archived":true}`), admin_auth()) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		one := `{"method":"POST","collection":"projects","body":` + body + `}`
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/batch", `{"requests":[` + one + `,` + one + `]}`, 403)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 201)
+
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 201)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 201)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 403)
+		used := x.status(t, ada_token, "orgs/" + org)["used"].obj
+		expect(t, used["projects"].num == 3.0 && used["seats"].num == 1.0, "wrong counts")
+
+		// -1 is unlimited.
+		x.stripe.mu.lock()
+		sub.items[0].price = "price_business_m"
+		x.stripe.mu.unlock()
+		x.event(t, "customer.subscription.updated", x.customer(t, "orgs", org), 200)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/c/projects", body, 201)
+	})
+}
+
+fn test_seats_follow_members(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		bob, _ := x.user(t, "bob")
+		org := x.org(t, ada)
+		other := x.org(t, bob)
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		membership := x.member(t, org, bob)
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 2, "expected two seats, got " + itoa(sub.items[1].quantity))
+		expect(t, x.status(t, ada_token, "orgs/" + org)["seats"].num == 2.0, "expected the new seats in the status")
+
+		// Moving a member to another org changes the first one too.
+		_ = x.app.update_record("members", membership, parse_obj(t, `{"org":"` + other + `"}`), admin_auth()) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 1, "expected one seat after the move")
+
+		// Nobody hears of a cascade, so the hourly check has to find it.
+		carl, _ := x.user(t, "carl")
+		_ = x.member(t, org, carl)
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 2, "expected two seats again")
+		x.app.delete_record("users", carl, admin_auth()) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		x.app.find_wrong_seats() catch err {
+			t.error(err.error())
+		}
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 1, "expected one seat after the cascade")
+
+		// A problem at Stripe does not lose the change.
+		x.stripe.fail("/v1/subscription_items/", 500, 1, false)
+		_ = x.member(t, org, bob)
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 1, "the change should have failed")
+		acc := x.app.load_billing_account("orgs", org) catch nil
+		expect(t, acc != nil && acc.pending > 0 && acc.attempts == 1, "the account should be waiting")
+		x.app.sync_billing_account("orgs", org) catch err {
+			t.error(err.error())
+		}
+		expect(t, sub.items[1].quantity == 2, "expected two seats after trying again")
+	})
+}
+
+fn test_fixed_seats(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		bob, _ := x.user(t, "bob")
+		org := x.org(t, ada)
+		_ = x.member(t, org, bob)
+		s := x.app.get_settings()
+		s.billing.payers[1].seats_mode = "fixed"
+		_ = x.app.update_settings(s) catch err {
+			fail_now(t, err.error() + describe_fields(err))
+			return
+		}
+		_ = x.checkout(t, ada_token, "orgs/" + org, `"plan":"pro","seats":1`, 422)
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro","seats":5`, pro_items(5))
+		expect(t, x.stripe.form("/v1/checkout/sessions").get("line_items[1][quantity]") == "5", "expected five seats")
+		carl, _ := x.user(t, "carl")
+		_ = x.member(t, org, carl)
+		x.app.run_billing_work()
+		expect(t, sub.items[1].quantity == 5, "bought seats should stay")
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"seats":2}`, 422)
+		res := call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"seats":8}`, 200)
+		expect(t, sub.items[1].quantity == 8 && res.obj["seats"].num == 8.0, "expected eight seats")
+	})
+}
+
+fn test_changing_plans(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		at := "/api/v1/billing/orgs/" + org + "/change"
+		_ = call(t, x.app, ada_token, "POST", at, `{"plan":"business"}`, 409)
+		items := append(pro_items(1), FakeItem{price: "price_of_someone_else", quantity: 7})
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, items)
+		flat := sub.items[0].id
+		res := call(t, x.app, ada_token, "POST", at, `{"plan":"business"}`, 200)
+		expect(t, res.obj["plan"].s == "business", "expected the business plan")
+		expect(t, len(sub.items) == 3, "expected flat, seats and the unknown price, got " + itoa(len(sub.items)))
+		expect(t, sub.items[0].id == flat && sub.items[0].price == "price_business_m", "the flat item should get the new price")
+		expect(t, sub.items[2].price == "price_of_someone_else" && sub.items[2].quantity == 7, "unknown prices should stay")
+		expect(t, x.stripe.form("/v1/subscriptions/" + sub.id).get("payment_behavior") == "error_if_incomplete", "the plan should wait for the money")
+
+		// If the card is refused, everything stays as it was.
+		x.stripe.fail("/v1/subscriptions/" + sub.id, 402, 1, false)
+		_ = call(t, x.app, ada_token, "POST", at, `{"plan":"pro","option":"yearly"}`, 402)
+		expect(t, x.status(t, ada_token, "orgs/" + org)["plan"].s == "business", "expected the old plan")
+		_ = call(t, x.app, ada_token, "POST", at, `{"plan":"pro","option":"yearly"}`, 200)
+		expect(t, len(sub.items) == 2 && sub.items[0].price == "price_pro_y", "expected the yearly price only")
+
+		sub.status = "past_due"
+		_ = call(t, x.app, ada_token, "POST", at, `{"plan":"business"}`, 409)
+		expect(t, x.status(t, ada_token, "orgs/" + org)["active"].b, "a late payment keeps the plan at first")
+		sub.status = "unpaid"
+		x.event(t, "invoice.payment_failed", sub.customer, 200)
+		expect(t, x.status(t, ada_token, "orgs/" + org)["plan"].s == "free", "an unpaid subscription has no plan")
+		portal := call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/portal", `{"return_url":"/billing"}`, 200)
+		expect(t, portal.obj["url"].s == "https://portal.test/" + sub.customer, "expected the portal")
+	})
+}
+
+fn (x *BillingFixture) flush_usage(t *testing.T) void {
+	x.app.db.write(tx => {
+		_ = try tx.exec("UPDATE _billing_usage SET hour = hour - 1 WHERE batch_id = ''")
+		return nil
+	}) catch err {
+		fail_now(t, err.error())
+	}
+	x.app.run_billing_work()
+}
+
+fn test_metered_usage(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		at := "/api/v1/billing/orgs/" + org + "/usage"
+		key := x.app.create_api_key("server", []ApiKeyScope{{collection: "_billing", actions: []str{"usage"}}}, nil) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		_ = call(t, x.app, ada_token, "POST", at, `{"meter":"api_calls","quantity":5}`, 403)
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"nothing","quantity":5}`, 422)
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":-5}`, 422)
+		// Before there is a subscription, usage counts for limits only.
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":5}`, 200)
+
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		meter := sub.customer + "/api_calls"
+		first := call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":10,"key":"job-1"}`, 200)
+		again := call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":10,"key":"job-1"}`, 200)
+		expect(t, first.obj["counted"].b && !again.obj["counted"].b, "the same key should count once")
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":3}`, 200)
+		// Current hour stays unbatched until the hour ends.
+		x.app.run_billing_work()
+		expect(t, (x.stripe.usage[meter] or 0) == 0, "current hour usage should wait until the hour ends")
+		x.flush_usage(t)
+		expect(t, (x.stripe.usage[meter] or 0) == 13, "expected 13, got " + itoa(x.stripe.usage[meter] or 0))
+		x.flush_usage(t)
+		expect(t, (x.stripe.usage[meter] or 0) == 13, "nothing should be sent twice")
+
+		// Stripe counted it, but the answer got lost. Another try must not count it again.
+		x.stripe.fail("/v1/billing/meter_events", 500, 1, true)
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":7}`, 200)
+		x.flush_usage(t)
+		expect(t, (x.stripe.usage[meter] or 0) == 20, "expected 20, got " + itoa(x.stripe.usage[meter] or 0))
+		_ = x.app.db.write(tx => {
+			_ = try tx.exec("UPDATE _billing_batches SET next_try_at = created_at")
+			return nil
+		})
+		x.app.run_billing_work()
+		expect(t, (x.stripe.usage[meter] or 0) == 20, "it was counted twice")
+		expect(t, x.count(t, "SELECT COUNT(*) AS n FROM _billing_batches WHERE status != 'sent'") == 0, "all usage should be sent")
+
+		// Usage is not lost while Stripe has a problem.
+		x.stripe.fail("/v1/billing/meter_events", 500, 1, false)
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":1}`, 200)
+		x.flush_usage(t)
+		_ = x.app.db.write(tx => {
+			_ = try tx.exec("UPDATE _billing_batches SET next_try_at = created_at")
+			return nil
+		})
+		x.app.run_billing_work()
+		expect(t, (x.stripe.usage[meter] or 0) == 21, "expected 21, got " + itoa(x.stripe.usage[meter] or 0))
+		overview := call(t, x.app, admin_token_of(t, x.app), "GET", "/api/v1/admin/billing", "", 200)
+		expect(t, len(overview.obj["failed_usage"].arr) == 0, "no usage should have failed")
+
+		// Paused and unpaid subscriptions do not mark usage billable.
+		sub.status = "paused"
+		x.event(t, "customer.subscription.updated", sub.customer, 200)
+		_ = call(t, x.app, key.key, "POST", at, `{"meter":"api_calls","quantity":9}`, 200)
+		x.flush_usage(t)
+		expect(t, (x.stripe.usage[meter] or 0) == 21, "paused subscription usage should not be billed")
+
+		// In a transaction that fails, nothing is used.
+		_ = x.app.run_in_tx(tx => {
+			_ = try tx.record_usage("orgs", org, "api_calls", 1000, "")
+			return bad_request("no", "no")
+		})
+		used := x.status(t, ada_token, "orgs/" + org)["used"].obj["api_calls"].num
+		expect(t, used == 35.0, "wrong usage in this period: " + itoa(i64(used)))
+	})
+}
+
+fn test_stripe_signatures(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		_ = x.checkout(t, ada_token, "users/" + ada, `"plan":"pro","option":"yearly"`, 200)
+		customer := x.customer(t, "users", ada)
+		_ = x.stripe.subscribe(customer, "active", []FakeItem{{price: "price_pro_y", quantity: 1}})
+		body := `{"type":"customer.subscription.created","data":{"object":{"customer":"` + customer + `"}}}`
+		now := time.now().unix()
+		x.signed_event(t, body, "whsec_wrong", now, 400)
+		x.signed_event(t, body, "whsec_test", now - 1000, 400)
+		x.signed_event(t, body, "whsec_test", now + 1000, 400)
+		resp := do_http(t, x.app, "POST", "/api/v1/billing/webhook", body)
+		expect(t, resp.status_code == 400, "an event without a signature should be refused")
+		expect(t, x.status(t, ada_token, "users/" + ada)["plan"].s == "free", "refused events should change nothing")
+		x.signed_event(t, body, "whsec_test", now, 200)
+		expect(t, x.status(t, ada_token, "users/" + ada)["plan"].s == "pro", "expected the pro plan")
+		x.event(t, "customer.subscription.created", "cus_unknown", 200)
+
+		// Without a secret, nobody could have signed anything.
+		_ = x.app.patch_settings(parse_obj(t, `{"billing":{"webhook_secret":""}}`)) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		x.signed_event(t, body, "", now, 400)
+	})
+}
+
+fn test_lost_events_and_customers(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		me := "users/" + ada
+		_ = x.checkout(t, ada_token, me, `"plan":"pro","option":"yearly"`, 200)
+		customer := x.customer(t, "users", ada)
+		_ = x.stripe.subscribe(customer, "active", []FakeItem{{price: "price_pro_y", quantity: 1}})
+		changes := []str{}
+		x.app.on_billing_change((before BillingAccount, after BillingAccount) void => {
+			changes = append(changes, before.plan + ">" + after.plan)
+		})
+		// The daily check finds what no event told.
+		x.app.resync_billing(false) catch err {
+			t.error(err.error())
+		}
+		x.app.run_billing_work()
+		expect(t, x.status(t, ada_token, me)["plan"].s == "pro", "expected the pro plan after the daily check")
+		x.event(t, "customer.subscription.updated", customer, 200)
+		expect(t, strings.join(changes, " ") == ">pro", "expected one change, got " + strings.join(changes, " "))
+
+		// The clock was wrong for a while, so the last check seems to be yet to come.
+		_ = x.app.db.write(tx => {
+			_ = try tx.exec("UPDATE _billing_accounts SET synced_at = $1, plan = 'business'", time.now().add(time.hours(1000)))
+			return nil
+		})
+		x.event(t, "customer.subscription.updated", customer, 200)
+		expect(t, x.status(t, ada_token, me)["plan"].s == "pro", "a wrong clock should not stop the billing")
+		_ = x.app.record_usage("users", ada, "api_calls", 50, "") catch err {
+			t.error(err.error())
+			return
+		}
+
+		// Deleted in Stripe, which ends the subscription. The next checkout makes a new customer.
+		x.stripe.mu.lock()
+		x.stripe.customers = []str{}
+		x.stripe.subs = nil
+		x.stripe.mu.unlock()
+		x.event(t, "customer.deleted", customer, 200)
+		expect(t, x.status(t, ada_token, me)["plan"].s == "free", "expected the free plan")
+		_ = x.checkout(t, ada_token, me, `"plan":"pro","option":"yearly"`, 200)
+		x.stripe.mu.lock()
+		x.stripe.customers = []str{}
+		x.stripe.mu.unlock()
+		_ = x.checkout(t, ada_token, me, `"plan":"pro","option":"yearly"`, 200)
+		expect(t, len(x.stripe.customers) == 1, "expected a new customer")
+		x.app.run_billing_work()
+		expect(t, len(x.stripe.events) == 0, "the new customer should not pay for what the old one used")
+	})
+}
+
+fn test_payers_that_still_pay_stay(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		sub := x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		// The org would go away with its owner.
+		x.app.delete_record("users", ada, admin_auth()) catch err {
+			expect(t, as_api_error(err).code == "active_subscription", "wrong error: " + err.error())
+		}
+		_ = x.app.get_record("orgs", org, admin_auth(), nil, nil) catch err {
+			fail_now(t, "the org is gone: " + err.error())
+			return
+		}
+		sub.status = "canceled"
+		x.event(t, "customer.subscription.deleted", sub.customer, 200)
+		x.app.delete_record("users", ada, admin_auth()) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		acc := x.app.load_billing_account("orgs", org) catch nil
+		expect(t, acc == nil, "the account should go with the org")
+	})
+}
+
+fn test_billing_settings_are_checked(t *testing.T) void {
+	with_billing(t, x => {
+		for raw, field := range map[str]str{
+			`{"billing":{"default_plan":"nothing"}}`: "billing.default_plan",
+			`{"billing":{"secret_key":""}}`: "billing.secret_key",
+			`{"billing":{"secret_key":"pk_live_abc"}}`: "billing.secret_key",
+			`{"billing":{"webhook_secret":"not_a_secret"}}`: "billing.webhook_secret",
+			`{"billing":{"proration":"maybe"}}`: "billing.proration",
+			`{"billing":{"payers":[{"collection":"nothing"}]}}`: "billing.payers.nothing",
+			`{"billing":{"payers":[{"collection":"orgs"}]}}`: "billing.payers.orgs.manage",
+			`{"billing":{"payers":[{"collection":"orgs","manage":"@billing.plans ?= 'pro'"}]}}`: "billing.payers.orgs.manage",
+			`{"billing":{"payers":[{"collection":"orgs","manage":"owner = @auth.id","member":"_billing.active"}]}}`: "billing.payers.orgs.member",
+			`{"billing":{"payers":[{"collection":"users","counts":{"x":{"collection":"projects","field":"org"}}}]}}`: "billing.payers.users.counts.x",
+			`{"billing":{"payers":[{"collection":"orgs","manage":"owner = @auth.id","counts":{"p":{"collection":"projects","field":"org","filter":"org.owner = @auth.id"}}}]}}`: "billing.payers.orgs.counts.p",
+			`{"billing":{"default_plan":"","plans":[{"key":"a","options":[{"key":"m","items":[{"price":"p1","kind":"flat"}]}]},{"key":"b","options":[{"key":"m","items":[{"price":"p1","kind":"flat"}]}]}]}}`: "billing.plans.b.m",
+			`{"billing":{"default_plan":"","plans":[{"key":"a","options":[{"key":"m","items":[{"price":"p1","kind":"other"}]}]}]}}`: "billing.plans.a.m",
+			`{"channels":[{"pattern":"x","join":"@billing.plans ?= 'pro'"}]}`: "channels",
+		} {
+			_, err := x.app.patch_settings(parse_obj(t, raw))
+			if err == nil {
+				t.error("should be refused: " + raw)
+				continue
+			}
+			_, ok := as_api_error(err).fields[field]
+			expect(t, ok, "expected a problem with " + field + " in " + raw + ", got" + describe_fields(err))
+		}
+		// Changing one setting leaves the others.
+		_ = x.app.patch_settings(parse_obj(t, `{"billing":{"block_past_due":true}}`)) catch err {
+			fail_now(t, err.error() + describe_fields(err))
+			return
+		}
+		b := x.app.get_settings().billing
+		expect(t, b.block_past_due && len(b.plans) == 3 && len(b.payers) == 2, "the other settings should stay")
+		problems := x.app.check_billing_prices() catch err {
+			fail_now(t, err.error())
+			return
+		}
+		expect(t, len(problems) == 1 && strings.contains(problems[0], "price_business_m"), "expected one missing price, got: " + strings.join(problems, "; "))
+
+		plans := do_http(t, x.app, "GET", "/api/v1/billing/plans", "").body.string()
+		expect(t, strings.contains(plans, `"yearly"`) && !strings.contains(plans, `"old"`) && !strings.contains(plans, "price_") && !strings.contains(plans, "sk_test"), "wrong public plans: " + plans)
+	})
+}
+
+fn test_amounts_in_minor_units(t *testing.T) void {
+	for _, c := range [][]str{
+		{"29", "2", "2900"}, {"29.5", "2", "2950"}, {"0.05", "2", "5"}, {"0", "2", "0"}, {"0.00", "2", "0"},
+		{"0.002", "2", "0.2"}, {"1.2345", "2", "123.45"}, {"1.500", "2", "150"}, {"500", "0", "500"}, {"0.5", "0", "0.5"}, {"007", "2", "700"},
+		{"", "2", ""}, {".5", "2", ""}, {"5.", "2", ""}, {"-5", "2", ""}, {"1,5", "2", ""}, {"1e3", "2", ""}, {"1.2.3", "2", ""},
+	} {
+		got, problem := to_minor_units(c[0], strconv.atoi(c[1]) catch 0, false)
+		expect(t, got == c[2] && (problem == "") == (c[2] != ""), "'" + c[0] + "' became '" + got + "'")
+	}
+	_, problem := to_minor_units("29.999", 2, true)
+	expect(t, problem != "", "a flat price cannot have parts of a cent")
+	jpy, _ := currency_decimals("jpy")
+	ugx, _ := currency_decimals("ugx")
+	_, kwd := currency_decimals("kwd")
+	expect(t, jpy == 0 && ugx == 2 && kwd != "", "wrong decimals")
+}
+
+fn test_making_prices(t *testing.T) void {
+	with_billing(t, x => {
+		admin := admin_token_of(t, x.app)
+		at := "/api/v1/admin/billing/prices"
+		_, ada_token := x.user(t, "ada")
+		body := `{"plan":"team","name":"Team","option":"monthly","currency":"USD","interval":"month","prices":[
+			{"kind":"flat","amount":"29.50"},
+			{"kind":"seats","tiers_mode":"graduated","tiers":[{"up_to":5,"amount":"0"},{"amount":"8","fixed":"1"}]},
+			{"kind":"metered","meter":"emails","amount":"0.002"}]}`
+		_ = call(t, x.app, ada_token, "POST", at, body, 403)
+		for _, bad := range []str{
+			`{"plan":"team","option":"m","currency":"usd","interval":"month","prices":[{"kind":"flat","amount":"1"}]}`,
+			`{"plan":"pro","option":"monthly","currency":"usd","interval":"month","prices":[{"kind":"flat","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"decade","prices":[{"kind":"flat","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"kwd","interval":"month","prices":[{"kind":"flat","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"flat","amount":"-1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"other","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"metered","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"metered","meter":"projects","amount":"1"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"seats","amount":"1"},{"kind":"seats","amount":"2"}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"seats","tiers_mode":"volume","tiers":[{"up_to":5,"amount":"1"}]}]}`,
+			`{"plan":"pro","option":"m","currency":"usd","interval":"month","prices":[{"kind":"seats","tiers_mode":"volume","tiers":[{"up_to":5,"amount":"1"},{"up_to":5,"amount":"1"},{"amount":"1"}]}]}`,
+		} {
+			_ = call(t, x.app, admin, "POST", at, bad, 422)
+		}
+		expect(t, x.stripe.count_calls("") == 0, "nothing should be made before everything is checked")
+
+		// If one price fails, the others do not stay for sale, and the plan stays as it was.
+		x.stripe.fail("/v1/billing/meters", 400, 1, false)
+		failed := call(t, x.app, admin, "POST", at, body, 400)
+		expect(t, strings.contains(failed.obj["error"].obj["message"].s, "asked to fail"), "an admin should see what Stripe said")
+		expect(t, len(x.stripe.prices) == 2, "expected two prices before the problem")
+		for id, p := range x.stripe.prices {
+			expect(t, !p.active, id + " should be archived")
+		}
+		expect(t, x.stripe.count_calls("POST /v1/products/") == 2, "their products should be archived")
+		unchanged := x.app.get_settings().billing
+		expect(t, unchanged.find_plan("team") == nil, "the plan should not be there")
+
+		option := call(t, x.app, admin, "POST", at, body, 201)
+		items := option.obj["items"].arr
+		flat := x.stripe.prices[items[0].obj["price"].s] or FakePrice{}
+		seats := x.stripe.prices[items[1].obj["price"].s] or FakePrice{}
+		metered := x.stripe.prices[items[2].obj["price"].s] or FakePrice{}
+		expect(t, flat.form.get("unit_amount_decimal") == "2950" && flat.form.get("currency") == "usd" && flat.form.get("recurring[interval]") == "month" && flat.form.get("product_data[name]") == "Team", "wrong flat price")
+		expect(t, seats.form.get("billing_scheme") == "tiered" && seats.form.get("tiers_mode") == "graduated" && seats.form.get("tiers[0][up_to]") == "5" && seats.form.get("tiers[0][unit_amount_decimal]") == "0", "wrong first tier")
+		expect(t, seats.form.get("tiers[1][up_to]") == "inf" && seats.form.get("tiers[1][unit_amount_decimal]") == "800" && seats.form.get("tiers[1][flat_amount_decimal]") == "100", "wrong last tier")
+		expect(t, metered.form.get("unit_amount_decimal") == "0.2" && metered.form.get("recurring[usage_type]") == "metered" && metered.meter != "", "wrong metered price")
+		b := x.app.get_settings().billing
+		expect(t, is_in_list("emails", b.meters) && is_in_list("api_calls", b.meters) && len(b.plans) == 4 && len(b.payers) == 2, "the new meter should be there, and the rest stay")
+
+		// Another interval is another price of the same products, with the same meter.
+		yearly := strings.replace(strings.replace(body, "monthly", "yearly"), `"month"`, `"year"`)
+		more := call(t, x.app, admin, "POST", at, yearly, 201).obj["items"].arr
+		for i, it := range more {
+			expect(t, (x.stripe.prices[it.obj["price"].s] or FakePrice{}).product == (x.stripe.prices[items[i].obj["price"].s] or FakePrice{product: "?"}).product, "expected the same product")
+		}
+		expect(t, x.stripe.count_calls("POST /v1/billing/meters") == 1, "expected one meter")
+		_ = call(t, x.app, admin, "POST", at, yearly, 422)
+
+		// It can be bought right away.
+		ada, token := x.user(t, "bea")
+		_ = x.checkout(t, token, "users/" + ada, `"plan":"team","option":"yearly"`, 200)
+		expect(t, x.stripe.form("/v1/checkout/sessions").get("line_items[0][price]") == more[0].obj["price"].s, "expected the new price")
+
+		// A meter that counts differently would bill the wrong amount.
+		x.stripe.meters["storage"] = `{"id":"mtr_x","event_name":"storage","default_aggregation":{"formula":"last"}}`
+		_ = call(t, x.app, admin, "POST", at, `{"plan":"team","option":"gb","currency":"usd","interval":"month","prices":[{"kind":"metered","meter":"storage","amount":"1"}]}`, 409)
+
+		// Before billing is on, a key is enough.
+		_ = x.app.patch_settings(parse_obj(t, `{"billing":{"enabled":false}}`)) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		_ = call(t, x.app, admin, "POST", at, `{"plan":"team","option":"weekly","currency":"jpy","interval":"week","prices":[{"kind":"flat","amount":"500"}]}`, 201)
+		_ = x.app.patch_settings(parse_obj(t, `{"billing":{"secret_key":""}}`)) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		_ = call(t, x.app, admin, "POST", at, `{"plan":"team","option":"daily","currency":"jpy","interval":"day","prices":[{"kind":"flat","amount":"500"}]}`, 409)
+	})
+}
+
+// Everything that Stripe would show for the prices of the fixture, with some of each kind.
+fn (x *BillingFixture) show_prices() *FakeStripe {
+	f := x.stripe
+	pro := `{"id":"prod_pro","active":true,"name":"Pro","description":"All of it","images":["https://app.test/a.png"],"marketing_features":[{"name":"Export"}],"metadata":{"team":"core"},"statement_descriptor":null,"tax_code":"txcd_1","tax_details":{"tax_code":"txcd_1","performance_location":null},"package_dimensions":null,"shippable":null}`
+	seat := `{"id":"prod_seat","active":true,"name":"Seats","metadata":{},"unit_label":"seat"}`
+	calls := `{"id":"prod_calls","active":true,"name":"API calls"}`
+	business := `{"id":"prod_business","active":true,"name":"Business"}`
+	f.details["/v1/prices/price_pro_m"] = `{"active":true,"livemode":false,"billing_scheme":"per_unit","currency":"usd","unit_amount_decimal":"2900","unit_amount":2900,"nickname":"pro.monthly","lookup_key":"pro_monthly","tax_behavior":"exclusive","metadata":{"a":"b"},"custom_unit_amount":null,"transform_quantity":null,"currency_options":{"usd":{"unit_amount":2900}},"recurring":{"interval":"month","interval_count":1,"usage_type":"licensed","meter":null,"trial_period_days":null},"product":` + pro + `}`
+	f.details["/v1/prices/price_pro_y"] = `{"active":true,"billing_scheme":"per_unit","currency":"usd","unit_amount_decimal":"5000","recurring":{"interval":"month","interval_count":3,"usage_type":"licensed"},"product":` + pro + `}`
+	f.details["/v1/prices/price_seat"] = `{"active":true,"billing_scheme":"tiered","tiers_mode":"graduated","currency":"usd","unit_amount_decimal":null,"tiers":[{"up_to":5,"unit_amount":0,"unit_amount_decimal":"0","flat_amount":null,"flat_amount_decimal":null},{"up_to":null,"unit_amount_decimal":"850","flat_amount_decimal":"100"}],"recurring":{"interval":"month","interval_count":1,"usage_type":"licensed"},"product":` + seat + `}`
+	f.details["/v1/prices/price_calls"] = `{"active":true,"billing_scheme":"per_unit","currency":"usd","unit_amount_decimal":"0.2","transform_quantity":{"divide_by":10,"round":"up"},"recurring":{"interval":"month","interval_count":1,"usage_type":"metered","meter":"mtr_calls"},"product":` + calls + `}`
+	f.details["/v1/prices/price_business_m"] = `{"active":true,"billing_scheme":"per_unit","currency":"jpy","unit_amount_decimal":"9900","recurring":{"interval":"month","interval_count":1,"usage_type":"licensed"},"product":` + business + `}`
+	f.details["/v1/billing/meters/mtr_calls"] = `{"id":"mtr_calls","event_name":"api_calls","default_aggregation":{"formula":"sum"},"customer_mapping":{"event_payload_key":"stripe_customer_id"},"value_settings":{"event_payload_key":"value"}}`
+	f.live = new_fake_stripe()
+	f.live.is_live = true
+	return f.live
+}
+
+fn test_going_live(t *testing.T) void {
+	with_billing(t, x => {
+		live := x.show_prices()
+		admin := admin_token_of(t, x.app)
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		_ = x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		at := "/api/v1/admin/billing/live"
+		keys := `{"secret_key":"sk_live_fake","webhook_secret":"whsec_live"}`
+
+		_ = call(t, x.app, ada_token, "POST", at, keys, 403)
+		_ = call(t, x.app, ada_token, "POST", at + "/preview", "", 403)
+		preview := call(t, x.app, admin, "POST", at + "/preview", "", 200).obj
+		texts := []str{}
+		for _, p := range preview["prices"].arr {
+			texts = append(texts, p.obj["product"].s + ": " + p.obj["text"].s + " (" + itoa(len(p.obj["options"].arr)) + ")")
+		}
+		want := "Pro: 29 USD, per month (1) | Seats: graduated USD: 0 each up to 5, then 8.50 each plus 1, per month (2) | API calls: 0.002 USD for every 10, per month (1) | Pro: 50 USD, per 3 months (1) | Business: 9900 JPY, per month (1)"
+		expect(t, strings.join(texts, " | ") == want, "wrong preview: " + strings.join(texts, " | "))
+		expect(t, len(preview["problems"].arr) == 0 && len(preview["skipped"].arr) == 1 && preview["skipped"].arr[0].s == "pro.old", "wrong lists in the preview")
+
+		for _, bad := range []str{
+			`{"secret_key":"sk_test_other","webhook_secret":"whsec_live"}`,
+			`{"secret_key":"sk_live_fake","webhook_secret":""}`,
+			`{"secret_key":"sk_live_fake","webhook_secret":"whsec_test"}`,
+		} {
+			_ = call(t, x.app, admin, "POST", at, bad, 422)
+		}
+		_ = call(t, x.app, admin, "POST", at, `{"secret_key":"sk_live_wrong","webhook_secret":"whsec_live"}`, 400)
+		expect(t, live.count_calls("") == 0, "live mode should not be touched yet")
+
+		// What fails halfway leaves nothing for sale, and billing in test mode.
+		live.fail("/v1/billing/meters", 400, 1, false)
+		_ = call(t, x.app, admin, "POST", at, keys, 400)
+		expect(t, len(live.prices) == 2, "expected two prices before the problem, got " + itoa(len(live.prices)))
+		for id, p := range live.prices {
+			expect(t, !p.active, id + " should be archived")
+		}
+		expect(t, live.count_calls("POST /v1/products/") == 3, "expected three archived products")
+		still := x.app.get_settings().billing
+		expect(t, still.secret_key == "sk_test_fake" && still.plans[1].options[0].items[0].price == "price_pro_m", "billing should stay in test mode")
+
+		// Something that cannot be copied stops it before anything is made.
+		calls := live.count_calls("")
+		good := x.stripe.details["/v1/prices/price_pro_m"] or ""
+		for change, reason := range map[str]str{
+			`"currency_options":{"eur":{},`: "several currencies",
+			`"custom_unit_amount":{"minimum":1},"x":{`: "choose the amount",
+		} {
+			x.stripe.details["/v1/prices/price_pro_m"] = strings.replace(strings.replace(good, `"custom_unit_amount":null,`, ""), `"currency_options":{`, change)
+			res := call(t, x.app, admin, "POST", at, keys, 409)
+			expect(t, strings.contains(res.obj["error"].obj["message"].s, reason), "expected the reason: " + reason)
+		}
+		x.stripe.details["/v1/prices/price_pro_m"] = strings.replace(good, `{"active":true`, `{"active":false`)
+		_ = call(t, x.app, admin, "POST", at, keys, 409)
+		x.stripe.details["/v1/prices/price_pro_m"] = good
+		expect(t, live.count_calls("") == calls, "nothing should be made if something cannot be copied")
+
+		done := call(t, x.app, admin, "POST", at, keys, 200)
+		expect(t, done.obj["prices"].num == 5.0, "expected five prices")
+		b := x.app.get_settings().billing
+		expect(t, b.secret_key == "sk_live_fake" && b.webhook_secret == "whsec_live" && b.is_live(), "expected the live keys")
+		expect(t, len(b.plans) == 3 && len(b.plans[1].options) == 2 && len(b.payers) == 2 && b.plans[1].trial_days == 14 && (b.plans[1].limits["projects"] or 0) == 3, "only the legacy option should be gone")
+		monthly := b.plans[1].options[0].items
+		flat := live.prices[monthly[0].price] or FakePrice{}
+		seats := live.prices[monthly[1].price] or FakePrice{}
+		metered := live.prices[monthly[2].price] or FakePrice{}
+		quarterly := live.prices[b.plans[1].options[1].items[0].price] or FakePrice{}
+		expect(t, flat.active && flat.form.get("unit_amount_decimal") == "2900" && flat.form.get("tax_behavior") == "exclusive" && flat.form.get("lookup_key") == "pro_monthly" && flat.form.get("metadata[a]") == "b", "wrong flat price")
+		expect(t, seats.form.get("tiers_mode") == "graduated" && seats.form.get("tiers[0][up_to]") == "5" && seats.form.get("tiers[0][unit_amount_decimal]") == "0" && seats.form.get("tiers[1][up_to]") == "inf" && seats.form.get("tiers[1][unit_amount_decimal]") == "850" && seats.form.get("tiers[1][flat_amount_decimal]") == "100", "wrong tiers")
+		expect(t, metered.form.get("unit_amount_decimal") == "0.2" && metered.form.get("transform_quantity[divide_by]") == "10" && strings.contains(live.meters["api_calls"] or "", metered.meter) && metered.meter != "mtr_calls", "wrong metered price")
+		expect(t, quarterly.form.get("recurring[interval_count]") == "3" && quarterly.product == flat.product, "expected another price of the same product")
+		expect(t, b.plans[2].options[0].items[1].price == monthly[1].price, "a shared price should stay shared")
+		product := live.form("/v1/products/" + flat.product)
+		expect(t, product.get("name") == "Pro" && product.get("description") == "All of it" && product.get("images[0]") == "https://app.test/a.png" && product.get("marketing_features[0][name]") == "Export" && product.get("tax_code") == "txcd_1" && product.get("metadata[team]") == "core", "wrong product")
+
+		// Nobody takes a plan along that was paid for with test cards.
+		expect(t, x.status(t, ada_token, "orgs/" + org)["plan"].s == "free", "a test subscription should not count")
+		_ = x.checkout(t, ada_token, "orgs/" + org, `"plan":"pro"`, 200)
+		expect(t, live.form("/v1/checkout/sessions").get("line_items[0][price]") == monthly[0].price, "expected the live price")
+		x.event(t, "customer.subscription.updated", x.customer(t, "orgs", org), 400)
+		_ = call(t, x.app, admin, "POST", at + "/preview", "", 409)
+		_ = call(t, x.app, admin, "POST", at, keys, 409)
+	})
+}
+
+fn test_billing_in_rules(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		_ = x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		me := AuthContext{collection: "users", record_id: ada, record: map[str]json.Value{"id": json.string_val(ada)}}
+		col := x.app.schemas.get("orgs")
+		for expr, want := range map[str]bool{
+			"_billing.plan = 'pro'": true,
+			"_billing.plan = 'free'": false,
+			"_billing.active": true,
+			"!(_billing.active)": false,
+			"_billing.option = 'monthly' && _billing.status = 'active'": true,
+			"_billing.seats >= _billing.used.seats": true,
+			"_billing.seats > _billing.used.seats": false,
+			"_billing.features ?= 'export'": true,
+			"'export' in _billing.features": true,
+			"_billing.features != 'export'": false,
+			"_billing.features ?= 'sso'": false,
+			"_billing.features ?= 'typo'": false,
+			"_billing.limits.projects = 3": true,
+			"_billing.limits.typo = 0": true,
+			"_billing.used.typo <= _billing.limits.projects": false,
+			"_billing.used.typo > 0": false,
+			"_billing.limits.api_calls > 1000000": true,
+			"_billing.used.api_calls = 0": true,
+			"_billing.period_end > @now": true,
+			"_billing.trial_end = null": true,
+			"owner._billing.plan = 'free'": true,
+			"members_via_org.org._billing.plan ?= 'pro'": true,
+			"members_via_org.org._billing.features ?= 'export'": true,
+			"@billing.plans ?= 'pro'": true,
+			"@billing.plans ?= 'free'": true,
+			"@billing.plans ?= 'business'": false,
+			"@billing.features ?= 'export' && _billing.used.projects < _billing.limits.projects": true,
+			"'sso' in @billing.features || _billing.used.projects > 5": false,
+		} {
+			got := false
+			x.app.db.read(tx => {
+				got = try record_matches(tx, x.app.schemas, col, org, expr, "", me)
+				return nil
+			}) catch err {
+				t.error(expr + ": " + err.error())
+				continue
+			}
+			expect(t, got == want, "wrong answer for " + expr)
+		}
+		for _, bad := range []str{"_billing.nothing = 1", "_billing.features = _billing.features", "@billing.nothing ?= 'x'", "_billing.features > 'a'", "_billing.limits = 1"} {
+			err := x.app.db.read(tx => {
+				_ = try record_matches(tx, x.app.schemas, col, org, bad, "", me)
+				return nil
+			})
+			expect(t, err != nil, "should be refused: " + bad)
+		}
+		// Clients cannot find out who pays.
+		_ = call(t, x.app, ada_token, "GET", "/api/v1/c/orgs?filter=" + url.query_escape("_billing.plan = 'pro'"), "", 400)
+		_ = call(t, x.app, ada_token, "GET", "/api/v1/c/orgs?filter=" + url.query_escape("_billing.features ?= 'export'"), "", 400)
+	})
+}
+
+fn test_renaming_payers(t *testing.T) void {
+	with_billing(t, x => {
+		ada, ada_token := x.user(t, "ada")
+		org := x.org(t, ada)
+		_ = x.subscribe(t, ada_token, "orgs", org, `"plan":"pro"`, pro_items(1))
+		x.app.delete_collection("projects") catch err {
+			expect(t, as_api_error(err).code == "collection_in_use", err.error())
+		}
+		x.app.change_schema(false, st => st.rename_collection("orgs", "teams")) catch err {
+			fail_now(t, err.error() + describe_fields(err))
+			return
+		}
+		expect(t, x.status(t, ada_token, "teams/" + org)["plan"].s == "pro", "the plan should move with the collection")
+	})
+}
+
+fn test_stripe_edge_cases(t *testing.T) void {
+	with_billing(t, x => {
+		admin := admin_token_of(t, x.app)
+		ada, ada_token := x.user(t, "ada")
+		bob, bob_token := x.user(t, "bob")
+		org := x.org(t, ada)
+		me := "users/" + bob
+
+		// 1. Wrong-livemode webhook events are ignored (including customer.deleted).
+		_ = x.checkout(t, ada_token, "orgs/" + org, `"plan":"pro"`, 200)
+		org_cus := x.customer(t, "orgs", org)
+		live_ev := `{"id":"evt_live","type":"customer.deleted","livemode":true,"data":{"object":{"id":"` + org_cus + `"}}}`
+		x.signed_event(t, live_ev, "whsec_test", time.now().unix(), 200)
+		expect(t, x.customer(t, "orgs", org) == org_cus, "wrong-mode customer.deleted should be ignored")
+
+		// 2. Incomplete subscription blocks double checkout & deletion without burning trial_days.
+		_ = x.checkout(t, bob_token, me, `"plan":"pro","option":"yearly"`, 200)
+		bob_cus := x.customer(t, "users", bob)
+		inc := x.stripe.subscribe(bob_cus, "incomplete", []FakeItem{{price: "price_pro_y", quantity: 1}})
+		x.event(t, "customer.subscription.created", bob_cus, 200)
+		st := x.status(t, bob_token, me)
+		expect(t, st["plan"].s == "free" && !st["active"].b && st["status"].s == "incomplete", "incomplete should not grant plan")
+		_ = x.checkout(t, bob_token, me, `"plan":"pro"`, 409)
+		_ = call(t, x.app, admin, "DELETE", "/api/v1/c/users/" + bob, "", 409)
+		inc.status = "incomplete_expired"
+		x.event(t, "customer.subscription.deleted", bob_cus, 200)
+		_ = x.checkout(t, bob_token, me, `"plan":"pro","option":"yearly"`, 200)
+		expect(t, x.stripe.form("/v1/checkout/sessions").get("subscription_data[trial_period_days]") == "14", "expired incomplete should not burn trial")
+
+		// 3. Unmatched live subscription marks live without falsely reporting status="canceled".
+		inc.status = "active"
+		inc.items[0].price = "price_external"
+		x.event(t, "customer.subscription.updated", bob_cus, 200)
+		unmatched := x.status(t, bob_token, me)
+		expect(t, unmatched["plan"].s == "free" && unmatched["status"].s == "", "unmatched live sub should not report canceled")
+		_ = call(t, x.app, admin, "DELETE", "/api/v1/c/users/" + bob, "", 409)
+
+		// 4. Seat failure still persists subscription state and does not block changing plans.
+		org_sub := x.stripe.subscribe(org_cus, "active", pro_items(1))
+		_ = x.member(t, org, bob)
+		x.stripe.fail("/v1/subscription_items/", 500, 1, false)
+		x.event(t, "customer.subscription.created", org_cus, 200)
+		org_acc := x.app.load_billing_account("orgs", org) catch nil
+		expect(t, org_acc != nil && org_acc.plan == "pro" && org_acc.pending > 0 && org_acc.attempts == 1, "state should persist even when seat update fails")
+
+		// Changing plans skips pre-change seat adjustment so a 402/500 cannot wedge it.
+		x.stripe.fail("/v1/subscription_items/", 500, 1, false)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"plan":"pro","option":"yearly"}`, 200)
+		expect(t, x.status(t, ada_token, "orgs/" + org)["option"].s == "yearly", "change should succeed despite seat adjustment failure")
+
+		// Keeping current option when option is empty and plan matches.
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"plan":"pro","option":"monthly"}`, 200)
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"plan":"pro","option":""}`, 200)
+		expect(t, x.status(t, ada_token, "orgs/" + org)["option"].s == "monthly", "empty option on same plan should keep current option")
+
+		// Scheduled cancellation blocks switching plans until resumed.
+		org_sub.cancel_at = time.now().unix() + 86400
+		_ = call(t, x.app, ada_token, "POST", "/api/v1/billing/orgs/" + org + "/change", `{"plan":"pro","option":"yearly"}`, 409)
+
+		// Past-due subscription skips auto-seat adjustment when block_past_due is true.
+		_ = x.app.patch_settings(parse_obj(t, `{"billing":{"block_past_due":true}}`)) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		org_sub.cancel_at = 0
+		org_sub.status = "past_due"
+		org_sub.items[1].quantity = 1
+		calls_before := x.stripe.count_calls("POST /v1/subscription_items/")
+		x.event(t, "customer.subscription.updated", org_cus, 200)
+		expect(t, x.stripe.count_calls("POST /v1/subscription_items/") == calls_before, "blocked past_due should not update seats")
+
+		// 5. Subscription items past 10 are paginated.
+		extra := []FakeItem{}
+		for i := 0; i < 11; i++ {
+			extra = append(extra, FakeItem{price: "price_extra_" + itoa(i), quantity: 1})
+		}
+		extra = append(extra, FakeItem{price: "price_pro_y", quantity: 1})
+		carl, carl_token := x.user(t, "carl")
+		_ = x.checkout(t, carl_token, "users/" + carl, `"plan":"pro","option":"yearly"`, 200)
+		carl_cus := x.customer(t, "users", carl)
+		carl_sub := x.stripe.subscribe(carl_cus, "active", extra)
+		// Wrap the fake response so only 10 items are embedded in /v1/subscriptions.
+		bs := x.app.get_settings().billing
+		client := x.app.stripe(&bs)
+		paged_items := []str{}
+		for i := 0; i < 10; i++ {
+			it := carl_sub.items[i]
+			paged_items = append(paged_items, `{"id":"` + it.id + `","quantity":1,"price":{"id":"` + it.price + `"},"current_period_start":1700000000,"current_period_end":4100000000}`)
+		}
+		raw_sub := json.parse([]u8(`{"id":"` + carl_sub.id + `","status":"active","created":1700000000,"cancel_at_period_end":true,"cancel_at":0,"items":{"has_more":true,"data":[` + strings.join(paged_items, ",") + `]}}`)) catch json.null_val()
+		parsed := parse_stripe_subscription(raw_sub)
+		err := client.fill_subscription_items(&parsed, raw_sub)
+		expect(t, err == nil && len(parsed.items) == 12 && parsed.cancel_at == 4100000000, "expected paginated items, got " + itoa(len(parsed.items)))
+
+		// 6. check_billing_prices catches interval_count, currency, and meter issues.
+		x.stripe.details["/v1/prices/price_pro_m"] = `{"active":true,"currency":"usd","recurring":{"interval":"month","interval_count":1,"usage_type":"licensed"}}`
+		x.stripe.details["/v1/prices/price_seat"] = `{"active":true,"currency":"eur","recurring":{"interval":"month","interval_count":3,"usage_type":"licensed"}}`
+		x.stripe.details["/v1/prices/price_calls"] = `{"active":true,"currency":"usd","recurring":{"interval":"month","interval_count":1,"usage_type":"metered","meter":"mtr_bad"}}`
+		x.stripe.details["/v1/billing/meters/mtr_bad"] = `{"id":"mtr_bad","event_name":"other_meter","default_aggregation":{"formula":"last"},"customer_mapping":{"event_payload_key":"stripe_customer_id"},"value_settings":{"event_payload_key":"value"}}`
+		problems := x.app.check_billing_prices() catch err {
+			fail_now(t, err.error())
+			return
+		}
+		joined := strings.join(problems, " | ")
+		expect(t, strings.contains(joined, "different intervals") && strings.contains(joined, "different currencies") && strings.contains(joined, "not in the settings") && strings.contains(joined, "does not add up"), "missing price problems: " + joined)
+
+		// 7. go_live rejects a test meter with non-sum aggregation and flags unnamed products clearly.
+		_ = x.show_prices()
+		x.stripe.details["/v1/billing/meters/mtr_calls"] = `{"id":"mtr_calls","event_name":"api_calls","default_aggregation":{"formula":"last"},"customer_mapping":{"event_payload_key":"stripe_customer_id"},"value_settings":{"event_payload_key":"value"}}`
+		preview := x.app.preview_live() catch err {
+			fail_now(t, err.error())
+			return
+		}
+		expect(t, len(preview.problems) == 1 && strings.contains(preview.problems[0], "does not add up"), "expected meter problem in preview: " + strings.join(preview.problems, "; "))
+
+		// 8. Retry-After > 5 skips inline retry.
+		x.stripe.mu.lock()
+		x.stripe.retry_after = "10"
+		x.stripe.mu.unlock()
+		x.stripe.fail("/v1/prices/price_pro_y", 429, 1, false)
+		before_429 := x.stripe.count_calls("GET /v1/prices/price_pro_y")
+		_, err429 := client.get("/v1/prices/price_pro_y")
+		expect(t, err429 != nil && x.stripe.count_calls("GET /v1/prices/price_pro_y") == before_429 + 1, "Retry-After > 5 should not retry inline")
+
+		// 9. open_billing_portal cleans up deleted customers instead of returning 502.
+		x.stripe.mu.lock()
+		kept_customers := []str{}
+		for _, c := range x.stripe.customers {
+			if c != carl_cus {
+				kept_customers = append(kept_customers, c)
+			}
+		}
+		x.stripe.customers = kept_customers
+		x.stripe.mu.unlock()
+		_ = call(t, x.app, carl_token, "POST", "/api/v1/billing/users/" + carl + "/portal", `{"return_url":"/billing"}`, 409)
+		rem := x.app.load_billing_account("users", carl) catch nil
+		expect(t, rem == nil, "deleted customer should be forgotten on portal request")
+	})
+}

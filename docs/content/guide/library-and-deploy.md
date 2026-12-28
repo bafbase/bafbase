@@ -1,6 +1,6 @@
 +++
 title = "Library Mode & Production Deploy"
-weight = 5
+weight = 6
 summary = "Extend BafBase in Baf with custom hooks, routes, and cron jobs, and deploy with Auto-TLS and systemd."
 +++
 

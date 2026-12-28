@@ -1,0 +1,461 @@
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
+)
+
+type CheckoutPayload struct {
+	pub plan        str
+	pub option      str
+	pub seats       i64
+	pub success_url str
+	pub cancel_url  str
+}
+
+type PortalPayload struct {
+	pub return_url str
+}
+
+type UsagePayload struct {
+	pub meter    str
+	pub quantity i64
+	pub key      str
+}
+
+type UsageResponse struct {
+	pub counted bool
+}
+
+type PageResponse struct {
+	pub url str
+}
+
+type PublicBillingOption struct {
+	pub key     str
+	pub seats   bool
+	pub metered bool
+}
+
+type PublicBillingPlan struct {
+	pub key        str
+	pub name       str
+	pub features   []str
+	pub limits     map[str]i64
+	pub trial_days i64
+	pub options    []PublicBillingOption
+}
+
+type PublicBilling struct {
+	pub default_plan str
+	pub plans        []PublicBillingPlan
+}
+
+type BillingAccountInfo struct {
+	pub collection      str
+	pub record_id       str
+	pub customer_id     str
+	pub subscription_id str
+	pub plan            str
+	pub option          str
+	pub status          str
+	pub seats           i64
+	pub period_end      str
+	pub cancel_at       str
+	pub pending         bool
+}
+
+type FailedUsage struct {
+	pub id          str
+	pub customer_id str
+	pub meter       str
+	pub quantity    i64
+	pub error       str
+	pub used_at     str
+}
+
+type BillingOverview struct {
+	pub livemode     bool
+	pub accounts     []BillingAccountInfo
+	pub failed_usage []FailedUsage
+}
+
+type BillingCheck struct {
+	pub problems []str
+}
+
+// What a page with prices needs. Amounts are only in Stripe.
+fn (a *App) public_billing() (PublicBilling, error) {
+	b := try a.need_billing()
+	out := PublicBilling{default_plan: b.default_plan, plans: []PublicBillingPlan{}}
+	for _, p := range b.plans {
+		item := PublicBillingPlan{key: p.key, name: p.name, features: p.features, limits: p.limits, trial_days: p.trial_days, options: []PublicBillingOption{}}
+		if item.features == nil {
+			item.features = []str{}
+		}
+		if item.limits == nil {
+			item.limits = map[str]i64{}
+		}
+		for _, o := range p.options {
+			if !o.legacy {
+				item.options = append(item.options, PublicBillingOption{key: o.key, seats: len(o.items_of("seats")) > 0, metered: len(o.items_of("metered")) > 0})
+			}
+		}
+		out.plans = append(out.plans, item)
+	}
+	return out, nil
+}
+
+fn (a *App) billing_overview() (BillingOverview, error) {
+	b := try a.need_billing()
+	out := BillingOverview{livemode: b.is_live(), accounts: []BillingAccountInfo{}, failed_usage: []FailedUsage{}}
+	err := a.db.read(tx => {
+		try for row := range tx.query("SELECT * FROM _billing_accounts WHERE livemode = $1 ORDER BY live DESC, created_at DESC LIMIT 200", b.is_live()) {
+			acc := try read_billing_account(row)
+			out.accounts = append(out.accounts, BillingAccountInfo{
+				collection: acc.collection,
+				record_id: acc.record_id,
+				customer_id: acc.customer_id,
+				subscription_id: acc.subscription_id,
+				plan: acc.plan,
+				option: acc.option,
+				status: acc.status,
+				seats: acc.seats,
+				period_end: acc.period_end,
+				cancel_at: acc.cancel_at,
+				pending: acc.pending > 0,
+			})
+		}
+		try for row := range tx.query("SELECT id, customer_id, meter, quantity, error, used_at FROM _billing_batches WHERE livemode = $1 AND status = 'failed' ORDER BY created_at DESC LIMIT 100", b.is_live()) {
+			used_at := try row.get<time.Time>("used_at")
+			out.failed_usage = append(out.failed_usage, FailedUsage{
+				id: try row.get<str>("id"),
+				customer_id: try row.get<str>("customer_id"),
+				meter: try row.get<str>("meter"),
+				quantity: try row.get<i64>("quantity"),
+				error: try row.get<str>("error"),
+				used_at: time.format_rfc3339(used_at),
+			})
+		}
+		return nil
+	})
+	return out, translate_db_error(err)
+}
+
+// Compares the prices in the settings with those in Stripe, and returns what does not fit.
+pub fn (a *App) check_billing_prices() ([]str, error) {
+	b := try a.need_billing()
+	client := a.stripe(b)
+	problems := []str{}
+	meters := map[str]json.Value{}
+	for _, p := range b.plans {
+		for _, o := range p.options {
+			at := p.key + "." + o.key + ": "
+			interval := ""
+			interval_count := i64(0)
+			currency := ""
+			for _, it := range o.items {
+				price, err := client.get("/v1/prices/" + url.path_escape(it.price))
+				if err != nil {
+					se := as_stripe_error(err)
+					if se == nil || se.status != 404 {
+						// An admin asks, who can do something about it.
+						return nil, bad_request("stripe_error", err.error())
+					}
+					problems = append(problems, at + "there is no price " + it.price)
+					continue
+				}
+				if active := json_at(price, "active"); !o.legacy && (active.kind != .bool || !active.b) {
+					problems = append(problems, at + it.price + " is not active")
+				}
+				recurring := json_at(price, "recurring")
+				if recurring.kind != .object {
+					problems = append(problems, at + it.price + " is not recurring")
+					continue
+				}
+				if (json_str(recurring, "usage_type") == "metered") != (it.kind == "metered") {
+					problems = append(problems, at + it.price + " is " + json_str(recurring, "usage_type") + " in Stripe, which does not fit '" + it.kind + "'")
+				}
+				item_interval := json_str(recurring, "interval")
+				item_count := json_int(recurring, "interval_count")
+				if item_count == 0 {
+					item_count = 1
+				}
+				item_currency := json_str(price, "currency")
+				if interval != "" && (interval != item_interval || interval_count != item_count) {
+					problems = append(problems, at + "the prices have different intervals (" + strconv.itoa(interval_count) + " " + interval + " vs " + strconv.itoa(item_count) + " " + item_interval + ")")
+				} else {
+					interval = item_interval
+					interval_count = item_count
+				}
+				if currency != "" && item_currency != "" && currency != item_currency {
+					problems = append(problems, at + "the prices have different currencies (" + currency + " vs " + item_currency + ")")
+				} else if item_currency != "" {
+					currency = item_currency
+				}
+				if it.kind == "metered" {
+					meter_id := json_str(recurring, "meter")
+					if meter_id == "" {
+						problems = append(problems, at + it.price + " has no meter")
+						continue
+					}
+					meter, cached := meters[meter_id]
+					if !cached {
+						fetched, merr := client.get("/v1/billing/meters/" + url.path_escape(meter_id))
+						if merr != nil {
+							se := as_stripe_error(merr)
+							if se == nil || se.status != 404 {
+								return nil, bad_request("stripe_error", merr.error())
+							}
+							problems = append(problems, at + it.price + " refers to missing meter " + meter_id)
+							continue
+						}
+						meter = fetched
+						meters[meter_id] = meter
+					}
+					event_name := json_str(meter, "event_name")
+					if !is_in_list(event_name, b.meters) {
+						problems = append(problems, at + it.price + " uses meter '" + event_name + "', which is not in the settings")
+					}
+					if problem := check_stripe_meter(meter, event_name); problem != "" {
+						problems = append(problems, at + it.price + ": " + problem)
+					}
+				}
+			}
+		}
+	}
+	return problems, nil
+}
+
+// Answers with an error, or returns the caller.
+fn (a *App) billing_caller(w http.ResponseWriter, r *http.ServerRequest) (AuthContext, bool) {
+	if !a.check_rate_limit(w, r, a.api_limiter, "api") {
+		return AuthContext{}, false
+	}
+	auth := a.auth_from_request(r) catch err {
+		write_error(w, err)
+		return AuthContext{}, false
+	}
+	return auth, true
+}
+
+// Like billing_caller, but the caller has to be able to manage the billing of the payer in the path.
+fn (a *App) billing_manager(w http.ResponseWriter, r *http.ServerRequest) (AuthContext, bool) {
+	auth, ok := a.billing_caller(w, r)
+	if !ok {
+		return auth, false
+	}
+	a.need_billing_manager(r.path_value("col"), r.path_value("id"), auth) catch err {
+		write_error(w, err)
+		return auth, false
+	}
+	return auth, true
+}
+
+fn (a *App) write_billing_status(w http.ResponseWriter, r *http.ServerRequest, can_manage bool) void {
+	status := a.billing_status(r.path_value("col"), r.path_value("id")) catch err {
+		write_error(w, err)
+		return
+	}
+	status.can_manage = can_manage
+	write_value(w, http.status_ok, &status)
+}
+
+fn (a *App) register_billing_routes() error {
+	try a.mux.get("/api/v1/billing/plans", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if !a.check_rate_limit(w, r, a.api_limiter, "api") {
+			return
+		}
+		plans := a.public_billing() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &plans)
+	})
+
+	// Not rate limited, since Stripe sends many at once from a few addresses.
+	try a.mux.post("/api/v1/billing/webhook", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		body := read_body_limited(r.body, 2 * 1024 * 1024) catch err {
+			write_error(w, err)
+			return
+		}
+		a.receive_stripe_event(r.header.get("Stripe-Signature"), body) catch err {
+			write_error(w, err)
+			return
+		}
+		write_json(w, http.status_ok, []u8("{\"received\":true}"))
+	})
+
+	try a.mux.get("/api/v1/billing/{col}/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth, ok := a.billing_caller(w, r)
+		if !ok {
+			return
+		}
+		can_manage, can_view, err := a.billing_access(r.path_value("col"), r.path_value("id"), auth)
+		if err == nil && !can_view {
+			err = not_found("record not found")
+		}
+		if err != nil {
+			write_error(w, err)
+			return
+		}
+		a.write_billing_status(w, r, can_manage)
+	})
+
+	// Reads the state from Stripe, for when a client comes back before the event does.
+	try a.mux.post("/api/v1/billing/{col}/{id}/sync", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.billing_manager(w, r); !ok {
+			return
+		}
+		a.sync_billing_account(r.path_value("col"), r.path_value("id")) catch err {
+			write_error(w, public_stripe_error(err))
+			return
+		}
+		a.write_billing_status(w, r, true)
+	})
+
+	try a.mux.post("/api/v1/billing/{col}/{id}/checkout", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth, ok := a.billing_manager(w, r)
+		if !ok {
+			return
+		}
+		var payload CheckoutPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		choice := BillingChoice{plan: payload.plan, option: payload.option, seats: payload.seats}
+		page := a.start_checkout(r.path_value("col"), r.path_value("id"), choice, payload.success_url, payload.cancel_url, auth) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &PageResponse{url: page})
+	})
+
+	try a.mux.post("/api/v1/billing/{col}/{id}/change", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.billing_manager(w, r); !ok {
+			return
+		}
+		var choice BillingChoice
+		read_json_into(r, &choice) catch err {
+			write_error(w, err)
+			return
+		}
+		a.change_subscription(r.path_value("col"), r.path_value("id"), choice) catch err {
+			write_error(w, err)
+			return
+		}
+		a.write_billing_status(w, r, true)
+	})
+
+	try a.mux.post("/api/v1/billing/{col}/{id}/portal", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.billing_manager(w, r); !ok {
+			return
+		}
+		var payload PortalPayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		page := a.open_billing_portal(r.path_value("col"), r.path_value("id"), payload.return_url) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &PageResponse{url: page})
+	})
+
+	// Only for servers, since users would not report what they have to pay for.
+	try a.mux.post("/api/v1/billing/{col}/{id}/usage", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		auth, ok := a.billing_caller(w, r)
+		if !ok {
+			return
+		}
+		if !auth.allows_scope(billing_segment, "usage") {
+			write_error(w, forbidden("recording usage needs an admin, or an API key with the scope '_billing' and the action 'usage'"))
+			return
+		}
+		var payload UsagePayload
+		read_json_into(r, &payload) catch err {
+			write_error(w, err)
+			return
+		}
+		counted := a.record_usage(r.path_value("col"), r.path_value("id"), payload.meter, payload.quantity, payload.key) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &UsageResponse{counted: counted})
+	})
+
+	try a.mux.get("/api/v1/admin/billing", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		overview := a.billing_overview() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &overview)
+	})
+	try a.mux.post("/api/v1/admin/billing/check", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		problems := a.check_billing_prices() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &BillingCheck{problems: problems})
+	})
+	try a.mux.post("/api/v1/admin/billing/prices", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var input NewBillingOption
+		read_json_into(r, &input) catch err {
+			write_error(w, err)
+			return
+		}
+		option := a.create_billing_option(input) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_created, &option)
+	})
+	try a.mux.post("/api/v1/admin/billing/live/preview", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		preview := a.preview_live() catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &preview)
+	})
+	try a.mux.post("/api/v1/admin/billing/live", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		var input GoLiveInput
+		read_json_into(r, &input) catch err {
+			write_error(w, err)
+			return
+		}
+		result := a.go_live(input) catch err {
+			write_error(w, err)
+			return
+		}
+		write_value(w, http.status_ok, &result)
+	})
+	try a.mux.post("/api/v1/admin/billing/sync", (w http.ResponseWriter, r *http.ServerRequest) void => {
+		if _, ok := a.require_admin(w, r); !ok {
+			return
+		}
+		a.resync_billing(true) catch err {
+			write_error(w, err)
+			return
+		}
+		write_json(w, http.status_accepted, []u8("{\"status\":\"started\"}"))
+	})
+	return nil
+}

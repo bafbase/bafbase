@@ -50,6 +50,7 @@ fn (a *App) change_schema(convert bool, f fn(*SchemaTx) error) error {
 	}
 	if st.refs_moved {
 		try a.webhooks.load(a.db)
+		try a.load_settings()
 	}
 	return nil
 }
@@ -652,7 +653,7 @@ fn (st *SchemaTx) move_references(old_name str, new_name str, now time.Time) err
 		st.cols[c.name] = c
 		try st.store_definition(c, now)
 	}
-	for _, table := range []str{"_sessions", "_action_tokens", "_oauth_links", "_oauth_states", "_passkeys", "_webhooks"} {
+	for _, table := range []str{"_sessions", "_action_tokens", "_oauth_links", "_oauth_states", "_passkeys", "_webhooks", "_billing_accounts", "_billing_usage"} {
 		_ = try st.tx.exec("UPDATE " + table + " SET collection = $1 WHERE collection = $2", new_name, old_name)
 	}
 	keys := map[str]str{}
@@ -674,6 +675,7 @@ fn (st *SchemaTx) move_references(old_name str, new_name str, now time.Time) err
 	for id, scopes_json := range keys {
 		_ = try st.tx.exec("UPDATE _api_keys SET scopes_json = $1 WHERE id = $2", scopes_json, id)
 	}
+	try rename_in_billing(st.tx, old_name, new_name, now)
 	st.refs_moved = true
 	return nil
 }
@@ -689,6 +691,9 @@ pub fn (st *SchemaTx) delete_collection(name str) error {
 				return conflict("collection_in_use", "field '" + f.name + "' of collection '" + c.name + "' refers to '" + name + "'; remove it first")
 			}
 		}
+	}
+	if b := st.app.schemas.billing_settings(); b != nil && b.uses_collection(name) {
+		return conflict("collection_in_use", "the billing settings refer to '" + name + "'; remove it there first")
 	}
 	if col.kind != .view {
 		for _, f := range col.fields {
@@ -808,6 +813,7 @@ pub fn (st *SchemaTx) save_collection(def Collection) error {
 fn (st *SchemaTx) check_rules(col *Collection) error {
 	store := new_schema_store()
 	store.replace_all(st.cols)
+	store.set_billing(st.app.schemas.billing_settings())
 	errs := map[str]str{}
 	for name, r := range rules_by_name(col.rules) {
 		if strings.trim_space(*r) == "" {

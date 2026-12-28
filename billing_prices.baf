@@ -1,0 +1,439 @@
+import (
+	"encoding/json"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// Makes prices in Stripe for a plan, with the products and meters that they need, so that nobody
+// has to copy ids from one dashboard to another.
+
+// NewBillingTier is a step of a volume or graduated price.
+pub type NewBillingTier struct {
+	// The last unit of this tier. 0 for the last tier, which has no end.
+	pub up_to  i64
+	// For each unit, and for the tier as a whole. One of them can be empty.
+	pub amount str
+	pub fixed  str
+}
+
+pub type NewBillingPrice struct {
+	// "flat", "seats" or "metered".
+	pub kind       str
+	// In whole units of the currency, such as "29" or "0.002".
+	pub amount     str
+	// Instead of an amount: "graduated" or "volume", and the tiers.
+	pub tiers_mode str
+	pub tiers      []NewBillingTier
+	// The meter of a metered price. It is made if Stripe has none with this name.
+	pub meter      str
+}
+
+// NewBillingOption is a way to pay that does not exist yet.
+pub type NewBillingOption struct {
+	pub plan     str
+	// Name of the plan, if it is new too.
+	pub name     str
+	pub option   str
+	pub currency str
+	// "day", "week", "month" or "year".
+	pub interval str
+	pub prices   []NewBillingPrice
+}
+
+// How many digits after the point Stripe takes as part of the amount.
+fn currency_decimals(currency str) (i64, str) {
+	if len(currency) != 3 || !is_valid_ident(currency) {
+		return 0, "must be a code such as usd"
+	}
+	switch currency {
+	case "bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "vnd", "vuv", "xaf", "xof", "xpf":
+		return 0, ""
+	case "bhd", "iqd", "jod", "kwd", "lyd", "omr", "tnd":
+		return 0, "has three decimals, which is not supported here; make the price in Stripe"
+	default:
+		// ISK and UGX have no decimals, but Stripe wants them as if they had.
+		return 2, ""
+	}
+}
+
+// Turns "29.5" into "2950", without floats. Returns what is wrong as the second value.
+fn to_minor_units(amount str, decimals i64, whole bool) (str, str) {
+	parts := strings.split(strings.trim_space(amount), ".")
+	fraction := ""
+	if len(parts) == 2 {
+		fraction = parts[1]
+	}
+	if len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && fraction == "") || len(parts[0]) > 12 {
+		return "", "must be a number such as 29 or 0.002"
+	}
+	for _, c := range []u8(parts[0] + fraction) {
+		if c < '0' || c > '9' {
+			return "", "must be a number such as 29 or 0.002"
+		}
+	}
+	for i64(len(fraction)) < decimals {
+		fraction += "0"
+	}
+	units := strings.trim_left(parts[0] + fraction[:decimals], "0")
+	if units == "" {
+		units = "0"
+	}
+	rest := strings.trim_right(fraction[decimals:], "0")
+	if rest == "" {
+		return units, ""
+	}
+	if whole {
+		return "", "has more decimals than the currency"
+	}
+	if len(rest) > 12 {
+		return "", "has too many decimals"
+	}
+	return units + "." + rest, ""
+}
+
+// The parameters for the amount of a price, or what is wrong with it.
+fn (p *NewBillingPrice) amount_form(form *url.Values, decimals i64) str {
+	if p.tiers_mode == "" {
+		if len(p.tiers) > 0 {
+			return "tiers need the mode graduated or volume"
+		}
+		units, problem := to_minor_units(p.amount, decimals, p.kind == "flat")
+		if problem != "" {
+			return "the amount " + problem
+		}
+		form.add("unit_amount_decimal", units)
+		return ""
+	}
+	if p.kind == "flat" {
+		return "only prices for seats and usage can have tiers"
+	}
+	if p.tiers_mode != "graduated" && p.tiers_mode != "volume" {
+		return "the mode of tiers is graduated or volume"
+	}
+	if p.amount != "" {
+		return "has either an amount or tiers"
+	}
+	if len(p.tiers) == 0 || len(p.tiers) > 100 {
+		return "needs 1 to 100 tiers"
+	}
+	form.add("billing_scheme", "tiered")
+	form.add("tiers_mode", p.tiers_mode)
+	last := i64(0)
+	for i, tier := range p.tiers {
+		at := "tiers[" + strconv.itoa(i) + "]"
+		if i == len(p.tiers) - 1 {
+			if tier.up_to != 0 {
+				return "the last tier has no end"
+			}
+			form.add(at + "[up_to]", "inf")
+		} else {
+			if tier.up_to <= last {
+				return "each tier has to end after the one before it"
+			}
+			last = tier.up_to
+			form.add(at + "[up_to]", strconv.itoa(tier.up_to))
+		}
+		if tier.amount == "" && tier.fixed == "" {
+			return "each tier needs an amount, which can be 0"
+		}
+		if tier.amount != "" {
+			units, problem := to_minor_units(tier.amount, decimals, false)
+			if problem != "" {
+				return "the amount of a tier " + problem
+			}
+			form.add(at + "[unit_amount_decimal]", units)
+		}
+		if tier.fixed != "" {
+			units, problem := to_minor_units(tier.fixed, decimals, true)
+			if problem != "" {
+				return "the fixed amount of a tier " + problem
+			}
+			form.add(at + "[flat_amount_decimal]", units)
+		}
+	}
+	return ""
+}
+
+// The settings with one more option. Those in use stay as they are, since others read them.
+fn (b *BillingSettings) with_option(input *NewBillingOption, items []BillingItem) BillingSettings {
+	next := *b
+	next.plans = []BillingPlan{}
+	option := BillingOption{key: input.option, items: items}
+	found := false
+	for _, p := range b.plans {
+		if p.key == input.plan {
+			found = true
+			p.options = append(append([]BillingOption{}, ...p.options), option)
+		}
+		next.plans = append(next.plans, p)
+	}
+	if !found {
+		next.plans = append(next.plans, BillingPlan{
+			key: input.plan,
+			name: input.name,
+			features: []str{},
+			limits: map[str]i64{},
+			options: []BillingOption{option},
+		})
+	}
+	next.meters = append([]str{}, ...b.meters)
+	for _, p := range input.prices {
+		if p.kind == "metered" && !is_in_list(p.meter, next.meters) {
+			next.meters = append(next.meters, p.meter)
+		}
+	}
+	return next
+}
+
+// Checks everything that Stripe is not needed for, and returns the amounts for each price.
+fn (a *App) check_new_option(b *BillingSettings, input *NewBillingOption) ([]url.Values, error) {
+	errs := map[str]str{}
+	if !is_valid_ident(input.plan) {
+		errs["plan"] = "needs a key with only a-z, 0-9, _"
+	} else if p := b.find_plan(input.plan); p == nil {
+		if strings.trim_space(input.name) == "" {
+			errs["name"] = "is required for a new plan"
+		}
+	} else if p.find_option(input.option) != nil {
+		errs["option"] = "exists already in this plan; prices cannot change, so choose another key and set \"legacy\" on the old one"
+	}
+	if !is_valid_ident(input.option) {
+		errs["option"] = "needs a key with only a-z, 0-9, _"
+	}
+	if !is_in_list(input.interval, []str{"day", "week", "month", "year"}) {
+		errs["interval"] = "must be day, week, month or year"
+	}
+	decimals, problem := currency_decimals(input.currency)
+	if problem != "" {
+		errs["currency"] = problem
+	}
+	if len(input.prices) == 0 || len(input.prices) > 20 {
+		errs["prices"] = "needs 1 to 20 prices"
+	}
+	forms := []url.Values{}
+	items := []BillingItem{}
+	meters := map[str]bool{}
+	for i := 0; i < len(input.prices); i++ {
+		p := &input.prices[i]
+		at := "prices." + strconv.itoa(i)
+		var form url.Values
+		if problem := p.amount_form(&form, decimals); problem != "" {
+			errs[at] = problem
+		}
+		if p.kind == "metered" {
+			if !is_valid_ident(p.meter) {
+				errs[at] = "the meter needs a name with only a-z, 0-9, _"
+			} else if meters[p.meter] {
+				errs[at] = "there is another price for this meter"
+			}
+			meters[p.meter] = true
+		} else if p.meter != "" {
+			errs[at] = "only metered prices have a meter"
+		}
+		forms = append(forms, form)
+		items = append(items, BillingItem{price: "new " + strconv.itoa(i), kind: p.kind})
+	}
+	if len(errs) > 0 {
+		return nil, validation_error("invalid prices", errs)
+	}
+	next := b.with_option(input, items)
+	try a.check_billing(&next)
+	return forms, nil
+}
+
+// Stripe's own words help an admin more than ours.
+fn admin_stripe_error(err error) error {
+	if se := as_stripe_error(err); se != nil {
+		return bad_request("stripe_error", se.error())
+	}
+	return err
+}
+
+fn check_stripe_meter(m json.Value, name str) str {
+	if json_str(json_at(m, "default_aggregation"), "formula") != "sum" ||
+		json_str(json_at(m, "customer_mapping"), "event_payload_key") != "stripe_customer_id" ||
+		json_str(json_at(m, "value_settings"), "event_payload_key") != "value" {
+		return "Stripe has a meter '" + name + "' that does not add up 'value' by 'stripe_customer_id'; choose another name"
+	}
+	return ""
+}
+
+// Returns the id of the active meter with this name, and makes one if there is none.
+fn (c *StripeClient) ensure_meter(name str) (str, error) {
+	after := ""
+	for {
+		path := "/v1/billing/meters?limit=100&status=active"
+		if after != "" {
+			path += "&starting_after=" + url.query_escape(after)
+		}
+		page := try c.get(path)
+		found := json_at(page, "data").arr
+		for _, m := range found {
+			after = json_str(m, "id")
+			if json_str(m, "event_name") != name {
+				continue
+			}
+			if problem := check_stripe_meter(m, name); problem != "" {
+				return "", conflict("other_meter", problem)
+			}
+			return after, nil
+		}
+		more := json_at(page, "has_more")
+		if len(found) == 0 || more.kind != .bool || !more.b {
+			break
+		}
+	}
+	var form url.Values
+	form.add("display_name", strings.replace(name, "_", " "))
+	form.add("event_name", name)
+	form.add("default_aggregation[formula]", "sum")
+	form.add("customer_mapping[type]", "by_id")
+	form.add("customer_mapping[event_payload_key]", "stripe_customer_id")
+	form.add("value_settings[event_payload_key]", "value")
+	made := try c.post("/v1/billing/meters", form, "")
+	return json_str(made, "id"), nil
+}
+
+// The product that a plan already has for this kind of price, or "". Monthly and yearly prices are
+// two prices of one product.
+fn (c *StripeClient) find_product(plan *BillingPlan, kind str, meter_id str) (str, error) {
+	if plan == nil {
+		return "", nil
+	}
+	for _, o := range plan.options {
+		for _, it := range o.items_of(kind) {
+			price, err := c.get("/v1/prices/" + url.path_escape(it.price))
+			if err != nil {
+				if se := as_stripe_error(err); se != nil && se.status == 404 {
+					continue
+				}
+				return "", err
+			}
+			if kind == "metered" && json_str(json_at(price, "recurring"), "meter") != meter_id {
+				continue
+			}
+			return json_ref(price, "product"), nil
+		}
+	}
+	return "", nil
+}
+
+type MadePrice struct {
+	id    str
+	// Whether it has a lookup key, which only one price can have.
+	keyed bool
+}
+
+// What to archive if a later step fails.
+type MadeInStripe struct {
+	prices   []MadePrice
+	products []str
+}
+
+// Makes the prices of a new option in Stripe, and adds the option to the plan.
+pub fn (a *App) create_billing_option(input NewBillingOption) (BillingOption, error) {
+	a.billing.config_mu.lock()
+	defer a.billing.config_mu.unlock()
+	b := a.schemas.billing_settings()
+	if b == nil || b.secret_key == "" {
+		return BillingOption{}, conflict("no_stripe_key", "save an API key of Stripe first")
+	}
+	before_json := str(try json.marshal(b))
+	input.currency = strings.to_lower(strings.trim_space(input.currency))
+	forms := try a.check_new_option(b, &input)
+	client := a.stripe(b)
+	made := MadeInStripe{}
+	items := []BillingItem{}
+	err := a.make_prices(client, b, &input, forms, &made, &items)
+	if err == nil {
+		err = a.add_billing_option(before_json, &input, items)
+	}
+	if err != nil {
+		client.archive(&made)
+		return BillingOption{}, admin_stripe_error(err)
+	}
+	return BillingOption{key: input.option, items: items}, nil
+}
+
+fn (a *App) make_prices(client *StripeClient, b *BillingSettings, input *NewBillingOption, forms []url.Values, made *MadeInStripe, items *[]BillingItem) error {
+	plan := b.find_plan(input.plan)
+	name := strings.trim_space(input.name)
+	if plan != nil {
+		name = plan.name
+		if name == "" {
+			name = plan.key
+		}
+	}
+	for i, p := range input.prices {
+		form := forms[i]
+		form.add("currency", input.currency)
+		form.add("recurring[interval]", input.interval)
+		form.add("nickname", input.plan + "." + input.option)
+		meter_id := ""
+		if p.kind == "metered" {
+			meter_id = try client.ensure_meter(p.meter)
+			form.add("recurring[usage_type]", "metered")
+			form.add("recurring[meter]", meter_id)
+		}
+		product := try client.find_product(plan, p.kind, meter_id)
+		if product != "" {
+			form.add("product", product)
+		} else {
+			// Payers see this on their invoices.
+			title := name
+			if p.kind == "metered" {
+				title += " – " + strings.replace(p.meter, "_", " ")
+			} else if p.kind == "seats" && len(input.prices) > 1 {
+				title += " – seats"
+			}
+			form.add("product_data[name]", title)
+		}
+		price := try client.post("/v1/prices", form, "")
+		id := json_str(price, "id")
+		if id == "" {
+			return internal_error("Stripe made a price without an id")
+		}
+		made.prices = append(made.prices, MadePrice{id: id})
+		if product == "" {
+			made.products = append(made.products, json_ref(price, "product"))
+		}
+		*items = append(*items, BillingItem{price: id, kind: p.kind})
+	}
+	return nil
+}
+
+fn (a *App) add_billing_option(before_json str, input *NewBillingOption, items []BillingItem) error {
+	// Someone may have changed the settings while Stripe was at work.
+	s := a.get_settings()
+	if str(try json.marshal(&s.billing)) != before_json {
+		return conflict("settings_changed", "the billing settings were changed in the meantime")
+	}
+	s.billing = s.billing.with_option(input, items)
+	_ = try a.update_settings(s)
+	return nil
+}
+
+// Takes back what was made. Stripe cannot delete prices, but nobody can buy archived ones.
+fn (c *StripeClient) archive(made *MadeInStripe) void {
+	for _, m := range made.prices {
+		var form url.Values
+		form.add("active", "false")
+		if m.keyed {
+			// Or else the next try could not use it.
+			form.add("lookup_key", "")
+		}
+		_ = c.post("/v1/prices/" + url.path_escape(m.id), form, "") catch err {
+			log_problem("cannot archive the unused price " + m.id, err)
+			continue
+		}
+	}
+	for _, id := range made.products {
+		var form url.Values
+		form.add("active", "false")
+		_ = c.post("/v1/products/" + url.path_escape(id), form, "") catch err {
+			log_problem("cannot archive the unused product " + id, err)
+			continue
+		}
+	}
+}

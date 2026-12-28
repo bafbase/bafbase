@@ -62,6 +62,7 @@ pub type App struct {
 	pub hooks           *HookRegistry
 	pub scheduler       *CronScheduler
 	pub webhooks        *WebhookDispatcher
+	billing             *BillingWorker
 	pub realtime        *RealtimeHub
 	pub storage         Storage
 	pub mailer          Mailer
@@ -213,12 +214,14 @@ pub fn open_with(opts Options) (*App, error) {
 		hooks: new_hook_registry(),
 		scheduler: new_cron_scheduler(),
 		webhooks: wh,
+		billing: new_billing_worker(),
 		realtime: new_realtime_hub(),
 		storage: store_backend,
 		settings: sstore,
 		log_writer: new_log_writer(logs_db),
 	}
 	app.apply_mailer_settings(sstore.get().mailer)
+	app.apply_billing_settings()
 	if has_adm, herr := app.has_admin(); herr == nil && !has_adm {
 		if opts.setup_token != "" {
 			app.setup_token = opts.setup_token
@@ -243,7 +246,9 @@ pub fn open_with(opts Options) (*App, error) {
 		return nil
 	})
 	app.schedule_backups()
+	app.schedule_billing()
 	try app.register_routes()
+	try app.register_billing_routes()
 	return app, nil
 }
 
@@ -251,6 +256,7 @@ pub fn open_with(opts Options) (*App, error) {
 pub fn (a *App) start_background(s task.Scope) void {
 	a.scheduler.start(s, time.seconds(1))
 	a.webhooks.start(s)
+	a.start_billing(s)
 	a.log_writer.start(s)
 	a.metrics.start(s)
 	s.spawn(() => a.run_checkpoints())
@@ -1267,7 +1273,7 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 
 	var old_rec Record
 	full_rec := existing_rec
-	if has_file_fields(col) || a.hooks.has_after(a.hooks.after_update, col.name) {
+	if has_file_fields(col) || a.hooks.has_after(a.hooks.after_update, col.name) || a.counts_as_seat(col.name) {
 		old_rec = existing_rec
 		full_rec = clone_record_map(existing_rec)
 	}
@@ -1365,6 +1371,7 @@ fn (a *App) delete_record_tx(tx *emsql.Tx, col_name str, id str, auth AuthContex
 		}
 	}
 	_ = try tx.exec("DELETE FROM " + col.name + " WHERE id = $1", id)
+	try a.check_deleted_payers(tx, col.name, id)
 	return before_ev, nil
 }
 

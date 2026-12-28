@@ -1,6 +1,6 @@
 +++
 title = "Benchmarks"
-weight = 6
+weight = 7
 summary = "3-way head-to-head throughput, latency, memory, and binary size comparison: BafBase vs PocketBase 0.40.6 vs TrailBase v0.38.0."
 +++
 

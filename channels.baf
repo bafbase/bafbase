@@ -49,7 +49,7 @@ fn check_channel_rules(rules []ChannelRule) error {
 			node, err := parse_filter(*expr)
 			if err != nil {
 				errs["channels"] = r.pattern + ": " + as_api_error(err).message
-			} else if uses_fields(node) {
+			} else if uses_fields(node) || node_uses(node, is_billing_ident) {
 				errs["channels"] = r.pattern + ": channel rules can only use @auth.*, @channel and @now"
 			}
 		}

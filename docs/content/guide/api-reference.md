@@ -97,6 +97,20 @@ curl 'http://127.0.0.1:8090/api/v1/c/orders/aggregate?select=count,sum(total),av
 | --- | --- | --- |
 | `WS` | `/api/v1/ws` | Bidirectional WebSocket (`auth`, `subscribe`, `unsubscribe`, `join`, `leave`, `broadcast`, `ping`) |
 
+## Billing
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/v1/billing/plans` | Plans with their features and limits |
+| `GET` | `/api/v1/billing/{col}/{id}` | Plan, limits and usage of a payer, for its members |
+| `POST` | `/api/v1/billing/{col}/{id}/checkout`, `.../portal` | Get the URL of a Stripe page to subscribe, or to manage cards, invoices and canceling |
+| `POST` | `/api/v1/billing/{col}/{id}/change` | Change the plan, option or seats |
+| `POST` | `/api/v1/billing/{col}/{id}/sync` | Read the subscription from Stripe now |
+| `POST` | `/api/v1/billing/{col}/{id}/usage` | Record metered usage; needs an admin, or an API key with `usage` on `_billing` |
+| `POST` | `/api/v1/billing/webhook` | For the events of Stripe |
+
+See [Billing with Stripe](../billing/).
+
 ## Admin Endpoints
 
 | Method | Path | Description |
@@ -109,12 +123,16 @@ curl 'http://127.0.0.1:8090/api/v1/c/orders/aggregate?select=count,sum(total),av
 | `GET` | `/api/v1/admin/collections/{name}/export` | Download all records (`format=json` or `csv`) |
 | `POST` | `/api/v1/admin/collections/{name}/import` | Create records from JSON or CSV, all or none (`format`, `mode=upsert` to update existing ids) |
 | `GET` | `/api/v1/admin/migrations` | Which migrations have run |
-| `GET` / `PATCH` | `/api/v1/admin/settings` | Read settings, or update those in the body: CORS, mailer, OAuth providers, channels, proxy, backups, retention |
+| `GET` / `PATCH` | `/api/v1/admin/settings` | Read settings, or update those in the body: CORS, mailer, OAuth providers, billing, channels, proxy, backups, retention |
 | `GET` / `POST` / `DELETE` | `/api/v1/admin/api-keys` | Manage scoped API keys |
 | `GET` / `POST` / `DELETE` | `/api/v1/admin/webhooks` | Manage HMAC-signed outbound webhooks |
 | `GET` | `/api/v1/admin/webhook-deliveries` | Log of webhook deliveries (`webhook`, `status`, `limit`) |
 | `POST` | `/api/v1/admin/webhook-deliveries/{id}/redeliver` | Send a delivery again |
 | `GET` / `DELETE` | `/api/v1/admin/sessions` | Inspect and revoke active user/admin sessions |
 | `GET` | `/api/v1/admin/logs` | Query structured request logs from `logs.emsql` |
+| `GET` | `/api/v1/admin/billing` | Accounts of payers, and usage that Stripe refused |
+| `POST` | `/api/v1/admin/billing/prices` | [Make prices in Stripe](../billing/#make-prices) and add them to a plan |
+| `POST` | `/api/v1/admin/billing/live/preview`, `/api/v1/admin/billing/live` | See what [going live](../billing/#go-live) makes, or do it |
+| `POST` | `/api/v1/admin/billing/check`, `.../sync` | Compare the prices of the plans with Stripe, or read all accounts again |
 | `GET` | `/api/v1/metrics` | Prometheus metrics; needs an admin, or an API key with `view` on `_metrics` |
 | `GET` / `POST` | `/api/v1/admin/backups` | List, create, download, or restore online `.zip` backups |

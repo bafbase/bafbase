@@ -8,7 +8,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"task"
 )
 
 fn file_exists(path str) bool {
@@ -276,18 +275,15 @@ fn main() error {
 				hosts = append(hosts, trimmed)
 			}
 		}
-		return task.scope(s => {
-			app.start_background(s)
-			fmt.printf("bafbase listening with Auto-TLS on :443 for %s (data: %s)\n", tls_hosts, dir)
-			if public_dir != "" {
-				fmt.printf("App UI:   https://%s/ (serving %s)\n", hosts[0], public_dir)
-			}
-			fmt.printf("Admin UI: https://%s/_/\n", hosts[0])
-			if app.setup_token != "" {
-				fmt.printf("\nFirst-run Admin Setup (one-time link):\n  https://%s/_/?setup_token=%s\n\n", hosts[0], app.setup_token)
-			}
-			return app.serve_auto_tls(hosts, tls_email, ":80", ":443")
-		})
+		fmt.printf("bafbase listening with Auto-TLS on :443 for %s (data: %s)\n", tls_hosts, dir)
+		if public_dir != "" {
+			fmt.printf("App UI:   https://%s/ (serving %s)\n", hosts[0], public_dir)
+		}
+		fmt.printf("Admin UI: https://%s/_/\n", hosts[0])
+		if app.setup_token != "" {
+			fmt.printf("\nFirst-run Admin Setup (one-time link):\n  https://%s/_/?setup_token=%s\n\n", hosts[0], app.setup_token)
+		}
+		return app.serve_auto_tls(hosts, tls_email, ":80", ":443")
 	}
 
 	fmt.printf("bafbase listening on http://%s (data: %s)\n", addr, dir)

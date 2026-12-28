@@ -345,6 +345,11 @@ pub fn (a *App) serve_graceful_handler(addr str, handler http.Handler) error {
 		return nil
 	})
 
+	a.flush_and_checkpoint()
+	return serve_err
+}
+
+fn (a *App) flush_and_checkpoint() void {
 	if a.log_writer != nil {
 		a.log_writer.flush()
 	}
@@ -354,7 +359,6 @@ pub fn (a *App) serve_graceful_handler(addr str, handler http.Handler) error {
 	if a.logs_db != nil {
 		_, _ = a.logs_db.checkpoint()
 	}
-	return serve_err
 }
 
 // --- Collection Management ---
@@ -511,6 +515,17 @@ pub fn (t *TxApp) delete_record(col_name str, id str, auth AuthContext) error {
 
 pub fn (t *TxApp) upsert_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
 	rec, ev, is_new, err := t.app.upsert_record_tx(t.tx, col_name, input, auth)
+	if err != nil {
+		return nil, false, translate_db_error(err)
+	}
+	if ev != nil {
+		t.pending_events = append(t.pending_events, ev)
+	}
+	return rec, is_new, nil
+}
+
+pub fn (t *TxApp) upsert_record_by(col_name str, match_cols []str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
+	rec, ev, is_new, err := t.app.upsert_record_by_tx(t.tx, col_name, match_cols, input, auth)
 	if err != nil {
 		return nil, false, translate_db_error(err)
 	}
@@ -1416,6 +1431,77 @@ fn (a *App) upsert_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 	}
 	if exists {
 		rec, ev, err := a.update_record_tx(tx, col_name, id, input, auth)
+		return rec, ev, false, err
+	}
+	rec, ev, err := a.create_record_tx(tx, col_name, input, auth)
+	return rec, ev, true, err
+}
+
+// Updates the record matching input's values for match_cols, or creates it if none matches.
+// Enforces the update rule when matched and the create rule when creating. Returns whether it is new.
+pub fn (a *App) upsert_record_by(col_name str, match_cols []str, input map[str]json.Value, auth AuthContext) (Record, bool, error) {
+	var out Record
+	var ev *RecordEvent
+	is_new := false
+	err := a.db.write(tx => {
+		rec, e, created, uerr := a.upsert_record_by_tx(tx, col_name, match_cols, input, auth)
+		if uerr != nil {
+			return uerr
+		}
+		out = rec
+		ev = e
+		is_new = created
+		return nil
+	})
+	if err != nil {
+		return nil, false, translate_db_error(err)
+	}
+	if ev != nil {
+		a.emit_after_event(ev)
+	}
+	return out, is_new, nil
+}
+
+fn (a *App) upsert_record_by_tx(tx *emsql.Tx, col_name str, match_cols []str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, bool, error) {
+	col := try a.get_collection(col_name)
+	if col.kind == .view {
+		return nil, nil, false, read_only_error(col)
+	}
+	if len(match_cols) == 0 {
+		return nil, nil, false, bad_request("invalid_upsert", "match_cols must not be empty")
+	}
+	conds := make([]str, 0, len(match_cols))
+	args := make([]any, 0, len(match_cols))
+	errs := map[str]str{}
+	for _, cname := range match_cols {
+		f := col.find_field(cname)
+		if !col.has_column(cname) || (f != nil && (f.kind == .password || (f.hidden && !auth.is_admin))) {
+			return nil, nil, false, bad_request("invalid_upsert", "cannot match on field '" + cname + "'")
+		}
+		v, ok := input[cname]
+		if !ok {
+			errs[cname] = "is required for upsert_record_by"
+			continue
+		}
+		val := coerce_arg_for_field(json_val_to_sql_arg(v), f, cname)
+		if val == nil {
+			conds = append(conds, cname + " IS NULL")
+		} else {
+			args = append(args, val)
+			conds = append(conds, cname + " = " + placeholder(len(args)))
+		}
+	}
+	if len(errs) > 0 {
+		return nil, nil, false, validation_error("missing match columns", errs)
+	}
+
+	existing_id := ""
+	q := "SELECT id FROM " + col.name + " WHERE " + strings.join(conds, " AND ") + " LIMIT 1"
+	try for row := range tx.query(q, ...args) {
+		existing_id = try row.get<str>("id")
+	}
+	if existing_id != "" {
+		rec, ev, err := a.update_record_tx(tx, col_name, existing_id, input, auth)
 		return rec, ev, false, err
 	}
 	rec, ev, err := a.create_record_tx(tx, col_name, input, auth)

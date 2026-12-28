@@ -2,11 +2,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net/acme/autocert"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 fn test_exported_auth_cookie_and_tls_helpers(t *testing.T) void {
@@ -514,4 +516,195 @@ fn test_serve_graceful_handler_error(t *testing.T) void {
 	})
 	err := app.serve_graceful_handler("not-a-valid-addr", custom)
 	expect(t, err != nil, "expected listen error for invalid address")
+}
+
+fn test_serve_graceful_autocert_validation_and_listen_errors(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	err := app.serve_graceful_autocert(AutocertOptions{})
+	expect(t, err != nil && !app.uses_tls, "nil manager must fail without setting uses_tls")
+
+	mgr, merr := autocert.new_manager(autocert.ManagerConfig{
+		accept_tos: true,
+		host_policy: autocert.host_whitelist("example.com"),
+	})
+	if merr != nil {
+		fail_now(t, merr.error())
+	}
+	err2 := app.serve_graceful_autocert(AutocertOptions{
+		manager: mgr,
+		http_addr: "not-a-valid-addr",
+		https_addr: "127.0.0.1:0",
+	})
+	expect(t, err2 != nil && !app.uses_tls, "invalid http_addr must fail without setting uses_tls")
+
+	err3 := app.serve_graceful_autocert(AutocertOptions{
+		manager: mgr,
+		http_addr: "127.0.0.1:0",
+		https_addr: "not-a-valid-addr",
+	})
+	expect(t, err3 != nil && !app.uses_tls, "invalid https_addr must fail without setting uses_tls")
+}
+
+fn test_upsert_record_by(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	_ = must_create(t, app, Collection{
+		name: "synced",
+		fields: []Field{
+			{name: "site", kind: .text},
+			{name: "source", kind: .text},
+			{name: "external_id", kind: .text},
+			{name: "title", kind: .text},
+			{name: "secret", kind: .text, hidden: true},
+		},
+		indexes: []IndexDef{
+			{name: "ext_uq", columns: []str{"site", "source", "external_id"}, unique: true},
+		},
+		rules: open_rules(),
+	})
+
+	keys := []str{"site", "source", "external_id"}
+	rec1, is_new1, err := app.upsert_record_by("synced", keys, map[str]json.Value{
+		"site": json.string_val("s1"),
+		"source": json.string_val("rss"),
+		"external_id": json.string_val("ep-1"),
+		"title": json.string_val("First Title"),
+	}, guest_auth())
+	if err != nil {
+		fail_now(t, err.error())
+	}
+	expect(t, is_new1 && get_str(rec1, "title") == "First Title", "first upsert creates")
+
+	rec2, is_new2, uerr := app.upsert_record_by("synced", keys, map[str]json.Value{
+		"site": json.string_val("s1"),
+		"source": json.string_val("rss"),
+		"external_id": json.string_val("ep-1"),
+		"title": json.string_val("Updated Title"),
+	}, guest_auth())
+	if uerr != nil {
+		fail_now(t, uerr.error())
+	}
+	expect(t, !is_new2 && get_str(rec2, "id") == get_str(rec1, "id") && get_str(rec2, "title") == "Updated Title", "second upsert updates in place")
+
+	// Null match value matches IS NULL
+	n1, n_new1, nerr1 := app.upsert_record_by("synced", []str{"site", "external_id"}, map[str]json.Value{
+		"site": json.string_val("s1"),
+		"external_id": json.null_val(),
+		"title": json.string_val("Null v1"),
+	}, guest_auth())
+	if nerr1 != nil {
+		fail_now(t, nerr1.error())
+	}
+	n2, n_new2, nerr2 := app.upsert_record_by("synced", []str{"site", "external_id"}, map[str]json.Value{
+		"site": json.string_val("s1"),
+		"external_id": json.null_val(),
+		"title": json.string_val("Null v2"),
+	}, guest_auth())
+	if nerr2 != nil {
+		fail_now(t, nerr2.error())
+	}
+	expect(t, n_new1 && !n_new2 && get_str(n1, "id") == get_str(n2, "id") && get_str(n2, "title") == "Null v2", "null match column upserts")
+
+	// Inside run_in_tx
+	tx_err := app.run_in_tx(tx => {
+		_, created, terr := tx.upsert_record_by("synced", keys, map[str]json.Value{
+			"site": json.string_val("s1"),
+			"source": json.string_val("rss"),
+			"external_id": json.string_val("ep-2"),
+			"title": json.string_val("In Tx"),
+		}, guest_auth())
+		if terr != nil {
+			return terr
+		}
+		expect(t, created, "tx upsert_record_by creates")
+		return nil
+	})
+	expect(t, tx_err == nil, "tx upsert_record_by error")
+
+	// Validation and hidden field checks
+	_, _, empty_err := app.upsert_record_by("synced", []str{}, map[str]json.Value{}, guest_auth())
+	expect(t, empty_err != nil && as_api_error(empty_err).status == 400, "empty match_cols returns 400")
+	_, _, miss_err := app.upsert_record_by("synced", keys, map[str]json.Value{"site": json.string_val("s1")}, guest_auth())
+	expect(t, miss_err != nil && as_api_error(miss_err).status == 422, "missing match col returns 422")
+	_, _, hidden_err := app.upsert_record_by("synced", []str{"secret"}, map[str]json.Value{"secret": json.string_val("x")}, guest_auth())
+	expect(t, hidden_err != nil && as_api_error(hidden_err).status == 400, "guest cannot match hidden col")
+	_, _, adm_hidden_err := app.upsert_record_by("synced", []str{"secret"}, map[str]json.Value{"secret": json.string_val("x")}, admin_auth())
+	expect(t, adm_hidden_err == nil, "admin can match hidden col")
+
+	// Rules enforced on create/update branches
+	_ = must_create(t, app, Collection{
+		name: "locked",
+		fields: []Field{{name: "slug", kind: .text}},
+		rules: Rules{create: rule(""), update: nil},
+	})
+	_, _, lr1 := app.upsert_record_by("locked", []str{"slug"}, map[str]json.Value{"slug": json.string_val("a")}, guest_auth())
+	expect(t, lr1 == nil, "create rule allowed")
+	_, _, lr2 := app.upsert_record_by("locked", []str{"slug"}, map[str]json.Value{"slug": json.string_val("a")}, guest_auth())
+	expect(t, lr2 != nil && as_api_error(lr2).status == 403, "update rule denied on existing match")
+}
+
+fn test_custom_action_tokens(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+
+	// Validation
+	_, bad_p := app.create_action_token("", "{}", time.minutes(5))
+	expect(t, bad_p != nil && as_api_error(bad_p).status == 400, "empty purpose rejected")
+	_, bad_ttl := app.create_action_token("invite", "{}", time.nanoseconds(0))
+	expect(t, bad_ttl != nil && as_api_error(bad_ttl).status == 400, "non-positive ttl rejected")
+
+	// Multiple tokens for the same purpose coexist
+	t1, err1 := app.create_action_token("invite", `{"email":"a@example.com"}`, time.minutes(10))
+	t2, err2 := app.create_action_token("invite", `{"email":"b@example.com"}`, time.minutes(10))
+	if err1 != nil || err2 != nil {
+		fail_now(t, "create_action_token failed")
+	}
+
+	// Peek does not consume
+	d1, perr1 := app.peek_action_token("invite", t1)
+	d2, perr2 := app.peek_action_token("invite", t2)
+	expect(t, perr1 == nil && d1 == `{"email":"a@example.com"}`, "peek t1")
+	expect(t, perr2 == nil && d2 == `{"email":"b@example.com"}`, "peek t2")
+
+	// Wrong purpose fails
+	_, wrong_p := app.peek_action_token("handoff", t1)
+	expect(t, wrong_p != nil && as_api_error(wrong_p).status == 400, "wrong purpose rejected")
+
+	// Consume returns data once, second use fails
+	got, cerr := app.consume_action_token("invite", t1)
+	expect(t, cerr == nil && got == `{"email":"a@example.com"}`, "consume t1")
+	_, reuse := app.consume_action_token("invite", t1)
+	expect(t, reuse != nil && as_api_error(reuse).status == 400, "reused token rejected")
+	// t2 is still valid
+	d2_after, _ := app.peek_action_token("invite", t2)
+	expect(t, d2_after == `{"email":"b@example.com"}`, "t2 unaffected by consuming t1")
+
+	// Expired token fails peek and is deleted on consume
+	t_exp, _ := app.create_action_token("invite", "old", time.milliseconds(1))
+	_ = app.db.write(tx => {
+		_ = try tx.exec("UPDATE _action_tokens SET expires_at = $1 WHERE token_hash = $2", time.now().add(time.seconds(-10)), sha256_hex(t_exp))
+		return nil
+	})
+	_, pe := app.peek_action_token("invite", t_exp)
+	expect(t, pe != nil && as_api_error(pe).code == "expired_token", "peek expired token")
+	_, ce := app.consume_action_token("invite", t_exp)
+	expect(t, ce != nil && as_api_error(ce).code == "expired_token", "consume expired token")
+	remaining := i64(0)
+	_ = app.db.read(tx => {
+		try for row := range tx.query("SELECT COUNT(*) AS n FROM _action_tokens WHERE token_hash = $1", sha256_hex(t_exp)) {
+			remaining = try row.get<i64>("n")
+		}
+		return nil
+	})
+	expect(t, remaining == 0, "expired token deleted on consume")
+
+	// Namespace isolation: custom token with purpose "reset_password" cannot reset an auth user password
+	_ = must_create(t, app, Collection{name: "users", kind: .auth, rules: open_rules()})
+	_ = must_insert(t, app, "users", `{"email":"u@example.com","password":"oldpassword1"}`)
+	fake_reset, _ := app.create_action_token("reset_password", "fake", time.minutes(10))
+	reset_err := app.confirm_password_reset("users", fake_reset, "newpassword1")
+	expect(t, reset_err != nil, "custom token must not satisfy auth reset_password flow")
 }

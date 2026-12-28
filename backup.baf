@@ -1,14 +1,19 @@
 import (
 	"archive/zip"
 	"errors"
+	"fmt"
 	"github.com/twharmon/emsql"
 	"io/fs"
+	"net"
 	"net/acme/autocert"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"task"
 	"time"
 )
 
@@ -297,6 +302,127 @@ pub fn (a *App) restore_backup(name str) error {
 	return nil
 }
 
+// Options for App.serve_graceful_autocert.
+// Only manager is required; handler defaults to app.handler(), http_addr to ":80", and https_addr to ":443".
+pub type AutocertOptions struct {
+	pub manager    *autocert.Manager
+	pub handler    http.Handler
+	pub http_addr  str
+	pub https_addr str
+}
+
+// Runs opts.manager, an HTTP-01 challenge/redirect server, an HTTPS server, and app background workers
+// with graceful SIGINT/SIGTERM shutdown: closes WebSockets, drains active HTTP handlers, shuts down
+// the ACME manager, flushes logs, and checkpoints DBs. Sets app.uses_tls = true once bound.
+pub fn (a *App) serve_graceful_autocert(opts AutocertOptions) error {
+	if opts.manager == nil {
+		return errors.new("autocert: nil Manager")
+	}
+	handler := opts.handler
+	if handler == nil {
+		handler = a.handler()
+	}
+	http_addr := opts.http_addr
+	if http_addr == "" {
+		http_addr = ":80"
+	}
+	https_addr := opts.https_addr
+	if https_addr == "" {
+		https_addr = ":443"
+	}
+
+	http_ln := try net.listen("tcp", http_addr)
+	https_ln := net.listen("tcp", https_addr) catch err {
+		_ = http_ln.close()
+		return err
+	}
+	notif := signal.notify([]i64{signal.sigint, signal.sigterm}) catch err {
+		_ = http_ln.close()
+		_ = https_ln.close()
+		return err
+	}
+	defer notif.stop()
+
+	http_srv := &http.Server{handler: opts.manager.http_handler(nil)}
+	https_srv := &http.Server{
+		handler: handler,
+		tls_config: opts.manager.tls_config(),
+		max_request_body_bytes: 32 * 1024 * 1024,
+	}
+
+	var err_mu sync.Mutex
+	var serve_err error
+	stopping := false
+	is_stopping := () bool => {
+		err_mu.lock()
+		v := stopping
+		err_mu.unlock()
+		return v
+	}
+	mark_stopping := () void => {
+		err_mu.lock()
+		stopping = true
+		err_mu.unlock()
+	}
+	record_err := (err error) void => {
+		err_mu.lock()
+		if !stopping && serve_err == nil {
+			serve_err = err
+		}
+		err_mu.unlock()
+	}
+
+	_ = task.scope(s => {
+		if err := opts.manager.start(s); err != nil {
+			_ = http_ln.close()
+			_ = https_ln.close()
+			record_err(err)
+			s.cancel()
+			return nil
+		}
+		defer opts.manager.shutdown()
+		defer http_srv.shutdown()
+		defer https_srv.shutdown()
+
+		a.uses_tls = true
+		a.start_background(s)
+
+		s.spawn(() error => {
+			sig := notif.wait() catch {
+				return nil
+			}
+			fmt.printf("\nreceived %s, shutting down gracefully...\n", signal.name(sig))
+			mark_stopping()
+			a.realtime.close_all()
+			_ = http_srv.shutdown()
+			_ = https_srv.shutdown()
+			opts.manager.shutdown()
+			s.cancel()
+			return nil
+		})
+		s.spawn(() error => {
+			err := http_srv.serve(http_ln)
+			if err != nil && !is_stopping() && !task.canceled() {
+				record_err(err)
+				mark_stopping()
+				_ = https_srv.shutdown()
+				s.cancel()
+			}
+			return nil
+		})
+		err := https_srv.serve_tls(https_ln)
+		if err != nil && !is_stopping() && !task.canceled() {
+			record_err(err)
+			mark_stopping()
+		}
+		s.cancel()
+		return nil
+	})
+
+	a.flush_and_checkpoint()
+	return serve_err
+}
+
 // Serves bafbase with automatic Let's Encrypt TLS certificates via std/net/acme/autocert.
 pub fn (a *App) serve_auto_tls(hosts []str, email str, http_addr str, https_addr str) error {
 	if len(hosts) == 0 {
@@ -319,12 +445,9 @@ pub fn (a *App) serve_auto_tls(hosts []str, email str, http_addr str, https_addr
 			return errors.new("host not allowed: " + host)
 		},
 	})
-	if http_addr == "" {
-		http_addr = ":80"
-	}
-	if https_addr == "" {
-		https_addr = ":443"
-	}
-	a.uses_tls = true
-	return autocert.serve_with_manager(mgr, a.handler(), http_addr, https_addr)
+	return a.serve_graceful_autocert(AutocertOptions{
+		manager: mgr,
+		http_addr: http_addr,
+		https_addr: https_addr,
+	})
 }

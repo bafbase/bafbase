@@ -84,7 +84,7 @@ fn (a *App) finish_sign_in(col *Collection, record_id str, how SignIn) (AuthResu
 			if duration <= 0 {
 				duration = default_mfa_duration_sec
 			}
-			mfa_id := try a.create_action_token("mfa", col.name, record_id, time.seconds(duration), how.method)
+			mfa_id := try a.replace_record_action_token("mfa", col.name, record_id, time.seconds(duration), how.method)
 			return AuthResult{}, &ApiError{status: 401, code: "mfa_required", message: "sign in with a second method too, and send this mfa_id with it", mfa_id: mfa_id}
 		}
 		if needs_mfa {
@@ -261,7 +261,7 @@ pub fn (a *App) request_email_change(auth AuthContext, col_name str, new_email s
 	if taken {
 		return validation_error("invalid email", map[str]str{"new_email": "is already in use"})
 	}
-	tok := try a.create_action_token("change_email", col.name, auth.record_id, time.minutes(30), to)
+	tok := try a.replace_record_action_token("change_email", col.name, auth.record_id, time.minutes(30), to)
 	s := a.get_settings()
 	link := strings.trim_suffix(s.app_url, "/") + "/confirm-email-change?collection=" + col.name + "&token=" + tok
 	return a.send_mail(MailMessage{

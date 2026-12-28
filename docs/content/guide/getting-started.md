@@ -96,4 +96,5 @@ bafbase serve
 | `--dev-ui <dir>` | *(embedded)* | Serve Admin UI files from disk instead of embedded bundle |
 | `--tls-hosts <h1,h2>` | *(none)* | Comma-separated hostnames for Let's Encrypt Auto-TLS (`:80`/`:443`) |
 | `--tls-email <email>` | *(none)* | Contact email for ACME registration |
+| `--full-sync` | `false` | Have every write on the disk before answering it, which is slower. See [Durability](../library-and-deploy/#durability) |
 | `--no-ratelimit` | `false` | Disable built-in rate limiting |

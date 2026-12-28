@@ -134,6 +134,7 @@ Serve flags:
   --dev-ui <dir>          Serve Admin UI from disk instead of embedded assets
   --tls-hosts <h1,h2>     Enable automatic Let's Encrypt TLS on :80/:443
   --tls-email <email>     Contact email for Let's Encrypt ACME
+  --full-sync             Have every write on the disk before answering it (slower)
   --no-ratelimit          Disable built-in rate limiting
 `)
 }
@@ -166,6 +167,7 @@ fn main() error {
 	tls_hosts := ""
 	tls_email := ""
 	no_ratelimit := false
+	full_sync := false
 	migrations := "./bb_migrations"
 	no_automigrate := false
 
@@ -217,6 +219,8 @@ fn main() error {
 			}
 		case "--no-automigrate":
 			no_automigrate = true
+		case "--full-sync":
+			full_sync = true
 		case "--no-ratelimit":
 			no_ratelimit = true
 		default:
@@ -237,6 +241,7 @@ fn main() error {
 		migrations_dir: migrations,
 		disable_automigrate: no_automigrate,
 		version: bafbase_version,
+		full_sync: full_sync,
 	})
 	defer app.close()
 

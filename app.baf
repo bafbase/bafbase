@@ -33,6 +33,10 @@ pub type Options struct {
 	pub disable_automigrate bool
 	// Shown in the metrics.
 	pub version             str
+	// Have every write on the disk before answering it. Otherwise, a power loss or a
+	// crash of the operating system can undo the latest writes. It never corrupts the
+	// database, and a crash of the server alone loses nothing.
+	pub full_sync           bool
 }
 
 // App is the core bafbase instance holding the database, schema registry, auth keys, and HTTP router.
@@ -91,6 +95,14 @@ pub fn open_memory() (*App, error) {
 	})
 }
 
+fn open_data(path str, opts Options) (*emsql.DB, error) {
+	mode := emsql.SyncMode.normal
+	if opts.full_sync {
+		mode = .full
+	}
+	return emsql.open_with(path, emsql.Options{sync: mode})
+}
+
 pub fn open_with(opts Options) (*App, error) {
 	db_path := ":memory:"
 	logs_path := ":memory:"
@@ -106,7 +118,7 @@ pub fn open_with(opts Options) (*App, error) {
 	} else {
 		store_backend = new_memory_storage()
 	}
-	db := try emsql.open(db_path)
+	db := try open_data(db_path, opts)
 	bootstrap_system_tables(db) catch err {
 		_ = db.close()
 		return nil, err

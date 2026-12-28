@@ -62,6 +62,7 @@ See [`example/`](example/) for a complete zero-backend-code example app (**BafRe
 | `--dev-ui` | *(embedded)* | Serve Admin UI files directly from a directory on disk |
 | `--tls-hosts` | *(none)* | Comma-separated hostnames to enable automatic Let's Encrypt TLS on `:80`/`:443` |
 | `--tls-email` | *(none)* | Contact email for Let's Encrypt ACME registration |
+| `--full-sync` | `false` | Have every write on the disk before answering it, which is slower. See [Durability](docs/content/guide/library-and-deploy.md#durability) |
 | `--no-ratelimit` | `false` | Disable built-in rate limiting (useful for benchmarking) |
 
 ### Subcommands

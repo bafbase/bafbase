@@ -21,6 +21,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 
 - **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_action_tokens`, `_passkeys`, `_api_keys`, `_settings`, `_webhooks`), user collections, junction tables, and a `_search_{collection}` word table for collections with searchable fields.
 - **`logs.emsql`**: Separate `emsql` database for HTTP request logs, audit logs & webhook deliveries so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
+- **Durability**: `data.emsql` commits with `SyncMode.normal`, as PocketBase and TrailBase do, or with `.full` if `Options.full_sync` (`--full-sync`) is set.
 - **Strict SQL types**:
 
   | Field Type | `emsql` Column | Wire JSON | Notes |

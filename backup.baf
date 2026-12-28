@@ -256,7 +256,7 @@ pub fn (a *App) restore_backup(name str) error {
 	_ = os.remove(db_path + "-wal")
 	if err := os.rename(tmp_db, db_path); err != nil {
 		_ = os.remove(tmp_db)
-		reopened, _ := emsql.open(db_path)
+		reopened, _ := open_data(db_path, a.options)
 		a.db = reopened
 		return internal_error("failed to replace data.emsql: " + err.error())
 	}
@@ -281,7 +281,7 @@ pub fn (a *App) restore_backup(name str) error {
 		return nil
 	})
 
-	new_db := try emsql.open(db_path)
+	new_db := try open_data(db_path, a.options)
 	a.db = new_db
 	try bootstrap_system_tables(new_db)
 	try a.schemas.load(new_db)

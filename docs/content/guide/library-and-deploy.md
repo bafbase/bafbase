@@ -110,6 +110,26 @@ sudo journalctl -u myapp -f
 
 BafBase handles `SIGTERM` gracefully (draining HTTP connections and flushing `emsql` WAL) and writes structured logs to stdout for `journald`.
 
+### Durability
+
+By default, BafBase does not wait for the disk on every write. PocketBase and TrailBase do the same. What that means:
+
+| What happens | Default | `--full-sync` |
+| --- | --- | --- |
+| BafBase crashes or is killed | Nothing is lost | Nothing is lost |
+| Power loss, or the operating system crashes | The latest writes can be lost, even if clients got an answer | Nothing is lost |
+| The database gets corrupted by any of these | No | No |
+
+Use `--full-sync` if no confirmed write may get lost, for example with payments:
+
+```sh
+bafbase serve --full-sync
+```
+
+In a Baf program, set `full_sync: true` in `bafbase.Options`. Every write then waits for the disk, so single writes are much slower: see the [benchmarks](../benchmarks/). Writes that arrive at the same time share a wait, and so do the rows of a [batch](../api-reference/#transactional-batch-example).
+
+BafBase up to v0.0.9 always worked like `--full-sync`.
+
 ### Online Backups & Restore
 
 Create consistent online `.zip` snapshots (containing `data.emsql` via `emsql.backup()` plus `storage/`) from the Admin UI or `POST /api/v1/admin/backups`, and restore from a backup archive anytime without manual file copying. Downloads support `Range`, so a broken one can go on where it stopped.

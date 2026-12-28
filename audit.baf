@@ -83,8 +83,13 @@ fn actor_type_of(auth AuthContext) str {
 
 // Adds an entry on behalf of someone.
 pub fn (a *App) audit(auth AuthContext, entry AuditLog) void {
-	settings := a.get_settings().audit
-	if a.log_writer == nil || !settings.enabled {
+	if a.settings.get_audit().enabled {
+		a.queue_audit(auth, entry)
+	}
+}
+
+fn (a *App) queue_audit(auth AuthContext, entry AuditLog) void {
+	if a.log_writer == nil {
 		return
 	}
 	entry.id = uuid.new_v7().string()
@@ -101,18 +106,18 @@ pub fn (a *App) audit(auth AuthContext, entry AuditLog) void {
 }
 
 fn (a *App) audit_record_event(ev *RecordEvent) void {
-	settings := a.get_settings().audit
+	settings := a.settings.get_audit()
 	if !settings.enabled || settings.record_events == "none" || is_in_list(ev.collection, settings.exclude_collections) {
 		return
 	}
 	if settings.record_events == "admin" && !ev.auth.is_admin && ev.auth.api_key_id == "" {
 		return
 	}
-	fields := []str{}
+	fields := make([]str, 0, len(ev.input))
 	for name := range ev.input {
 		fields = append(fields, name)
 	}
-	a.audit(ev.auth, AuditLog{action: "record." + ev.action, collection: ev.collection, target: ev.record_id, fields: fields})
+	a.queue_audit(ev.auth, AuditLog{action: "record." + ev.action, collection: ev.collection, target: ev.record_id, fields: fields})
 }
 
 // --- Requests ---

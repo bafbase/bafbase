@@ -75,8 +75,12 @@ fn without_items(items []json.Value, remove []json.Value) []json.Value {
 	return out
 }
 
-// Returns a copy of input with plain values in place of modifiers. before is nil for new records.
+// Returns input with plain values in place of modifiers. It is a copy if there are any. before is
+// nil for new records.
 fn resolve_modifiers(col *Collection, input map[str]json.Value, before Record) (map[str]json.Value, error) {
+	if !has_modifiers(input) {
+		return input, nil
+	}
 	out := make(map[str]json.Value, len(input))
 	for k, v := range input {
 		if _, ok := parse_modifier(k); !ok {

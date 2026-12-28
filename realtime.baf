@@ -87,6 +87,8 @@ type LoggedEvent struct {
 	action     str
 	collection str
 	record_id  str
+	// Only for deletes. Other records are read again when a client asks for what it missed, and
+	// keeping them here would slow down the garbage collector.
 	record     Record
 }
 
@@ -296,7 +298,11 @@ fn (h *RealtimeHub) publish(app *App, ev *RecordEvent) void {
 	h.mu.lock()
 	h.seq++
 	seq := h.seq
-	h.log = append(h.log, LoggedEvent{seq: seq, action: ev.action, collection: ev.collection, record_id: ev.record_id, record: ev.record})
+	logged := LoggedEvent{seq: seq, action: ev.action, collection: ev.collection, record_id: ev.record_id}
+	if ev.action == "delete" {
+		logged.record = ev.record
+	}
+	h.log = append(h.log, logged)
 	if len(h.log) >= 2 * event_log_len {
 		kept := make([]LoggedEvent, event_log_len)
 		copy(kept, h.log[len(h.log) - event_log_len:])

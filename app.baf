@@ -255,6 +255,21 @@ pub fn (a *App) start_background(s task.Scope) void {
 	a.webhooks.start(s)
 	a.log_writer.start(s)
 	a.metrics.start(s)
+	s.spawn(() => a.run_checkpoints())
+}
+
+// Keeps writes from waiting for the disk while the log of the database is copied.
+fn (a *App) run_checkpoints() error {
+	for !task.canceled() {
+		// This ends when a restored backup takes the place of the database.
+		a.db.run_checkpoints() catch {
+			return nil
+		}
+		task.sleep(time.milliseconds(20)) catch {
+			return nil
+		}
+	}
+	return nil
 }
 
 pub fn (a *App) close() error {

@@ -11,6 +11,7 @@ import (
 	"github.com/twharmon/emsql"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 )
@@ -131,13 +132,19 @@ fn (a *App) hash_password(password str) (str, error) {
 	if len(password) > 1024 {
 		return "", validation_error("invalid password", map[str]str{"password": "must be at most 1024 characters"})
 	}
+	try a.password_slots.send(true)
+	defer a.password_slots.recv()
 	return argon2.hash_password(password, a.argon2_params), nil
 }
 
-fn verify_password_hash(encoded str, password str) bool {
+fn (a *App) verify_password_hash(encoded str, password str) bool {
 	if encoded == "" || password == "" {
 		return false
 	}
+	a.password_slots.send(true) catch {
+		return false // The request was canceled.
+	}
+	defer a.password_slots.recv()
 	ok := argon2.verify_password(encoded, password) catch {
 		return false
 	}
@@ -153,7 +160,53 @@ fn (a *App) sign_access_token(claims JwtClaims) (str, error) {
 	return signing_input + "." + base64.raw_url.encode_to_string(sig), nil
 }
 
+// The tokens whose signatures were found to be right, by their SHA-256 sums, since
+// checking a signature takes longer than most requests. What a token allows is not
+// kept here: every request still looks at its expiry, its use and its session.
+type TokenCache struct {
+	mu     sync.Mutex
+	key    *ed25519.PrivateKey // that signed them
+	claims map[[32]u8]JwtClaims
+}
+
+const max_cached_tokens i64 = 1024
+
+fn (c *TokenCache) get(key *ed25519.PrivateKey, sum [32]u8) (JwtClaims, bool) {
+	c.mu.lock()
+	defer c.mu.unlock()
+	if c.key != key {
+		return JwtClaims{}, false
+	}
+	claims, found := c.claims[sum]
+	return claims, found
+}
+
+fn (c *TokenCache) add(key *ed25519.PrivateKey, sum [32]u8, claims JwtClaims) void {
+	c.mu.lock()
+	defer c.mu.unlock()
+	if c.key != key || len(c.claims) >= max_cached_tokens {
+		c.key = key
+		c.claims = map[[32]u8]JwtClaims{}
+	}
+	c.claims[sum] = claims
+}
+
 fn (a *App) verify_access_token(token str) (JwtClaims, error) {
+	key := a.signing_key
+	sum := sha256.sum256([]u8(token))
+	claims, found := a.verified_tokens.get(key, sum)
+	if !found {
+		claims = try check_access_token(token, key.public_key())
+		a.verified_tokens.add(key, sum, claims)
+	}
+	if claims.exp <= time.now().unix() {
+		return JwtClaims{}, unauthorized("access token expired")
+	}
+	return claims, nil
+}
+
+// Returns the claims of a token with the right signature, which may have expired.
+fn check_access_token(token str, key *ed25519.PublicKey) (JwtClaims, error) {
 	parts := strings.split(token, ".")
 	if len(parts) != 3 {
 		return JwtClaims{}, unauthorized("malformed access token")
@@ -162,7 +215,7 @@ fn (a *App) verify_access_token(token str) (JwtClaims, error) {
 		return JwtClaims{}, unauthorized("malformed access token signature")
 	}
 	signing_input := parts[0] + "." + parts[1]
-	if !ed25519.verify(a.signing_key.public_key(), []u8(signing_input), sig) {
+	if !ed25519.verify(key, []u8(signing_input), sig) {
 		return JwtClaims{}, unauthorized("invalid access token signature")
 	}
 	hdr_bytes := base64.raw_url.decode_string(parts[0]) catch {
@@ -181,9 +234,6 @@ fn (a *App) verify_access_token(token str) (JwtClaims, error) {
 	var claims JwtClaims
 	json.unmarshal(pay_bytes, &claims) catch {
 		return JwtClaims{}, unauthorized("malformed access token payload")
-	}
-	if claims.exp <= time.now().unix() {
-		return JwtClaims{}, unauthorized("access token expired")
 	}
 	return claims, nil
 }
@@ -352,7 +402,7 @@ pub fn (a *App) login_admin(email str, password str, ua str, ip str) (AuthResult
 	if err != nil {
 		return AuthResult{}, translate_db_error(err)
 	}
-	if adm == nil || !verify_password_hash(pw_hash, password) {
+	if adm == nil || !a.verify_password_hash(pw_hash, password) {
 		return AuthResult{}, unauthorized("invalid email or password")
 	}
 	access_tok, refresh_tok, exp, err := a.issue_session_tokens("_admins", adm.id, true, ua, ip)
@@ -385,7 +435,7 @@ pub fn (a *App) login_with_password(col_name str, email str, password str, mfa_i
 		}
 		return nil
 	}))
-	if record_id == "" || !verify_password_hash(pw_hash, password) {
+	if record_id == "" || !a.verify_password_hash(pw_hash, password) {
 		return AuthResult{}, unauthorized("invalid email or password")
 	}
 	return a.finish_sign_in(col, record_id, SignIn{method: "password", mfa_id: mfa_id, user_agent: ua, ip: ip})

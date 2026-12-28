@@ -66,7 +66,7 @@ fn (a *App) check_auth_changes(
 			try for row := range tx.query("SELECT password_hash FROM " + col.name + " WHERE id = $1", id) {
 				hash = try row.get<str>("password_hash")
 			}
-			if !verify_password_hash(hash, old_password.s) {
+			if !a.verify_password_hash(hash, old_password.s) {
 				errs["old_password"] = "is not correct"
 			}
 		}

@@ -1,7 +1,9 @@
 import (
 	"crypto/argon2"
 	"encoding/json"
+	"strings"
 	"testing"
+	"time"
 )
 
 fn test_admin_setup_login_and_cookies(t *testing.T) void {
@@ -346,4 +348,44 @@ fn test_transactional_batch_and_ratelimit(t *testing.T) void {
 	if r4.header.get("Retry-After") == "" {
 		t.error("expected Retry-After header on 429")
 	}
+}
+
+// Signatures are checked once, but everything else each time.
+fn test_known_tokens_still_end(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	now := time.now().unix()
+	tok := app.sign_access_token(JwtClaims{sub: "u", col: "users", sid: "s", iat: now, exp: now + 60}) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	for range 2 {
+		claims := app.verify_access_token(tok) catch err {
+			fail_now(t, err.error())
+			return
+		}
+		t.assert(claims.sub == "u" && claims.sid == "s" && claims.exp == now + 60, "wrong claims")
+	}
+	t.assert(len(app.verified_tokens.claims) == 1, "the token is not kept")
+
+	// Nothing but the same token is known.
+	_, err := app.verify_access_token(tok[:len(tok) - 4] + "AAAA")
+	t.assert(err != nil, "a changed token was accepted")
+	t.assert(len(app.verified_tokens.claims) == 1, "a changed token is kept")
+
+	old := app.sign_access_token(JwtClaims{sub: "u", col: "users", sid: "s", iat: now - 60, exp: now - 1}) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	for range 2 {
+		_, err := app.verify_access_token(old)
+		t.assert(err != nil && strings.contains(err.error(), "expired"), "an expired token was accepted")
+	}
+
+	// A restored backup can come with another key.
+	other := must_open(t)
+	defer other.close()
+	app.signing_key = other.signing_key
+	_, err2 := app.verify_access_token(tok)
+	t.assert(err2 != nil, "a token of another key was accepted")
 }

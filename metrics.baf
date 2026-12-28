@@ -1,10 +1,12 @@
 import (
+	"gc"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"task"
 	"time"
 )
 
@@ -29,6 +31,36 @@ type Metrics struct {
 
 fn new_metrics() *Metrics {
 	return &Metrics{started: time.now(), requests: map[str]i64{}, webhooks: map[str]i64{}}
+}
+
+const idle_check_seconds i64 = 5
+
+// Hands back memory when there were no requests for a while. The garbage of the
+// last ones would stay until the next collection, which only later ones start.
+fn (m *Metrics) start(s task.Scope) void {
+	s.spawn(() error => {
+		seen := i64(0)
+		was_busy := false
+		for {
+			task.sleep(time.seconds(idle_check_seconds)) catch {
+				return nil
+			}
+			count := m.request_count()
+			if count != seen {
+				was_busy = true
+			} else if was_busy {
+				gc.release()
+				was_busy = false
+			}
+			seen = count
+		}
+	})
+}
+
+fn (m *Metrics) request_count() i64 {
+	m.mu.lock()
+	defer m.mu.unlock()
+	return m.count
 }
 
 fn (m *Metrics) add_request(method str, status i64, duration_ms i64) void {

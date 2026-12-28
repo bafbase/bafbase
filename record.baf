@@ -692,7 +692,7 @@ fn hydrate_multi_fields(tx *emsql.Tx, col *Collection, records []Record, auth Au
 		if idv, ok := rec["id"]; ok && idv.kind == .string {
 			by_id[idv.s] = rec
 			ids = append(ids, idv.s)
-			phs = append(phs, "$" + strconv.itoa(i + 1))
+			phs = append(phs, placeholder(i + 1))
 		}
 	}
 	if len(ids) == 0 {
@@ -880,8 +880,25 @@ fn plan_inline_expands(
 	return plan, nil
 }
 
-fn slice_to_record(col *Collection, col_names []str, vals []emsql.Value, auth AuthContext, multi_fields []str) Record {
-	rec := make(Record, len(col_names) + len(multi_fields) + 1)
+const placeholders [16]str = [16]str{
+	"$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9", "$10", "$11", "$12", "$13", "$14", "$15", "$16",
+}
+
+// Returns the name of the nth argument in SQL, counted from 1.
+fn placeholder(n i64) str {
+	if n <= len(placeholders) {
+		return placeholders[n - 1]
+	}
+	return "$" + strconv.itoa(n)
+}
+
+// With may_expand, the record gets room for "expand" too.
+fn slice_to_record(col *Collection, col_names []str, vals []emsql.Value, auth AuthContext, multi_fields []str, may_expand bool) Record {
+	size := len(col_names) + len(multi_fields)
+	if may_expand {
+		size++
+	}
+	rec := make(Record, size)
 	for i, name := range col_names {
 		rec[name] = emsql_val_to_json(vals[i])
 	}
@@ -915,7 +932,7 @@ fn row_to_record_with_expands(
 	auth AuthContext,
 ) Record {
 	base_n := len(base_cols)
-	rec := slice_to_record(col, base_cols, row.values[:base_n], auth, base_multi)
+	rec := slice_to_record(col, base_cols, row.values[:base_n], auth, base_multi, true)
 	if len(joined) == 0 {
 		return rec
 	}
@@ -927,7 +944,7 @@ fn row_to_record_with_expands(
 		if is_emsql_null(row.values[je.col_start]) {
 			continue
 		}
-		trec := slice_to_record(je.target_col, je.col_names, row.values[je.col_start:je.col_start + je.col_count], auth, nil)
+		trec := slice_to_record(je.target_col, je.col_names, row.values[je.col_start:je.col_start + je.col_count], auth, nil, len(je.sub_paths) > 0)
 		if exp_map == nil {
 			exp_map = make(map[str]json.Value, len(joined))
 		}
@@ -1057,7 +1074,7 @@ fn expand_records_depth(
 		phs := make([]str, 0, len(target_ids))
 		for i, tid := range target_ids {
 			args = append(args, tid)
-			phs = append(phs, "$" + strconv.itoa(i + 1))
+			phs = append(phs, placeholder(i + 1))
 		}
 		where_parts := []str{"t0.id IN (" + strings.join(phs, ", ") + ")"}
 		joins := []str{}
@@ -1148,7 +1165,7 @@ fn expand_back_relation(
 	phs := []str{}
 	for _, rec := range records {
 		args = append(args, rec["id"].s)
-		phs = append(phs, "$" + strconv.itoa(len(args)))
+		phs = append(phs, placeholder(len(args)))
 	}
 	from_sql := source.source_sql() + " t0"
 	parent_sql := "t0." + back.field.name
@@ -1180,7 +1197,7 @@ fn expand_back_relation(
 		if len(siblings) >= max_back_relation_records {
 			continue
 		}
-		rec := slice_to_record(source, sel_cols, row.values, auth, multi)
+		rec := slice_to_record(source, sel_cols, row.values, auth, multi, true)
 		of_parent[parent] = append(siblings, rec)
 		fetched = append(fetched, rec)
 	}

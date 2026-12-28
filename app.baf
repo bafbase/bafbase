@@ -48,6 +48,9 @@ pub type App struct {
 	pub options         Options
 	pub signing_key     *ed25519.PrivateKey
 	pub argon2_params   argon2.Params
+	// Holds a value for each password that is being hashed, which takes 64 MiB.
+	password_slots      *task.Channel<bool>
+	verified_tokens     TokenCache
 	pub access_ttl_sec  i64
 	pub refresh_ttl_sec i64
 	pub api_limiter     *RateLimiter
@@ -64,6 +67,8 @@ pub type App struct {
 	// Whether this process does TLS itself.
 	uses_tls            bool
 }
+
+const max_password_hashes i64 = 4
 
 // Opens a persistent bafbase instance in data_dir (creating it if needed).
 pub fn open(data_dir str) (*App, error) {
@@ -188,6 +193,7 @@ pub fn open_with(opts Options) (*App, error) {
 		options: opts,
 		signing_key: signing_key,
 		argon2_params: a2,
+		password_slots: task.channel<bool>(max_password_hashes),
 		access_ttl_sec: access_ttl,
 		refresh_ttl_sec: refresh_ttl,
 		api_limiter: api_lim,
@@ -236,6 +242,7 @@ pub fn (a *App) start_background(s task.Scope) void {
 	a.scheduler.start(s, time.seconds(1))
 	a.webhooks.start(s)
 	a.log_writer.start(s)
+	a.metrics.start(s)
 }
 
 pub fn (a *App) close() error {
@@ -515,7 +522,7 @@ pub fn (a *App) list_records(col_name str, auth AuthContext, opts ListOptions) (
 			}
 		} else {
 			try for row := range tx.query(data_sql, ...args) {
-				items = append(items, slice_to_record(col, sel_cols, row.values, auth, base_multi))
+				items = append(items, slice_to_record(col, sel_cols, row.values, auth, base_multi, len(opts.expand) > 0))
 			}
 		}
 		if need_multi {
@@ -607,7 +614,7 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 			}
 		} else {
 			try for row := range tx.query(q, ...args) {
-				found = slice_to_record(col, sel_cols, row.values, auth, base_multi)
+				found = slice_to_record(col, sel_cols, row.values, auth, base_multi, len(expand) > 0)
 				has_row = true
 			}
 		}
@@ -693,7 +700,7 @@ fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 	}
 	phs := make([]str, 0, len(cols))
 	for i := 0; i < len(cols); i++ {
-		phs = append(phs, "$" + strconv.itoa(i + 1))
+		phs = append(phs, placeholder(i + 1))
 	}
 	ins_sql := "INSERT INTO " + col.name + " (" + strings.join(cols, ", ") + ") VALUES (" + strings.join(phs, ", ") + ")"
 
@@ -818,7 +825,7 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 	var existing_rec Record
 	exists := false
 	try for row := range tx.query(check_sql, ...r_args) {
-		existing_rec = slice_to_record(col, sel_cols, row.values, admin_auth(), base_multi)
+		existing_rec = slice_to_record(col, sel_cols, row.values, admin_auth(), base_multi, false)
 		exists = true
 	}
 	if !exists {
@@ -842,10 +849,10 @@ fn (a *App) update_record_tx(tx *emsql.Tx, col_name str, id str, input map[str]j
 	vals := []any{now}
 	for i, cname := range pw.scalar_cols {
 		vals = append(vals, pw.scalar_vals[i])
-		set_parts = append(set_parts, cname + " = $" + strconv.itoa(len(vals)))
+		set_parts = append(set_parts, cname + " = " + placeholder(len(vals)))
 	}
 	vals = append(vals, id)
-	upd_sql := "UPDATE " + col.name + " SET " + strings.join(set_parts, ", ") + " WHERE id = $" + strconv.itoa(len(vals))
+	upd_sql := "UPDATE " + col.name + " SET " + strings.join(set_parts, ", ") + " WHERE id = " + placeholder(len(vals))
 	_ = try tx.exec(upd_sql, ...vals)
 
 	for fname, items := range pw.multi_vals {

@@ -286,7 +286,7 @@ pub fn (a *App) confirm_email_change(col_name str, token str, password str) erro
 		try for row := range tx.query("SELECT password_hash FROM " + col.name + " WHERE id = $1", found.record_id) {
 			hash = try row.get<str>("password_hash")
 		}
-		if !verify_password_hash(hash, password) {
+		if !a.verify_password_hash(hash, password) {
 			return validation_error("wrong password", map[str]str{"password": "is not correct"})
 		}
 		_ = try tx.exec("UPDATE " + col.name + " SET email = $1, verified = TRUE, updated_at = $2 WHERE id = $3", found.data, now, found.record_id)

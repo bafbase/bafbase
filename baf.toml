@@ -1,5 +1,8 @@
 name = "github.com/bafbase/bafbase"
-baf = "0.0.26"
+baf = "0.0.38"
 
 [dependencies]
-"github.com/twharmon/emsql" = "v0.0.11"
+"github.com/twharmon/emsql" = "v0.0.13"
+
+[gc]
+goal = 70

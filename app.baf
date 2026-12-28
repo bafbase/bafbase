@@ -641,31 +641,57 @@ pub fn (a *App) get_record(col_name str, id str, auth AuthContext, expand []str,
 	return found, nil
 }
 
+// PreparedCreate is what of creating a record needs no transaction, and so does
+// not keep others from writing.
+type PreparedCreate struct {
+	col    *Collection
+	bypass bool
+	input  map[str]json.Value
+	auth   AuthContext
+	pw     PreparedWrite
+	sql    str
+}
+
 pub fn (a *App) create_record(col_name str, input map[str]json.Value, auth AuthContext) (Record, error) {
-	var created Record
-	var ev *RecordEvent
-	err := a.db.write(tx => {
-		rec, e, err := a.create_record_tx(tx, col_name, input, auth)
-		if err != nil {
-			return err
-		}
-		created = rec
-		ev = e
-		return nil
-	})
+	created, ev, err := a.create_alone(col_name, input, auth)
 	if err != nil {
 		return nil, translate_db_error(err)
 	}
-	if ev != nil {
-		a.emit_after_event(ev)
-	}
+	a.emit_after_event(ev)
 	return created, nil
 }
 
+fn (a *App) create_alone(col_name str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, error) {
+	var p *PreparedCreate
+	// Hooks run one at a time, inside of the transaction.
+	if !a.hooks.has_before(a.hooks.before_create, col_name) {
+		p = try a.prepare_create(col_name, input, auth)
+	}
+	id := ""
+	var now time.Time
+	try a.db.write(tx => {
+		if p == nil || a.schemas.get(col_name) != p.col {
+			// The collection changed in between.
+			p = try a.prepare_create(col_name, input, auth)
+		}
+		id, now = try a.insert_record(tx, p)
+		return nil
+	})
+	created, ev := finish_create(p, id, now)
+	return created, ev, nil
+}
+
 fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Value, auth AuthContext) (Record, *RecordEvent, error) {
+	p := try a.prepare_create(col_name, input, auth)
+	id, now := try a.insert_record(tx, p)
+	created, ev := finish_create(p, id, now)
+	return created, ev, nil
+}
+
+fn (a *App) prepare_create(col_name str, input map[str]json.Value, auth AuthContext) (*PreparedCreate, error) {
 	col := try a.get_collection(col_name)
 	if col.kind == .view {
-		return nil, nil, read_only_error(col)
+		return nil, read_only_error(col)
 	}
 	bypass := try check_collection_access(col, "create", col.rules.create, auth)
 	resolved := try resolve_modifiers(col, input, nil)
@@ -682,42 +708,45 @@ fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 	if col.kind == .auth {
 		try check_new_auth_fields(resolved, bypass, auth)
 	}
-
-	id := new_record_id()
-	if idv, ok := before_ev.input["id"]; ok && idv.kind == .string && idv.s != "" {
-		if len(idv.s) > 128 {
-			return nil, nil, validation_error("record validation failed", map[str]str{"id": "id too long"})
-		}
-		id = idv.s
+	if idv, ok := before_ev.input["id"]; ok && idv.kind == .string && len(idv.s) > 128 {
+		return nil, validation_error("record validation failed", map[str]str{"id": "id too long"})
 	}
 
-	now := time.now()
-	cols := []str{"id", "created_at", "updated_at"}
-	vals := []any{id, now, now}
-	for i, cname := range pw.scalar_cols {
-		cols = append(cols, cname)
-		vals = append(vals, pw.scalar_vals[i])
-	}
-	phs := make([]str, 0, len(cols))
-	for i := 0; i < len(cols); i++ {
+	n := 3 + len(pw.scalar_cols)
+	cols := append(make([]str, 0, n), "id", "created_at", "updated_at")
+	cols = append(cols, ...pw.scalar_cols)
+	phs := make([]str, 0, n)
+	for i := range n {
 		phs = append(phs, placeholder(i + 1))
 	}
 	ins_sql := "INSERT INTO " + col.name + " (" + strings.join(cols, ", ") + ") VALUES (" + strings.join(phs, ", ") + ")"
+	return &PreparedCreate{col: col, bypass: bypass, input: before_ev.input, auth: auth, pw: pw, sql: ins_sql}, nil
+}
 
-	_ = try tx.exec(ins_sql, ...vals)
+// Returns the id and the time of the new record. Both are made here, so that
+// records are in the order of their transactions.
+fn (a *App) insert_record(tx *emsql.Tx, p *PreparedCreate) (str, time.Time, error) {
+	col := p.col
+	id := new_record_id()
+	if idv, ok := p.input["id"]; ok && idv.kind == .string && idv.s != "" {
+		id = idv.s
+	}
+	now := time.now()
+	vals := append(make([]any, 0, 3 + len(p.pw.scalar_vals)), id, now, now)
+	_ = try tx.exec(p.sql, ...append(vals, ...p.pw.scalar_vals))
 
-	for fname, items := range pw.multi_vals {
+	for fname, items := range p.pw.multi_vals {
 		jname := junction_table_name(col.name, fname)
 		for ord, v := range items {
 			_ = try tx.exec("INSERT INTO " + jname + " (record_id, value, ord) VALUES ($1, $2, $3)", id, v, ord)
 		}
 	}
 
-	if !bypass && col.rules.create != nil && *col.rules.create != "" {
+	if !p.bypass && col.rules.create != nil && *col.rules.create != "" {
 		r_args := []any{id}
 		r_joins := []str{}
 		r_jmap := map[str]str{}
-		cf := try compile_filter_expr(a.schemas, col, *col.rules.create, auth, before_ev.input, "t0", r_args, r_joins, r_jmap)
+		cf := try compile_filter_expr(a.schemas, col, *col.rules.create, p.auth, p.input, "t0", r_args, r_joins, r_jmap)
 		j_sql := ""
 		if len(cf.joins) > 0 {
 			j_sql = " " + strings.join(cf.joins, " ")
@@ -728,27 +757,30 @@ fn (a *App) create_record_tx(tx *emsql.Tx, col_name str, input map[str]json.Valu
 			allowed = true
 		}
 		if !allowed {
-			return nil, nil, forbidden("create rule denied")
+			return "", now, forbidden("create rule denied")
 		}
 	}
-
-	full_rec := build_record_from_create(col, id, now, pw)
 	if has_searchable_fields(col) {
-		try index_record(tx, col, full_rec)
+		try index_record(tx, col, build_record_from_create(col, id, now, p.pw))
 	}
+	return id, now, nil
+}
+
+// Returns the record as the client may see it, and the event with all of it.
+fn finish_create(p *PreparedCreate, id str, now time.Time) (Record, *RecordEvent) {
+	full_rec := build_record_from_create(p.col, id, now, p.pw)
 	created := full_rec
-	if !auth.is_admin && has_hidden_fields(col) {
-		created = filter_hidden_record(col, full_rec)
+	if !p.auth.is_admin && has_hidden_fields(p.col) {
+		created = filter_hidden_record(p.col, full_rec)
 	}
-	after_ev := &RecordEvent{
-		collection: col.name,
+	return created, &RecordEvent{
+		collection: p.col.name,
 		action: "create",
 		record_id: id,
-		input: before_ev.input,
+		input: p.input,
 		record: full_rec,
-		auth: auth,
+		auth: p.auth,
 	}
-	return created, after_ev, nil
 }
 
 pub fn (a *App) update_record(col_name str, id str, input map[str]json.Value, auth AuthContext) (Record, error) {

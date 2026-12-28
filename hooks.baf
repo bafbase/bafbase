@@ -58,6 +58,12 @@ fn (h *HookRegistry) add_after(m map[str][]AfterHook, col str, f AfterHook) void
 	m[col] = append(m[col], f)
 }
 
+fn (h *HookRegistry) has_before(m map[str][]BeforeHook, collection str) bool {
+	h.mu.lock()
+	defer h.mu.unlock()
+	return len(m["*"] or []BeforeHook{}) > 0 || len(m[collection] or []BeforeHook{}) > 0
+}
+
 fn (h *HookRegistry) run_before(m map[str][]BeforeHook, ev *RecordEvent) error {
 	h.mu.lock()
 	var list []BeforeHook

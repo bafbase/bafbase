@@ -2,6 +2,7 @@ import (
 	"crypto/argon2"
 	"encoding/json"
 	"strings"
+	"task"
 	"testing"
 	"time"
 )
@@ -388,4 +389,37 @@ fn test_known_tokens_still_end(t *testing.T) void {
 	app.signing_key = other.signing_key
 	_, err2 := app.verify_access_token(tok)
 	t.assert(err2 != nil, "a token of another key was accepted")
+}
+
+// Hashing a password takes long, and must not keep others from writing.
+fn test_sign_ups_do_not_hold_up_writes(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = must_create(t, app, Collection{name: "users", kind: .auth, rules: open_rules()})
+	_ = must_create(t, app, Collection{name: "notes", fields: []Field{{name: "text", kind: .text}}, rules: open_rules()})
+	// With all places taken, the sign-up waits where it would hash.
+	for range max_password_hashes {
+		app.password_slots.send(true) catch err {
+			fail_now(t, err.error())
+		}
+	}
+	task.with_timeout(time.seconds(5), s => {
+		s.spawn(() error => {
+			_ = try app.create_record("users", map[str]json.Value{"email": json.string_val("a@b.co"), "password": json.string_val("password1234")}, guest_auth())
+			return nil
+		})
+		try task.sleep(time.milliseconds(50))
+		_ = try app.create_record("notes", map[str]json.Value{"text": json.string_val("hi")}, guest_auth())
+		for range max_password_hashes {
+			_ = try app.password_slots.recv()
+		}
+		return nil
+	}) catch err {
+		t.error("a write waited for a sign-up: " + err.error())
+	}
+	res := app.list_records("users", admin_auth(), ListOptions{}) catch err {
+		fail_now(t, err.error())
+		return
+	}
+	t.assert(res.total_items == 1, "the sign-up was lost")
 }

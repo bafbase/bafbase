@@ -83,6 +83,19 @@ def json_req(host: str, port: int, method: str, path: str, body=None, token: str
     return json.loads(data.decode("utf-8")) if data else None
 
 
+def file_system(path: str) -> str:
+    """Returns the type of the file system that path is on."""
+    path = os.path.realpath(path)
+    best, kind = "", "unknown"
+    with open("/proc/self/mounts", "r") as f:
+        for line in f:
+            _, mount, fs = line.split()[:3]
+            mount = mount.replace("\\040", " ")
+            if (path + "/").startswith(mount.rstrip("/") + "/") and len(mount) >= len(best):
+                best, kind = mount, fs
+    return kind
+
+
 class Target:
     name: str
     binary: str
@@ -94,6 +107,7 @@ class Target:
     user_token: str = ""
     author_ids: list
     post_ids: list
+    writes_only: bool = False
 
     def start(self):
         raise NotImplementedError
@@ -143,8 +157,10 @@ class Target:
 
 
 class BafBaseTarget(Target):
-    def __init__(self, binary: str, port: int):
-        self.name = "bafbase"
+    def __init__(self, binary: str, port: int, full_sync: bool = False):
+        self.name = "full-sync" if full_sync else "bafbase"
+        self.writes_only = full_sync
+        self.flags = ["--full-sync"] if full_sync else []
         self.binary = binary
         self.port = port
         self.tmpdir = tempfile.mkdtemp(prefix="bench_bafbase_")
@@ -175,6 +191,7 @@ class BafBaseTarget(Target):
                 "--addr",
                 f"{self.host}:{self.port}",
                 "--no-ratelimit",
+                *self.flags,
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -876,6 +893,7 @@ def benchmark_target(target: Target, num_authors: int, num_posts: int, duration:
             ),
         ]
 
+        workloads.append((f"Create record ({workers}w)", workers, workloads[4][2]))
         batch_path, batch_obj = target.batch_payload(author0, 20)
         batch_bytes = json.dumps(batch_obj).encode("utf-8")
         workloads.append(
@@ -888,6 +906,8 @@ def benchmark_target(target: Target, num_authors: int, num_posts: int, duration:
 
         # Brief warmup
         run_http_bench(target.host, target.port, 2, 0.4, workloads[0][2])
+        if target.writes_only:
+            workloads = workloads[4:]
 
         results = {}
         for label, w_cnt, fn in workloads:
@@ -927,7 +947,10 @@ def print_results(all_results: list, num_posts: int):
     for wl in wl_names:
         row = f"{wl:<30}"
         for r in all_results:
-            m = r["workloads"][wl]
+            m = r["workloads"].get(wl)
+            if m is None:
+                row += f" | {'-':>14}  {'-':>7}"
+                continue
             err_mark = "*" if m["errors"] > 0 else ""
             row += f" | {m['rps']:>14.1f}{err_mark:<1} {m['p99']:>7.2f}"
         print(row)
@@ -955,6 +978,11 @@ def main():
     parser.add_argument("--pocketbase", default=shutil.which("pocketbase") or "", help="Path to pocketbase binary")
     parser.add_argument("--trailbase", default=shutil.which("trail") or "", help="Path to trail (TrailBase) binary")
     parser.add_argument("--bafbase-only", action="store_true", help="Run only bafbase")
+    parser.add_argument(
+        "--dir",
+        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "data"),
+        help="Folder for the databases, which should be on a real disk (default: bench/data)",
+    )
     parser.add_argument("--authors", type=int, default=20, help="Number of seeded auth authors")
     parser.add_argument("--posts", type=int, default=2000, help="Number of seeded posts")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent reader threads")
@@ -965,7 +993,13 @@ def main():
         print(f"bafbase binary not found at {args.bafbase}; build it with: baf build ./cmd/bafbase -O -o bafbase", file=sys.stderr)
         sys.exit(1)
 
-    targets = [BafBaseTarget(args.bafbase, 18090)]
+    os.makedirs(args.dir, exist_ok=True)
+    tempfile.tempdir = os.path.abspath(args.dir)
+    fs = file_system(args.dir)
+    if fs in ("tmpfs", "ramfs"):
+        print(f"warning: {args.dir} is in memory, so writes do not wait for a disk", file=sys.stderr)
+
+    targets = [BafBaseTarget(args.bafbase, 18090), BafBaseTarget(args.bafbase, 18093, full_sync=True)]
     if not args.bafbase_only:
         if args.pocketbase and os.path.exists(args.pocketbase):
             targets.append(PocketBaseTarget(args.pocketbase, 18091))
@@ -973,7 +1007,7 @@ def main():
             targets.append(TrailBaseTarget(args.trailbase, 18092))
 
     names = ", ".join(t.name for t in targets)
-    print(f"Benchmarking [{names}] with {args.authors} authors, {args.posts} posts, {args.workers} reader threads, {args.duration}s/workload...")
+    print(f"Benchmarking [{names}] with {args.authors} authors, {args.posts} posts, {args.workers} reader threads, {args.duration}s/workload, data on {fs}...")
 
     all_results = []
     for t in targets:

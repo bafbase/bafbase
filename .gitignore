@@ -6,3 +6,4 @@
 dist/
 docs/public/
 docs/.baffin/
+/bench/data/

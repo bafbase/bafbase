@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// AuthContext carries the caller's identity for rule evaluation and auditing.
+// AuthContext carries the caller's identity for rule evaluation.
 pub type AuthContext struct {
 	pub is_admin       bool
 	pub collection     str
@@ -13,7 +13,7 @@ pub type AuthContext struct {
 	pub record         map[str]json.Value
 	pub api_key_id     str
 	pub api_key_scopes []ApiKeyScope
-	// Address of the client, for the audit log.
+	// Address of the client.
 	pub ip             str
 	session_id         str
 }

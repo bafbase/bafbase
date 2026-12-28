@@ -44,7 +44,6 @@ fn main() error {
 - Cron jobs: `app.cron("cleanup", "0 3 * * *", () error => { ... })`, in UTC
 - Migrations: `app.migration("1767225600_add_slug", up, down)`, where both are functions that take a `*bafbase.SchemaTx`; run them with `app.migrate_up()`
 - Realtime: `app.broadcast(channel, event, payload)`
-- Audit log: `app.audit(ev.auth, bafbase.AuditLog{action: "order.refund", target: id})`, if the [audit log](#audit-log) is on
 
 ## Deploying to a Linux VPS
 
@@ -142,25 +141,6 @@ PATCH /api/v1/admin/settings
 ```
 
 They are in `backups/` of the data directory, on the same disk as the data. Copy them elsewhere, for example with `rsync`, since there is no upload to S3 yet.
-
-## Audit Log
-
-The audit log is off by default. When it is on, BafBase logs who changed collections, settings, API keys and the like, who signed in or failed to, and changes to records by admins, API keys and the server itself. Entries have the names of changed fields, but not their values. They are in `logs.emsql`, in the Admin UI, and at `/api/v1/admin/audit-logs`.
-
-```json
-PATCH /api/v1/admin/settings
-{
-  "audit": {
-    "enabled": true,
-    "record_events": "all",
-    "auth_events": true,
-    "exclude_collections": ["page_views"],
-    "retention_days": 90
-  }
-}
-```
-
-Only `enabled` is needed. `record_events` is `none`, `admin` (default) or `all`, which includes changes by users. Each logged change writes one more row, which made batches of 20 creates about 13% slower in the benchmark. Set it to `none` to log only the rest.
 
 ## Webhook Deliveries
 

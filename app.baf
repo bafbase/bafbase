@@ -236,9 +236,7 @@ pub fn open_with(opts Options) (*App, error) {
 		})
 	})
 	_ = app.scheduler.add("_prune_logs", "@daily", () error => {
-		settings := app.get_settings()
-		try app.prune_audit_logs(settings.audit.retention_days)
-		return app.prune_logs(settings.log_retention_days)
+		return app.prune_logs(app.get_settings().log_retention_days)
 	})
 	_ = app.scheduler.add("_queue_webhooks", "* * * * *", () error => {
 		app.webhooks.queue_pending()

@@ -14,7 +14,7 @@ summary = "3-way head-to-head throughput, latency, memory, and binary size compa
 - Persistent HTTP/1.1 keep-alive connections, with the number of concurrent clients in the table (`8w` is 8), and 1.5 seconds per workload
 - Databases on a real disk (NVMe SSD, btrfs), not in `/tmp`, which is often in memory
 - The default durability of each server. None of the three waits for the disk on every write, so a power loss can undo the latest writes. See [Durability](../library-and-deploy/#durability)
-- Default logging: each server writes one request log entry per request. BafBase's optional [audit log](../library-and-deploy/#audit-log) is off, as it is by default, since the other two have no equivalent
+- Default logging: each server writes one request log entry per request
 
 The numbers are medians of three rounds. No server had HTTP errors. The client is written in Python and takes part of the time itself, so a faster client gives other numbers, mostly with larger differences for reads.
 

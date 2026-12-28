@@ -809,11 +809,6 @@ fn (a *App) auth_context_from_token(tok str, use str) (AuthContext, error) {
 }
 
 fn (a *App) set_auth_cookies(w http.ResponseWriter, r *http.ServerRequest, res AuthResult) void {
-	if res.admin != nil {
-		note_actor(w, AuthContext{is_admin: true, collection: "_admins", record_id: res.admin.id})
-	} else if res.record != nil {
-		note_actor(w, AuthContext{collection: r.path_value("col"), record_id: res.record["id"].s})
-	}
 	secure := a.uses_tls || r.header.get("X-Forwarded-Proto") == "https"
 	_ = http.set_cookie(w, &http.Cookie{
 		name: access_cookie_name,

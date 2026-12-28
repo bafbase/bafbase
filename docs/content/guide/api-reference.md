@@ -109,13 +109,12 @@ curl 'http://127.0.0.1:8090/api/v1/c/orders/aggregate?select=count,sum(total),av
 | `GET` | `/api/v1/admin/collections/{name}/export` | Download all records (`format=json` or `csv`) |
 | `POST` | `/api/v1/admin/collections/{name}/import` | Create records from JSON or CSV, all or none (`format`, `mode=upsert` to update existing ids) |
 | `GET` | `/api/v1/admin/migrations` | Which migrations have run |
-| `GET` / `PATCH` | `/api/v1/admin/settings` | Read settings, or update those in the body: CORS, mailer, OAuth providers, channels, proxy, audit log, backups, retention |
+| `GET` / `PATCH` | `/api/v1/admin/settings` | Read settings, or update those in the body: CORS, mailer, OAuth providers, channels, proxy, backups, retention |
 | `GET` / `POST` / `DELETE` | `/api/v1/admin/api-keys` | Manage scoped API keys |
 | `GET` / `POST` / `DELETE` | `/api/v1/admin/webhooks` | Manage HMAC-signed outbound webhooks |
 | `GET` | `/api/v1/admin/webhook-deliveries` | Log of webhook deliveries (`webhook`, `status`, `limit`) |
 | `POST` | `/api/v1/admin/webhook-deliveries/{id}/redeliver` | Send a delivery again |
 | `GET` / `DELETE` | `/api/v1/admin/sessions` | Inspect and revoke active user/admin sessions |
 | `GET` | `/api/v1/admin/logs` | Query structured request logs from `logs.emsql` |
-| `GET` | `/api/v1/admin/audit-logs` | Query the audit log (`action`, `collection`, `actor_id`, `target`, `before`, `limit`) |
 | `GET` | `/api/v1/metrics` | Prometheus metrics; needs an admin, or an API key with `view` on `_metrics` |
 | `GET` / `POST` | `/api/v1/admin/backups` | List, create, download, or restore online `.zip` backups |

@@ -63,7 +63,6 @@ pub type AppSettings struct {
 	@json.omit_empty()
 	pub channels      []ChannelRule
 	pub trusted_proxy TrustedProxy
-	pub audit         AuditSettings
 	pub backups       BackupSettings
 }
 
@@ -85,7 +84,6 @@ fn default_settings() AppSettings {
 		log_retention_days: 7,
 		mailer: MailerSettings{mode: "none"},
 		oauth_providers: map[str]OAuthProviderConfig{},
-		audit: default_audit_settings(),
 		backups: BackupSettings{max_keep: 7},
 	}
 }
@@ -129,13 +127,6 @@ fn (s *SettingsStore) get() AppSettings {
 	return s.settings
 }
 
-// The whole settings are too large to copy for every changed record.
-fn (s *SettingsStore) get_audit() AuditSettings {
-	s.mu.lock()
-	defer s.mu.unlock()
-	return s.settings.audit
-}
-
 fn (s *SettingsStore) set(next AppSettings) void {
 	s.mu.lock()
 	defer s.mu.unlock()
@@ -156,13 +147,6 @@ pub fn (a *App) update_settings(next AppSettings) (AppSettings, error) {
 	if next.oauth_providers == nil {
 		next.oauth_providers = map[str]OAuthProviderConfig{}
 	}
-	if next.audit.record_events == "" {
-		next.audit.record_events = "admin"
-	}
-	if next.audit.retention_days <= 0 {
-		next.audit.retention_days = 90
-	}
-	try check_audit_settings(next.audit)
 	try check_channel_rules(next.channels)
 	if next.backups.cron != "" {
 		_ = parse_cron_schedule(next.backups.cron) catch err {

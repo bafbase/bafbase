@@ -39,7 +39,6 @@ fn write_json(w http.ResponseWriter, status i64, payload []u8) void {
 
 fn write_error(w http.ResponseWriter, err error) void {
 	api_err := as_api_error(err)
-	note_error(w, api_err.code)
 	write_json(w, api_err.status, api_err.to_json())
 }
 
@@ -131,7 +130,6 @@ fn (a *App) require_admin(w http.ResponseWriter, r *http.ServerRequest) (AuthCon
 		}
 		return AuthContext{}, false
 	}
-	note_actor(w, auth)
 	return auth, true
 }
 
@@ -277,7 +275,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_target(w, payload.email)
 		res := a.login_admin(payload.email, payload.password, r.header.get("User-Agent"), a.client_ip(r)) catch err {
 			write_error(w, err)
 			return
@@ -305,7 +302,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		body, uploads, berr := a.read_record_body(r, col_name)
 		if berr != nil {
 			write_error(w, berr)
@@ -333,7 +329,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_target(w, payload.email)
 		res := a.login_with_password(r.path_value("col"), payload.email, payload.password, payload.mfa_id, r.header.get("User-Agent"), a.client_ip(r)) catch err {
 			write_error(w, err)
 			return
@@ -395,7 +390,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		if auth.record_id == "" {
 			write_error(w, unauthorized("authentication required"))
 			return
@@ -413,7 +407,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		if !auth.is_admin && auth.record_id == "" {
 			write_error(w, unauthorized("authentication required"))
 			return
@@ -569,7 +562,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		tok := a.create_file_token(auth) catch err {
 			write_error(w, err)
 			return
@@ -596,7 +588,6 @@ fn (a *App) register_routes() error {
 			return
 		}
 		var col *Collection
-		note_target(w, def.name)
 		a.change_as_admin("created", def.name, st => {
 			col = try st.create_collection(def)
 			return col, nil
@@ -731,7 +722,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_target(w, created.info.id)
 		write_value(w, http.status_created, &created)
 	})
 	try a.mux.delete("/api/v1/admin/api-keys/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
@@ -767,7 +757,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_target(w, created.id)
 		write_value(w, http.status_created, &created)
 	})
 	try a.mux.delete("/api/v1/admin/webhooks/{id}", (w http.ResponseWriter, r *http.ServerRequest) void => {
@@ -848,7 +837,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_target(w, info.name)
 		write_value(w, http.status_created, &info)
 	})
 
@@ -956,25 +944,6 @@ fn (a *App) register_routes() error {
 		w.write_header(http.status_no_content)
 	})
 
-	try a.mux.get("/api/v1/admin/audit-logs", (w http.ResponseWriter, r *http.ServerRequest) void => {
-		if _, ok := a.require_admin(w, r); !ok {
-			return
-		}
-		q, _ := r.url.query()
-		list := a.list_audit_logs(AuditFilter{
-			action: q.get("action"),
-			collection: q.get("collection"),
-			actor_id: q.get("actor_id"),
-			target: q.get("target"),
-			before: q.get("before"),
-			limit: strconv.atoi(q.get("limit")) catch 0,
-		}) catch err {
-			write_error(w, err)
-			return
-		}
-		write_value(w, http.status_ok, &list)
-	})
-
 	try a.mux.get("/api/v1/admin/webhook-deliveries", (w http.ResponseWriter, r *http.ServerRequest) void => {
 		if _, ok := a.require_admin(w, r); !ok {
 			return
@@ -1033,7 +1002,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		var payload BatchPayload
 		read_json_into(r, &payload) catch err {
 			write_error(w, err)
@@ -1056,7 +1024,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		q := r.url.query() catch err {
 			write_error(w, bad_request("invalid_query", err.error()))
 			return
@@ -1102,7 +1069,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		q := r.url.query() catch err {
 			write_error(w, bad_request("invalid_query", err.error()))
 			return
@@ -1136,7 +1102,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		col_name := r.path_value("col")
 		body, uploads, berr := a.read_record_body(r, col_name)
 		if berr != nil {
@@ -1167,7 +1132,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		q := r.url.query() catch err {
 			write_error(w, bad_request("invalid_query", err.error()))
 			return
@@ -1193,7 +1157,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		col_name := r.path_value("col")
 		body, uploads, berr := a.read_record_body(r, col_name)
 		if berr != nil {
@@ -1221,7 +1184,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		col_name := r.path_value("col")
 		rec_id := r.path_value("id")
 		body, uploads, berr := a.read_record_body(r, col_name)
@@ -1250,7 +1212,6 @@ fn (a *App) register_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		a.delete_record(r.path_value("col"), r.path_value("id"), auth) catch err {
 			write_error(w, err)
 			return
@@ -1311,7 +1272,6 @@ fn (a *App) register_sign_in_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		var payload EmailChangePayload
 		read_json_into(r, &payload) catch err {
 			write_error(w, err)
@@ -1369,7 +1329,6 @@ fn (a *App) register_sign_in_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		res := a.begin_passkey_registration(auth, r.path_value("col")) catch err {
 			write_error(w, err)
 			return
@@ -1382,7 +1341,6 @@ fn (a *App) register_sign_in_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		var payload PasskeyPayload
 		read_json_into(r, &payload) catch err {
 			write_error(w, err)
@@ -1428,7 +1386,6 @@ fn (a *App) register_sign_in_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		res := a.list_passkeys(auth, r.path_value("col")) catch err {
 			write_error(w, err)
 			return
@@ -1441,7 +1398,6 @@ fn (a *App) register_sign_in_routes() error {
 			write_error(w, err)
 			return
 		}
-		note_actor(w, auth)
 		a.delete_passkey(auth, r.path_value("col"), r.path_value("id")) catch err {
 			write_error(w, err)
 			return

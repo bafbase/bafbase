@@ -9,67 +9,32 @@ import (
 	"time"
 )
 
-fn audit_actions(t *testing.T, app *App, f AuditFilter) str {
-	list := app.list_audit_logs(f) catch err {
-		fail_now(t, err.error())
-		return ""
-	}
-	out := []str{}
-	for _, e := range list {
-		out = append(out, e.actor_type + " " + e.action + " " + e.target)
-	}
-	return strings.join(out, "\n")
-}
-
-fn test_audit_log(t *testing.T) void {
+fn test_settings_patch_is_partial(t *testing.T) void {
 	app := must_open(t)
 	defer app.close()
 	admin := setup_test_admin_token(t, app)
-	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"early"}`, 201)
-	_ = call(t, app, admin, "POST", "/api/v1/c/early", `{}`, 201)
-	expect(t, audit_actions(t, app, AuditFilter{}) == "", "the audit log is off by default")
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"enabled":true}}`, 200)
-	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"users","kind":"auth","rules":{"list":"","view":"","create":"","update":"id = @auth.id"}}`, 201)
-	_ = call(t, app, admin, "POST", "/api/v1/admin/collections", `{"name":"bad name"}`, 422)
-	made := call(t, app, admin, "POST", "/api/v1/c/users", `{"email":"a@b.co","password":"password1234"}`, 201)
-	id := made.obj["id"].s
-	_ = call(t, app, "", "POST", "/api/v1/auth/users/login", `{"email":"a@b.co","password":"wrong"}`, 401)
-	user := login(t, app, "users", "a@b.co", "password1234")
-	_ = call(t, app, user, "PATCH", "/api/v1/c/users/" + id, `{"password":"password5678","old_password":"password1234"}`, 200)
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"app_name":"Audited"}`, 200)
-	_ = call(t, app, "", "POST", "/api/v1/admin/login", `{"email":"admin@example.com","password":"supersecretpassword"}`, 200)
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"app_name":"Renamed"}`, 200)
+	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"log_retention_days":3}`, 200)
+	got := app.get_settings()
+	expect(t, got.app_name == "Renamed" && got.log_retention_days == 3, "a PATCH changes only what it names")
+}
 
-	got := audit_actions(t, app, AuditFilter{})
-	for _, want := range []str{
-		"admin auth.login admin@example.com",
-		"admin collections.create users",
-		"admin record.create " + id,
-		"guest auth.login_failed a@b.co",
-		"record auth.login a@b.co",
-		"admin settings.update",
-	} {
-		expect(t, strings.contains(got, want), "no entry '" + want + "' in:\n" + got)
+fn test_shutdown_keeps_request_logs(t *testing.T) void {
+	app := must_open(t)
+	defer app.close()
+	_ = task.scope(s => {
+		app.log_writer.start(s)
+		// Lets the writer start to wait, so that the cancel comes before its next flush.
+		try task.sleep(time.milliseconds(5))
+		app.record_log("GET", "/api/v1/last", 200, 1, "127.0.0.1", "test")
+		s.cancel()
+		return nil
+	})
+	logs := app.list_logs(10, 0, "") catch err {
+		fail_now(t, err.error())
+		return
 	}
-	expect(t, !strings.contains(got, "record record.update"), "changes by users need record_events all")
-	expect(t, !strings.contains(got, "bad name"), "refused changes are no changes")
-
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"record_events":"all"}}`, 200)
-	expect(t, app.get_settings().app_name == "Audited" && app.get_settings().audit.enabled, "a PATCH changes only what it names")
-	user = login(t, app, "users", "a@b.co", "password5678")
-	_ = call(t, app, user, "PATCH", "/api/v1/c/users/" + id, `{"password":"password9999","old_password":"password5678"}`, 200)
-	raw := do_http_hdr(t, app, "GET", "/api/v1/admin/audit-logs?action=record.update&target=" + id, "", map[str]str{"Authorization": "Bearer " + admin})
-	expect(t, strings.contains(raw.body.string(), `"actor_type":"record"`) && strings.contains(raw.body.string(), `"password"`), "names of changed fields: " + raw.body.string())
-	expect(t, !strings.contains(raw.body.string(), "password9999"), "the audit log has a password")
-
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"exclude_collections":["users"]}}`, 200)
-	before := audit_actions(t, app, AuditFilter{collection: "users", action: "record"})
-	_ = call(t, app, admin, "PATCH", "/api/v1/c/users/" + id, `{"verified":true}`, 200)
-	expect(t, audit_actions(t, app, AuditFilter{collection: "users", action: "record"}) == before, "excluded collection")
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"enabled":false}}`, 200)
-	_ = call(t, app, admin, "DELETE", "/api/v1/admin/collections/users", "", 204)
-	expect(t, !strings.contains(audit_actions(t, app, AuditFilter{}), "collections.delete"), "turned off")
-	_ = call(t, app, admin, "PATCH", "/api/v1/admin/settings", `{"audit":{"record_events":"some"}}`, 422)
-	_ = call(t, app, "", "GET", "/api/v1/admin/audit-logs", "", 401)
+	expect(t, len(logs) == 1 && logs[0].path == "/api/v1/last", "the last request before a shutdown is not in the log")
 }
 
 fn test_metrics(t *testing.T) void {

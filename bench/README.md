@@ -13,7 +13,7 @@
 7. **Transactional batch create** (20 rows in one atomic batch/bulk request)
 8. **Seed time**, **process RSS (MB)**, & **binary size (MB)**
 
-All servers run with their default logging, which is one entry per request. The audit log of `bafbase` is off by default, and stays off here because the other two have no equivalent.
+All servers run with their default logging, which is one entry per request.
 
 The databases are in `bench/data`, and `--dir` changes that. Use a folder on a real disk: `/tmp` is often in memory, where waiting for the disk takes no time.
 

@@ -13,6 +13,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
   - `cmd/bafbase` boots `bafbase`, mounts `bafbase/admin` at `/_/`, and serves HTTP/HTTPS.
   - Custom Baf apps import `bafbase` (and optionally `bafbase/admin`) to add lifecycle hooks (`on_before_create`, `on_after_update`, ...), custom `std/net/http` routes, or cron jobs while keeping the exact same Admin UI and dynamic collections.
 - **Minimal dependencies**: `github.com/twharmon/emsql`, `github.com/twharmon/valid` (if helpful), and Baf `std/` (`net/http`, `net/websocket`, `net/acme/autocert`, `net/smtp`, `image`, `embed`, `crypto/argon2`, `crypto/ed25519`, `uuid`, `archive/zip`, `compress/zstd`, `task`). No C dependencies, no external daemons (`tampdb` / `bredis` are not required for v1).
+- **No backwards compatibility yet**: While `bafbase` is in development, any release can change or remove APIs, settings and database formats. Do not write upgrade migrations, fallbacks or deprecations for older versions: change the original code, and start with a new data directory if the old one no longer opens.
 - **Clean modern API**: Not bound to PocketBase wire compatibility — uses `emsql` strict types natively, WebSockets for realtime, Argon2id + Ed25519 + revocable sessions, and RFC3339 timestamps.
 
 ---
@@ -20,7 +21,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
 ## 2. Storage Architecture (`emsql`)
 
 - **`data.emsql`**: System tables (`_collections`, `_migrations`, `_admins`, `_sessions`, `_action_tokens`, `_passkeys`, `_api_keys`, `_settings`, `_webhooks`), user collections, junction tables, and a `_search_{collection}` word table for collections with searchable fields.
-- **`logs.emsql`**: Separate `emsql` database for HTTP request logs, audit logs & webhook deliveries so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
+- **`logs.emsql`**: Separate `emsql` database for HTTP request logs & webhook deliveries so log writes never contend with the app data writer lock. Automatic retention pruning via cron.
 - **Durability**: `data.emsql` commits with `SyncMode.normal`, as PocketBase and TrailBase do, or with `.full` if `Options.full_sync` (`--full-sync`) is set.
 - **Strict SQL types**:
 
@@ -67,7 +68,7 @@ A single-binary, pure-Baf Backend-as-a-Service built on `github.com/twharmon/ems
   - `POST /api/v1/auth/{col}/request-*` / `confirm-*` for `verification`, `password-reset`, `email-change`
   - `POST /api/v1/auth/{col}/impersonate/{id}`
   - `POST /api/v1/auth/refresh` / `logout` / `logout-all`, `GET /api/v1/auth/me`
-- **Admin API**: `/api/v1/admin/...` (collections CRUD, record import/export, migration status, request & audit logs, backup create/download/restore, settings, API keys, webhooks & deliveries). `GET /api/v1/metrics` for Prometheus.
+- **Admin API**: `/api/v1/admin/...` (collections CRUD, record import/export, migration status, request logs, backup create/download/restore, settings, API keys, webhooks & deliveries). `GET /api/v1/metrics` for Prometheus.
 - **Files**: `GET /api/v1/files/{col}/{record_id}/{filename}` — supports `ETag`, `Range`, auth check or signed file token, and **on-the-fly cached image thumbnails** (`?thumb=200x200`, `?thumb=200x200f` fit, `?thumb=200x200c` cover, EXIF upright via `std/image` + `image/jpeg` + `image/png`).
 - **Errors**: Uniform JSON envelope:
   ```json
@@ -124,7 +125,6 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
 - **Library hooks, Cron & Webhooks**:
   - Baf library hooks (`on_before_create`, `on_after_create`, `on_before_update`, `on_after_update`, `on_before_delete`, `on_after_delete`) + custom `std/net/http` routes on `app.router()`.
   - Cron scheduler (`std/task` + `std/time`) and outbound HMAC-signed HTTP webhooks with retries, a delivery log and manual redelivery.
-- **Audit log**: Who changed what and who signed in, with field names but no values. Off by default, configurable in the settings.
 
 ---
 
@@ -136,7 +136,7 @@ Single bidirectional WebSocket connection via `std/net/websocket`:
   - Collections & schema editor (fields, constraints, indexes, access rules)
   - Record explorer (table, filter bar, sort, create/edit drawer, relation picker, file upload & image preview)
   - Live WebSocket event stream inspector
-  - Request & audit logs viewer (`logs.emsql`)
+  - Request logs viewer (`logs.emsql`)
   - Backups, API keys, webhooks & settings
 
 ---

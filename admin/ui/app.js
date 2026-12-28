@@ -7,15 +7,13 @@ const state = {
   setupToken: '',
   token: localStorage.getItem('bb_admin_token') || '',
   collections: [],
-  view: 'collection', // collection | realtime | logs | audit | sessions | apikeys | webhooks | backups | settings
+  view: 'collection', // collection | realtime | logs | sessions | apikeys | webhooks | backups | settings
   selectedCol: '',
   records: { items: [], page: 1, per_page: 30, total_items: 0, total_pages: 0 },
   filter: '',
   search: '',
   sort: '-created_at',
   logs: [],
-  audit: [],
-  auditAction: '',
   deliveries: [],
   sessions: [],
   apiKeys: [],
@@ -166,14 +164,6 @@ async function preloadRelationOptions(col) {
 }
 
 async function loadLogs() { state.logs = (await api('/admin/logs?limit=100')) || []; }
-async function loadAudit(more = false) {
-  const qs = new URLSearchParams({ limit: '100' });
-  if (state.auditAction.trim()) qs.set('action', state.auditAction.trim());
-  if (more && state.audit.length) qs.set('before', state.audit[state.audit.length - 1].id);
-  const page = (await api('/admin/audit-logs?' + qs)) || [];
-  state.audit = more ? state.audit.concat(page) : page;
-  if (!more) await loadSettings();
-}
 async function loadSessions() { state.sessions = (await api('/admin/sessions')) || []; }
 async function loadApiKeys() { state.apiKeys = (await api('/admin/api-keys')) || []; }
 async function loadWebhooks() {
@@ -266,7 +256,6 @@ function renderSidebar() {
         <div class="nav-section" style="margin-top:14px;"><span>System</span></div>
         <button class="nav-item ${state.view === 'realtime' ? 'active' : ''}" data-nav-view="realtime"><span>Realtime WS</span><span class="badge ${state.wsStatus === 'connected' ? 'ok' : ''}">${esc(state.wsStatus)}</span></button>
         <button class="nav-item ${state.view === 'logs' ? 'active' : ''}" data-nav-view="logs"><span>Request Logs</span></button>
-        <button class="nav-item ${state.view === 'audit' ? 'active' : ''}" data-nav-view="audit"><span>Audit Log</span></button>
         <button class="nav-item ${state.view === 'sessions' ? 'active' : ''}" data-nav-view="sessions"><span>Sessions</span></button>
         <button class="nav-item ${state.view === 'apikeys' ? 'active' : ''}" data-nav-view="apikeys"><span>API Keys</span></button>
         <button class="nav-item ${state.view === 'webhooks' ? 'active' : ''}" data-nav-view="webhooks"><span>Webhooks</span></button>
@@ -414,41 +403,6 @@ function renderLogsView() {
   `;
 }
 
-function renderAuditView() {
-  const isOn = !!state.settings?.audit?.enabled;
-  const empty = isOn ? 'Nothing here. What is logged is up to the settings.' : 'The audit log is off. Turn it on in the settings.';
-  const rows = state.audit.map(e => `
-    <tr>
-      <td class="mono">${esc(e.created_at)}</td>
-      <td><span class="badge ${e.error_code ? 'err' : ''}">${esc(e.action)}</span></td>
-      <td>${esc(e.actor_type)} <span class="mono">${esc([e.actor_collection, e.actor_id].filter(Boolean).join('/'))}</span></td>
-      <td class="mono">${esc([e.collection, e.target].filter(Boolean).join('/'))}</td>
-      <td class="mono">${esc((e.fields || []).join(', ') || e.error_code || '')}</td>
-      <td class="mono">${esc(e.ip)}</td>
-    </tr>
-  `).join('');
-  return `
-    <div class="topbar">
-      <h2>Audit Log</h2>
-      <button class="btn" id="btn-refresh-audit">Refresh</button>
-    </div>
-    <div class="content">
-      ${state.audit.length && !isOn ? '<p>The audit log is off, so these are only older entries.</p>' : ''}
-      <form class="toolbar" id="audit-form">
-        <input type="text" id="audit-action" placeholder="Action e.g. record, record.delete, collections or auth.login_failed" value="${esc(state.auditAction)}">
-        <button type="submit" class="btn">Apply</button>
-      </form>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Time</th><th>Action</th><th>Who</th><th>Target</th><th>Fields / Error</th><th>IP</th></tr></thead>
-          <tbody>${rows || '<tr><td colspan="6" class="empty">' + empty + '</td></tr>'}</tbody>
-        </table>
-      </div>
-      ${state.audit.length && state.audit.length % 100 === 0 ? '<div style="text-align:center;margin-top:12px;"><button class="btn sm" id="btn-more-audit">Load older</button></div>' : ''}
-    </div>
-  `;
-}
-
 function renderSessionsView() {
   const rows = state.sessions.map(s => `
     <tr>
@@ -585,10 +539,8 @@ function renderSettingsView() {
   const s = state.settings || { app_name: 'BafBase', app_url: '', cors_origins: ['*'], log_retention_days: 7, mailer: { mode: 'none' }, oauth_providers: {} };
   const m = s.mailer || { mode: 'none' };
   const providers = ['github', 'google', 'discord', 'oidc'];
-  const audit = s.audit || {};
   const backups = s.backups || {};
   const proxy = s.trusted_proxy || {};
-  const option = (value, label, current) => `<option value="${value}" ${value === current ? 'selected' : ''}>${label}</option>`;
 
   const oauthCards = providers.map(p => {
     const cfg = (s.oauth_providers && s.oauth_providers[p]) || { name: p, display_name: p.toUpperCase(), enabled: false, client_id: '', client_secret: '' };
@@ -633,21 +585,6 @@ function renderSettingsView() {
           <div class="grid-2 form-row">
             <div><label>Client IP Headers of Your Proxy (only behind a proxy)</label><input type="text" name="proxy_headers" value="${esc((proxy.headers || []).join(', '))}" placeholder="X-Forwarded-For"></div>
             <div><label>&nbsp;</label><label style="margin:0;padding-top:8px;"><input type="checkbox" name="proxy_leftmost" ${proxy.use_leftmost_ip ? 'checked' : ''}> Use the first address in the header, not the last</label></div>
-          </div>
-        </div>
-
-        <div class="card">
-          <h3>Audit Log</h3>
-          <div class="grid-2 form-row">
-            <label style="margin:0"><input type="checkbox" name="audit_enabled" ${audit.enabled ? 'checked' : ''}> Keep an audit log of admin changes</label>
-            <label style="margin:0"><input type="checkbox" name="audit_auth_events" ${audit.auth_events ? 'checked' : ''}> Include sign-ins and account changes</label>
-          </div>
-          <div class="grid-3 form-row">
-            <div><label>Record Changes</label><select name="audit_record_events">
-              ${option('none', 'None', audit.record_events)}${option('admin', 'By admins, API keys and the server', audit.record_events)}${option('all', 'By everyone', audit.record_events)}
-            </select></div>
-            <div><label>Except in Collections</label><input type="text" name="audit_exclude" value="${esc((audit.exclude_collections || []).join(', '))}" placeholder="events, drafts"></div>
-            <div><label>Retention (days)</label><input type="number" min="1" name="audit_retention" value="${audit.retention_days || 90}"></div>
           </div>
         </div>
 
@@ -1017,7 +954,6 @@ function render() {
   if (state.view === 'collection') mainHtml = renderCollectionView();
   else if (state.view === 'realtime') mainHtml = renderRealtimeView();
   else if (state.view === 'logs') mainHtml = renderLogsView();
-  else if (state.view === 'audit') mainHtml = renderAuditView();
   else if (state.view === 'sessions') mainHtml = renderSessionsView();
   else if (state.view === 'apikeys') mainHtml = renderApiKeysView();
   else if (state.view === 'webhooks') mainHtml = renderWebhooksView();
@@ -1045,7 +981,6 @@ function wireEvents() {
     btn.onclick = async () => {
       state.view = btn.dataset.navView;
       if (state.view === 'logs') await loadLogs();
-      if (state.view === 'audit') await loadAudit();
       if (state.view === 'sessions') await loadSessions();
       if (state.view === 'apikeys') await loadApiKeys();
       if (state.view === 'webhooks') await loadWebhooks();
@@ -1188,18 +1123,6 @@ function wireEvents() {
   const refLogs = document.getElementById('btn-refresh-logs');
   if (refLogs) refLogs.onclick = async () => { await loadLogs(); render(); };
 
-  const refAudit = document.getElementById('btn-refresh-audit');
-  if (refAudit) refAudit.onclick = async () => { await loadAudit(); render(); };
-  const moreAudit = document.getElementById('btn-more-audit');
-  if (moreAudit) moreAudit.onclick = async () => { await loadAudit(true); render(); };
-  const auditForm = document.getElementById('audit-form');
-  if (auditForm) auditForm.onsubmit = async (e) => {
-    e.preventDefault();
-    state.auditAction = document.getElementById('audit-action').value;
-    await loadAudit();
-    render();
-  };
-
   const refSess = document.getElementById('btn-refresh-sessions');
   if (refSess) refSess.onclick = async () => { await loadSessions(); render(); };
   document.querySelectorAll('[data-del-session]').forEach(btn => {
@@ -1311,13 +1234,6 @@ function wireEvents() {
       },
       oauth_providers: providers,
       trusted_proxy: { headers: listOf(fd.get('proxy_headers')), use_leftmost_ip: fd.has('proxy_leftmost') },
-      audit: {
-        enabled: fd.has('audit_enabled'),
-        auth_events: fd.has('audit_auth_events'),
-        record_events: String(fd.get('audit_record_events')),
-        exclude_collections: listOf(fd.get('audit_exclude')),
-        retention_days: Number(fd.get('audit_retention') || 90),
-      },
       backups: { cron: String(fd.get('backup_cron') || '').trim(), max_keep: Number(fd.get('backup_keep') || 0) },
     };
     try {

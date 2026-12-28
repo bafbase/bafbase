@@ -38,23 +38,8 @@ fn bootstrap_logs_db(db *emsql.DB) error {
 			"CREATE INDEX idx_request_logs_created ON _request_logs (created_at);",
 		},
 		{
-			name: "002_audit_and_webhook_deliveries",
-			sql: "CREATE TABLE _audit_logs (" +
-			"id TEXT PRIMARY KEY, " +
-			"action TEXT NOT NULL, " +
-			"actor_type TEXT NOT NULL, " +
-			"actor_collection TEXT NOT NULL, " +
-			"actor_id TEXT NOT NULL, " +
-			"collection TEXT NOT NULL, " +
-			"target TEXT NOT NULL, " +
-			"fields_json TEXT NOT NULL, " +
-			"error_code TEXT NOT NULL, " +
-			"ip TEXT NOT NULL, " +
-			"created_at TIMESTAMP NOT NULL" +
-			"); " +
-			"CREATE INDEX idx_audit_logs_created ON _audit_logs (created_at); " +
-			"CREATE INDEX idx_audit_logs_target ON _audit_logs (target); " +
-			"CREATE TABLE _webhook_deliveries (" +
+			name: "002_webhook_deliveries",
+			sql: "CREATE TABLE _webhook_deliveries (" +
 			"id TEXT PRIMARY KEY, " +
 			"webhook_id TEXT NOT NULL, " +
 			"event TEXT NOT NULL, " +
@@ -92,7 +77,6 @@ pub type LogWriter struct {
 	mu       sync.Mutex
 	flush_mu sync.Mutex
 	buf      []LogEntry
-	audits   []AuditLog
 	db       *emsql.DB
 }
 
@@ -114,63 +98,14 @@ fn (lw *LogWriter) enqueue(e LogEntry) void {
 	lw.mu.unlock()
 }
 
-// Unlike request logs, audit entries are never dropped. If too many wait, the caller writes them.
-fn (lw *LogWriter) enqueue_audit(e AuditLog) void {
-	e.created_at = time.format_rfc3339(time.now())
-	lw.mu.lock()
-	lw.audits = append(lw.audits, e)
-	is_full := len(lw.audits) >= log_buf_max_len
-	lw.mu.unlock()
-	if is_full {
-		lw.flush()
-	}
-}
-
-fn (lw *LogWriter) flush_audits() void {
-	lw.mu.lock()
-	batch := lw.audits
-	lw.audits = []AuditLog{}
-	lw.mu.unlock()
-	if len(batch) == 0 {
-		return
-	}
-	err := lw.db.write(tx => {
-		for _, e := range batch {
-			fields := try json.marshal(&e.fields)
-			_ = try tx.exec(
-				"INSERT INTO _audit_logs (id, action, actor_type, actor_collection, actor_id, collection, target, fields_json, error_code, ip, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-				e.id,
-				e.action,
-				e.actor_type,
-				e.actor_collection,
-				e.actor_id,
-				e.collection,
-				e.target,
-				str(fields),
-				e.error_code,
-				e.ip,
-				try time.parse_rfc3339(e.created_at),
-			)
-		}
-		return nil
-	})
-	if err != nil {
-		// Try again with the next flush.
-		lw.mu.lock()
-		lw.audits = append(batch, ...lw.audits)
-		lw.mu.unlock()
-		log_problem("cannot write the audit log", err)
-	}
-}
-
+// Writes the waiting entries. Those that cannot be written, such as when this task is canceled, wait
+// for the next flush.
 pub fn (lw *LogWriter) flush() void {
 	if lw == nil || lw.db == nil {
 		return
 	}
 	lw.flush_mu.lock()
 	defer lw.flush_mu.unlock()
-	lw.flush_audits()
-
 	lw.mu.lock()
 	if len(lw.buf) == 0 {
 		lw.mu.unlock()
@@ -186,7 +121,7 @@ pub fn (lw *LogWriter) flush() void {
 			end = len(batch)
 		}
 		chunk := batch[start:end]
-		_ = lw.db.write(tx => {
+		err := lw.db.write(tx => {
 			for _, e := range chunk {
 				id := uuid.new_v7().string()
 				_ = try tx.exec(
@@ -203,22 +138,36 @@ pub fn (lw *LogWriter) flush() void {
 			}
 			return nil
 		})
+		if err != nil {
+			lw.put_back(batch[start:])
+			return
+		}
 	}
 }
 
+fn (lw *LogWriter) put_back(entries []LogEntry) void {
+	lw.mu.lock()
+	defer lw.mu.unlock()
+	room := log_buf_max_len - len(lw.buf)
+	if len(entries) > room {
+		entries = entries[:room]
+	}
+	lw.buf = append(entries, ...lw.buf)
+}
+
+// Writes entries until s is canceled. A canceled task cannot write, so the last ones need a flush
+// after that, which serve_graceful and close do.
 fn (lw *LogWriter) start(s task.Scope) void {
 	if lw == nil || lw.db == nil {
 		return
 	}
 	s.spawn(() error => {
-		for !task.canceled() {
+		for {
 			task.sleep(time.milliseconds(50)) catch {
-				lw.flush()
 				return nil
 			}
 			lw.flush()
 		}
-		lw.flush()
 		return nil
 	})
 }
@@ -302,21 +251,9 @@ pub fn (a *App) prune_logs(max_age_days i64) error {
 	})
 }
 
-fn (a *App) prune_audit_logs(max_age_days i64) error {
-	cutoff := time.now().add(time.hours(-24 * max_age_days))
-	return a.logs_db.write(tx => {
-		_ = try tx.exec("DELETE FROM _audit_logs WHERE created_at < $1", cutoff)
-		return nil
-	})
-}
-
 type StatusCaptureWriter struct {
-	inner      http.ResponseWriter
-	status     i64
-	// For the audit log.
-	actor      AuthContext
-	target     str
-	error_code str
+	inner  http.ResponseWriter
+	status i64
 }
 
 pub fn (w *StatusCaptureWriter) header() *http.Header {
@@ -409,9 +346,6 @@ pub fn (h *LoggingHandler) serve_http(w http.ResponseWriter, r *http.ServerReque
 	status := cw.status
 	if status == 0 {
 		status = http.status_ok
-	}
-	if strings.has_prefix(r.url.path, "/api/v1/") {
-		h.app.audit_request(r, cw, status)
 	}
 	if strings.has_prefix(r.url.path, "/api/") {
 		h.app.metrics.add_request(r.method, status, dur_ms)
